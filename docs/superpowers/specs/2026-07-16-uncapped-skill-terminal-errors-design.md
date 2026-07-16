@@ -89,7 +89,7 @@ The terminal field is present only when all of the following hold:
 - [x] Step 0 — Create an isolated implementation worktree and preserve the
   existing command-schema and activation-text changes.
 - [x] Step 1 — Remove the skill process-output capture ceiling.
-- [ ] Step 2 — Preserve complete redacted terminal output through the runtime
+- [x] Step 2 — Preserve complete redacted terminal output through the runtime
   bridge.
 - [ ] Step 3 — Expose terminal output only for canonical skill command errors.
 - [ ] Step 4 — Bypass ordinary truncation and blob offload for those errors.
@@ -122,3 +122,22 @@ The terminal field is present only when all of the following hold:
   `git diff --check` (with only Git's LF-to-CRLF working-copy warnings).
   Follow-up review removed the obsolete `OUTPUT_TOO_LARGE` row from the current
   skill-runtime error table because skill command execution no longer emits it.
+- 2026-07-16 — Step 2 complete. Added nonzero-exit regressions before changing
+  production code. RED was `3 failed, 20 deselected in 0.78s`: the long-stderr
+  assertion showed that the leading `BEGIN:<redacted>:` content was discarded,
+  the stdout-only assertion received `skill command exited with code 23: `, and
+  the empty-output assertion received the same misleading trailing separator.
+  The minimum engine change now selects the complete redacted `stderr`, falling
+  back to the complete redacted `stdout`, and appends `: <output>` only when the
+  selected stream is nonempty. GREEN was
+  `3 passed, 20 deselected in 0.53s`. No bridge production change was needed:
+  an `_handle_tool_request` regression using a deterministic skill execution
+  failure envelope confirmed that the complete 5,010-character terminal output
+  remains in `RuntimeErrorContext.message` and that
+  `detail["qualified_tool_id"]` remains the canonical
+  `skill::demo-skill::run_skill_command`; its focused result was
+  `1 passed, 11 deselected in 0.61s`. Final verification was
+  `23 passed in 2.50s` for the skill execution engine module and
+  `12 passed in 0.65s` for the runtime bridge module. Ruff on all three changed
+  Python files reported `All checks passed!`; `git diff --check` exited 0 with
+  only LF-to-CRLF working-copy warnings.

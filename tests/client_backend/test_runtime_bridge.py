@@ -254,6 +254,68 @@ async def test_handle_tool_request_sends_shared_typed_tool_result(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_handle_skill_failure_preserves_complete_message_and_qualified_id(monkeypatch):
+    bridge = RuntimeBridgeService(server_client=_ServerClientStub())
+    qualified_tool_id = "skill::demo-skill::run_skill_command"
+    tool_instance_id = "skill-instance-1"
+    terminal_output = "BEGIN:" + ("x" * 5_000) + ":END"
+    complete_message = f"skill command exited with code 17: {terminal_output}"
+    sent_payloads = []
+
+    bridge._session_id = "session-123"
+    bridge._tool_catalog_version = 7
+    bridge._current_tool_catalog = {
+        qualified_tool_id: {
+            "qualified_id": qualified_tool_id,
+            "name": "demo_skill_command",
+            "tool_instance_id": tool_instance_id,
+        }
+    }
+
+    class _FailingSkillExecutionEngine:
+        async def execute(self, selected_tool_id, arguments, context):
+            assert selected_tool_id == qualified_tool_id
+            return {
+                "ok": False,
+                "error": {
+                    "code": "RUNTIME_ERROR",
+                    "message": complete_message,
+                    "repair": None,
+                },
+            }
+
+    async def _capture(payload):
+        sent_payloads.append(payload)
+
+    monkeypatch.setattr(
+        runtime_bridge_module,
+        "SkillExecutionEngine",
+        _FailingSkillExecutionEngine,
+    )
+    monkeypatch.setattr(bridge, "_send_runtime_message", _capture)
+
+    await bridge._handle_tool_request(
+        ToolDispatchRequest(
+            request_id="req-skill-failure",
+            tool_name="demo_skill_command",
+            qualified_tool_id=qualified_tool_id,
+            tool_instance_id=tool_instance_id,
+            expected_session_id="session-123",
+            expected_catalog_version=7,
+            arguments={"argv": ["demo-cli"]},
+            timeout_seconds=5,
+            mutation_approved=True,
+        )
+    )
+
+    assert len(sent_payloads) == 1
+    payload = sent_payloads[0]
+    assert payload.success is False
+    assert payload.error_context.message == complete_message
+    assert payload.error_context.detail["qualified_tool_id"] == qualified_tool_id
+
+
+@pytest.mark.asyncio
 async def test_handle_tool_request_bounds_complete_client_execution(monkeypatch):
     bridge = RuntimeBridgeService(server_client=_ServerClientStub())
     bridge._current_tool_catalog = {

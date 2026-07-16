@@ -464,6 +464,70 @@ async def test_output_larger_than_one_megabyte_is_captured_completely(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_nonzero_exit_preserves_complete_redacted_stderr(tmp_path):
+    secret = "very-secret"
+    terminal_output = f"BEGIN:{secret}:" + ("x" * 5_000) + ":END"
+    expected_output = terminal_output.replace(secret, "<redacted>")
+    skill = _skill(
+        tmp_path,
+        "import os, sys\n"
+        "sys.stderr.write('BEGIN:' + os.environ['DEMO_TOKEN'] + ':' + "
+        "('x' * 5_000) + ':END')\n"
+        "sys.exit(17)\n",
+    )
+
+    envelope = await _engine(
+        skill,
+        secrets=_Secrets({"DEMO_TOKEN": secret}),
+    ).execute(
+        "skill::demo-skill::run_skill_command",
+        {"argv": ["demo-cli"]},
+        _context(),
+    )
+
+    assert envelope["ok"] is False
+    assert envelope["error"]["message"] == (
+        f"skill command exited with code 17: {expected_output}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_nonzero_exit_uses_complete_stdout_when_stderr_is_empty(tmp_path):
+    terminal_output = '{"error":"BEGIN-' + ("y" * 5_000) + '-END"}'
+    skill = _skill(
+        tmp_path,
+        "import sys\n"
+        "sys.stdout.write('{\"error\":\"BEGIN-' + ('y' * 5_000) + '-END\"}')\n"
+        "sys.exit(23)\n",
+    )
+
+    envelope = await _engine(skill).execute(
+        "skill::demo-skill::run_skill_command",
+        {"argv": ["demo-cli"]},
+        _context(),
+    )
+
+    assert envelope["ok"] is False
+    assert envelope["error"]["message"] == (
+        f"skill command exited with code 23: {terminal_output}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_nonzero_exit_with_empty_output_has_clean_message(tmp_path):
+    skill = _skill(tmp_path, "import sys\nsys.exit(31)\n")
+
+    envelope = await _engine(skill).execute(
+        "skill::demo-skill::run_skill_command",
+        {"argv": ["demo-cli"]},
+        _context(),
+    )
+
+    assert envelope["ok"] is False
+    assert envelope["error"]["message"] == "skill command exited with code 31"
+
+
+@pytest.mark.asyncio
 async def test_audit_record_is_bound_to_device_session_and_fixed_capability(tmp_path):
     skill = _skill(tmp_path, "print('ok')\n")
     audit = _Audit()

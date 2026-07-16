@@ -286,9 +286,13 @@ class SkillExecutionEngine:
                 cmd, cwd, env, timeout, secret_values
             )
             if returncode != 0:
+                terminal_output = stderr or stdout
+                message = f"skill command exited with code {returncode}"
+                if terminal_output:
+                    message = f"{message}: {terminal_output}"
                 raise SkillRuntimeError(
                     RUNTIME_ERROR,
-                    f"skill command exited with code {returncode}: {stderr[-4000:]}",
+                    message,
                 )
             try:
                 result = json.loads(stdout)
