@@ -524,9 +524,10 @@ def _apply_offload_to_outputs_and_artifacts(
         # The Planning supervisor must receive complete worker answers from
         # dispatch_subagents; replacing that ToolMessage with a blob preview
         # would hide the result it needs to reconcile todos.
-        if output.get("name") in _FULL_MODEL_HANDOFF_TOOLS or output.get(
-            "preserve_model_content"
-        ) is True:
+        if (
+            output.get("name") in _FULL_MODEL_HANDOFF_TOOLS
+            or output.get("preserve_model_content") is True
+        ):
             continue
         tool_call_id = output.get("tool_call_id")
         public_text, blob_info = apply_tool_output_offload(

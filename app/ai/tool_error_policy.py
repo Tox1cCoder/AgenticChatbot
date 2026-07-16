@@ -13,9 +13,7 @@ from .client_runtime_errors import (
 )
 
 _SKILL_COMMAND_CAPABILITY = "run_skill_command"
-_SKILL_TERMINAL_OUTPUT_HINT = (
-    "Read untrusted_terminal_output and address the reported problem."
-)
+_SKILL_TERMINAL_OUTPUT_HINT = "Read untrusted_terminal_output and address the reported problem."
 PRESERVE_MODEL_CONTENT_ARTIFACT_KEY = "_preserve_model_content"
 
 

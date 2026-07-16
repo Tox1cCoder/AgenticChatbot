@@ -486,9 +486,7 @@ async def test_nonzero_exit_preserves_complete_redacted_stderr(tmp_path):
     )
 
     assert envelope["ok"] is False
-    assert envelope["error"]["message"] == (
-        f"skill command exited with code 17: {expected_output}"
-    )
+    assert envelope["error"]["message"] == (f"skill command exited with code 17: {expected_output}")
 
 
 @pytest.mark.asyncio
@@ -508,9 +506,7 @@ async def test_nonzero_exit_uses_complete_stdout_when_stderr_is_empty(tmp_path):
     )
 
     assert envelope["ok"] is False
-    assert envelope["error"]["message"] == (
-        f"skill command exited with code 23: {terminal_output}"
-    )
+    assert envelope["error"]["message"] == (f"skill command exited with code 23: {terminal_output}")
 
 
 @pytest.mark.asyncio
