@@ -112,7 +112,6 @@ The POST body is `{"name":"ACCESS_TOKEN","value":"..."}`. GET returns configured
 | `COMMAND_NOT_FOUND` | argv zero is not owned by the selected skill. |
 | `INVALID_ARGUMENTS` | argv or cwd failed the fixed schema. |
 | `EXECUTION_TIMEOUT` | The command exceeded its bounded timeout. |
-| `OUTPUT_TOO_LARGE` | Captured stdout or stderr exceeded the cap. |
 | `RUNTIME_ERROR` | The owned command returned non-zero or failed unexpectedly. |
 
 ## Complete example

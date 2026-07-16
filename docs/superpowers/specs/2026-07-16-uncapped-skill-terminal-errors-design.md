@@ -120,3 +120,5 @@ The terminal field is present only when all of the following hold:
   `tests/client_backend/test_skill_execution_engine.py`, `All checks passed!`
   from Ruff on both changed Python files, and exit code 0 from
   `git diff --check` (with only Git's LF-to-CRLF working-copy warnings).
+  Follow-up review removed the obsolete `OUTPUT_TOO_LARGE` row from the current
+  skill-runtime error table because skill command execution no longer emits it.
