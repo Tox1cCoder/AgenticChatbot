@@ -523,7 +523,9 @@ def _apply_offload_to_outputs_and_artifacts(
         # The Planning supervisor must receive complete worker answers from
         # dispatch_subagents; replacing that ToolMessage with a blob preview
         # would hide the result it needs to reconcile todos.
-        if output.get("name") in _FULL_MODEL_HANDOFF_TOOLS:
+        if output.get("name") in _FULL_MODEL_HANDOFF_TOOLS or output.get(
+            "preserve_model_content"
+        ) is True:
             continue
         tool_call_id = output.get("tool_call_id")
         public_text, blob_info = apply_tool_output_offload(
@@ -1608,14 +1610,19 @@ async def execute_tool_calls(
             or artifact_detail.get("error_type")
             or "Tool execution failed"
         )
-        outputs.append(
-            {
-                "tool_call_id": tool_call_id,
-                "name": tool_name,
-                "content": model_content,
-                "render": render,
-            }
-        )
+        output = {
+            "tool_call_id": tool_call_id,
+            "name": tool_name,
+            "content": model_content,
+            "render": render,
+        }
+        try:
+            model_payload = json.loads(model_content)
+        except (TypeError, ValueError):
+            model_payload = None
+        if isinstance(model_payload, dict) and "untrusted_terminal_output" in model_payload:
+            output["preserve_model_content"] = True
+        outputs.append(output)
         artifact = build_tool_artifact(
             tool_call_id=tool_call_id,
             tool_name=tool_name,

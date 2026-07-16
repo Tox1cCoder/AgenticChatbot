@@ -586,7 +586,11 @@ class ToolLoopMixin:
         assistant_message_id = state.get("assistant_message_id")
         for output in tool_outputs:
             content = output["content"]
-            if truncate_outputs and max_chars > 0:
+            if (
+                truncate_outputs
+                and max_chars > 0
+                and output.get("preserve_model_content") is not True
+            ):
                 content, was_truncated = truncate_tool_result(
                     content,
                     max_chars=max_chars,

@@ -729,6 +729,70 @@ async def test_terminal_failure_has_policy_diagnostics_and_sanitized_attempt_log
 
 
 @pytest.mark.asyncio
+async def test_canonical_skill_terminal_failure_marks_exact_model_content_for_preservation():
+    terminal_output = "BEGIN\n" + ("terminal detail Ω\n" * 300) + "END"
+
+    class _CanonicalSkillFailureTool:
+        name = "run_skill_command"
+        metadata = {}
+
+        async def ainvoke(self, args):
+            raise ClientRuntimeToolError(
+                RuntimeErrorContext(
+                    message=terminal_output,
+                    code="SKILL_COMMAND_FAILED",
+                    detail={
+                        "qualified_tool_id": "skill::demo-skill::run_skill_command",
+                    },
+                )
+            )
+
+    outputs, artifacts, _ = await execute_tool_calls(
+        tool_calls=[
+            {
+                "id": "call-canonical-skill-failure",
+                "name": "run_skill_command",
+                "args": {"command": "demo"},
+            }
+        ],
+        tool_map={"run_skill_command": _CanonicalSkillFailureTool()},
+    )
+
+    expected_content = json.dumps(
+        {
+            "status": "error",
+            "error_type": "unknown",
+            "retryable": False,
+            "message": "Client runtime tool failed with an unknown error.",
+            "hint": "Read untrusted_terminal_output and address the reported problem.",
+            "untrusted_terminal_output": terminal_output,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    assert outputs[0]["content"] == expected_content
+    assert outputs[0]["preserve_model_content"] is True
+    assert "preserve_model_content" not in artifacts[0]
+
+
+@pytest.mark.asyncio
+async def test_tool_supplied_terminal_output_key_does_not_set_preservation_marker():
+    class _UntrustedResultTool:
+        name = "ordinary_tool"
+        metadata = {}
+
+        async def ainvoke(self, args):
+            return {"nested": {"untrusted_terminal_output": "tool-supplied value"}}
+
+    outputs, _, _ = await execute_tool_calls(
+        tool_calls=[{"id": "call-untrusted-result", "name": "ordinary_tool", "args": {}}],
+        tool_map={"ordinary_tool": _UntrustedResultTool()},
+    )
+
+    assert "preserve_model_content" not in outputs[0]
+
+
+@pytest.mark.asyncio
 async def test_execute_tool_calls_does_not_auto_retry_unknown_side_effect_tool(monkeypatch):
     monkeypatch.setattr(settings, "tool_execution_timeout", 1)
     calls = 0

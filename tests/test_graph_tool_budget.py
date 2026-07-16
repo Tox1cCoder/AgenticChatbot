@@ -308,3 +308,36 @@ def test_apply_tool_outputs_lifts_but_does_not_persist_internal_rich_candidates(
     assert state["context"]["rich_item_candidates"] == [candidate]
     assert "_rich_item_candidates" not in artifact
     assert "_rich_item_candidates" not in state["context"]["tool_artifacts"][0]
+
+
+def test_apply_tool_outputs_preserves_marked_content_but_truncates_ordinary_output(monkeypatch):
+    monkeypatch.setattr(settings, "tool_result_max_chars", 12)
+    monkeypatch.setattr(settings, "tool_result_truncation_suffix", "[truncated]")
+    graph = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    state = {"messages": [], "context": {}}
+    preserved_content = '{"untrusted_terminal_output":"complete terminal text Ω"}'
+    ordinary_content = "ordinary output that exceeds the configured limit"
+
+    graph._apply_tool_outputs_to_state(
+        state,
+        tool_outputs=[
+            {
+                "tool_call_id": "skill-error-1",
+                "name": "run_skill_command",
+                "content": preserved_content,
+                "preserve_model_content": True,
+            },
+            {
+                "tool_call_id": "ordinary-1",
+                "name": "ordinary_tool",
+                "content": ordinary_content,
+            },
+        ],
+        truncate_outputs=True,
+    )
+
+    preserved_message, ordinary_message = state["messages"]
+    assert preserved_message.content == preserved_content
+    assert "preserve_model_content" not in preserved_message.additional_kwargs
+    assert ordinary_message.content != ordinary_content
+    assert ordinary_message.content.endswith("[truncated]")

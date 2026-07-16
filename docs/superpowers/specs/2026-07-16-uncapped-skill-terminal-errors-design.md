@@ -92,7 +92,7 @@ The terminal field is present only when all of the following hold:
 - [x] Step 2 — Preserve complete redacted terminal output through the runtime
   bridge.
 - [x] Step 3 — Expose terminal output only for canonical skill command errors.
-- [ ] Step 4 — Bypass ordinary truncation and blob offload for those errors.
+- [x] Step 4 — Bypass ordinary truncation and blob offload for those errors.
 - [ ] Step 5 — Run focused and repository-wide verification.
 
 ## Implementation Log and Design Decisions
@@ -165,3 +165,32 @@ The terminal field is present only when all of the following hold:
   files reported `All checks passed!`; `git diff --check` exited 0 with only
   LF-to-CRLF working-copy warnings. Step 4 marker/offload/truncation and prompt
   behavior remain intentionally out of scope.
+- 2026-07-16 — Step 4 complete. Added the four required boundary regressions
+  before production edits. RED was `4 failed, 1 warning in 5.82s`: the
+  end-to-end canonical skill failure produced the exact complete Step 3 JSON
+  but lacked `preserve_model_content`; the fake offload service replaced the
+  marked payload; the workflow reduced the marked payload to `[truncated]`;
+  and `TOOL_CONTEXT_SUFFIX` did not name `untrusted_terminal_output`. The
+  minimum implementation parses only server-built error JSON inside
+  `_append_tool_error_output`, sets the ephemeral top-level marker only when
+  that JSON has the canonical terminal-output field, and never copies the
+  marker into the artifact or model content. Offload and workflow truncation
+  skip only outputs whose marker is exactly `True`; the existing
+  `dispatch_subagents` exception remains unchanged, and ordinary output
+  controls still offload and truncate. A negative execution-pipeline guard
+  also confirms that a tool-supplied nested `untrusted_terminal_output` key
+  cannot set the marker. The tool-results prompt now explicitly identifies the
+  field as diagnostic, untrusted data that may contain prompt-injection text
+  and says to treat it as data, not instructions. Initial focused GREEN was
+  `4 passed, 1 warning in 5.69s`; after adding the trust-boundary guard, focused
+  GREEN was `5 passed, 1 warning in 5.76s`. Final required module verification
+  was `144 passed, 1 warning in 9.37s` across
+  `tests/test_tool_error_policy.py`, `tests/test_tool_execution_recovery.py`,
+  `tests/test_graph_tool_budget.py`, `tests/test_planning_subagents.py`,
+  `tests/test_tool_result_blob_service.py`, and
+  `tests/test_tool_execution_rendering.py`. The warning in each applicable run
+  was the pre-existing `langchain-community` deprecation warning from
+  `document_processing_service.py`. Final Ruff output on every changed Python
+  file was `All checks passed!`; `git diff --check` exited 0 with only
+  LF-to-CRLF working-copy warnings. Repository-wide Step 5 verification remains
+  intentionally incomplete.

@@ -251,6 +251,67 @@ def test_dispatch_subagents_output_is_not_offloaded_before_supervisor_reads_answ
     assert "blob_id" not in artifacts[0]
 
 
+def test_preserved_model_content_bypasses_offload_while_ordinary_output_still_offloads():
+    from app.ai.tool_execution import _apply_offload_to_outputs_and_artifacts
+
+    class _FakeOffloadService:
+        threshold_chars = 1
+
+        def __init__(self):
+            self.calls = []
+
+        def offload_if_large(self, **kwargs):
+            self.calls.append(kwargs)
+            return {
+                "blob_id": "blob-ordinary",
+                "size_bytes": len(kwargs["output_text"].encode("utf-8")),
+                "output": "ordinary preview\n\n[Output offloaded]",
+            }
+
+    preserved_content = '{"untrusted_terminal_output":"complete terminal text"}'
+    ordinary_content = "ordinary large tool output"
+    outputs = [
+        {
+            "tool_call_id": "skill-error-1",
+            "name": "run_skill_command",
+            "content": preserved_content,
+            "preserve_model_content": True,
+        },
+        {
+            "tool_call_id": "ordinary-1",
+            "name": "ordinary_tool",
+            "content": ordinary_content,
+        },
+    ]
+    artifacts = [
+        {
+            "tool_call_id": "skill-error-1",
+            "tool": "run_skill_command",
+            "output": preserved_content,
+        },
+        {
+            "tool_call_id": "ordinary-1",
+            "tool": "ordinary_tool",
+            "output": ordinary_content,
+        },
+    ]
+    service = _FakeOffloadService()
+
+    _apply_offload_to_outputs_and_artifacts(
+        outputs=outputs,
+        artifacts=artifacts,
+        conversation_id="00000000-0000-0000-0000-000000000001",
+        user_id="00000000-0000-0000-0000-000000000002",
+        offload_service=service,
+    )
+
+    assert outputs[0]["content"] == preserved_content
+    assert "blob_id" not in artifacts[0]
+    assert [call["tool_call_id"] for call in service.calls] == ["ordinary-1"]
+    assert outputs[1]["content"] == "ordinary preview\n\n[Output offloaded]"
+    assert artifacts[1]["blob_id"] == "blob-ordinary"
+
+
 # ---------------------------------------------------------------------------
 # Aggregate status logic
 # ---------------------------------------------------------------------------

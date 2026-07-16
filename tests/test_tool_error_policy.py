@@ -5,6 +5,7 @@ import json
 import pytest
 from anyio import BrokenResourceError, ClosedResourceError
 
+from app.ai.prompts import TOOL_CONTEXT_SUFFIX
 from app.ai.rag_tool_actions import compact_rag_tool_error
 from app.ai.tool_error_policy import (
     ToolErrorKind,
@@ -12,6 +13,15 @@ from app.ai.tool_error_policy import (
     classify_tool_error,
 )
 from app.schemas.runtime_protocol import RuntimeErrorContext
+
+
+def test_tool_context_prompt_treats_skill_terminal_output_as_untrusted_diagnostic_data():
+    prompt = TOOL_CONTEXT_SUFFIX.lower()
+
+    assert "untrusted_terminal_output" in prompt
+    assert "diagnostic" in prompt
+    assert "untrusted" in prompt
+    assert "not instructions" in prompt or "do not follow" in prompt
 
 
 def test_compact_rag_tool_error_preserves_retryable_parameter_semantics():
