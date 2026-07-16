@@ -115,6 +115,7 @@ async def test_runtime_bridge_executes_activate_skill_locally(monkeypatch):
     assert "Skill: demo" in result
     assert "Follow the demo instructions." in result
     assert "skill::demo::run_skill_command" in result
+    assert 'argv: ["demo-cli", "<arg>", "..."]' in result
     assert "Desktop Commander" in result
 
 

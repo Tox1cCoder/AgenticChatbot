@@ -83,3 +83,26 @@ The terminal field is present only when all of the following hold:
 - Skill terminal errors bypass workflow truncation and tool-result offload.
 - Existing skill execution, runtime bridge, tool error, and workflow suites
   remain green, followed by repository-wide Ruff and the full test suite.
+
+## Implementation Progress
+
+- [x] Step 0 — Create an isolated implementation worktree and preserve the
+  existing command-schema and activation-text changes.
+- [ ] Step 1 — Remove the skill process-output capture ceiling.
+- [ ] Step 2 — Preserve complete redacted terminal output through the runtime
+  bridge.
+- [ ] Step 3 — Expose terminal output only for canonical skill command errors.
+- [ ] Step 4 — Bypass ordinary truncation and blob offload for those errors.
+- [ ] Step 5 — Run focused and repository-wide verification.
+
+## Implementation Log and Design Decisions
+
+- 2026-07-16 — Step 0 complete. Created the global
+  `feature/uncapped-skill-terminal-errors` worktree so the original dirty
+  working tree remains untouched. Applied the four-file user patch and
+  confirmed its Git patch hash matches the source (`6732f2a49c6f6dc7eba8423371ff9117f73d26e9`).
+  The worktree intentionally reuses the repository's ignored `.venv` by
+  absolute path; that interpreter imports `client_backend` from the worktree,
+  reports no broken requirements, and passed the two affected baseline modules
+  (`13 passed`). This preserves the command-schema and activation guidance as
+  prerequisite behavior rather than folding it into the terminal-error design.

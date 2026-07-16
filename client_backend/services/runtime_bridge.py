@@ -681,11 +681,14 @@ class RuntimeBridgeService:
 
         readiness = SkillRuntimeManager().evaluate_readiness(skill)
         if readiness.status == "ready":
+            command = readiness.commands[0]
             runtime_footer = (
                 f"Runtime status: ready\n"
                 f"Command binding: `skill::{skill.name}::run_skill_command`.\n"
                 "The activation service appends the exact model-callable tool name; "
-                "use that exposed name with an argv array, not this internal binding id.\n"
+                "use that exposed name, not this internal binding id.\n"
+                f"The argv array must start with the owned command, for example: "
+                f'argv: ["{command}", "<arg>", "..."].\n'
                 "Do not use Desktop Commander or search for another shell executor "
                 "for this skill's commands."
             )
