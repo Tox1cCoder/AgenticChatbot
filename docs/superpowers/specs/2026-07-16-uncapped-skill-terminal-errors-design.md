@@ -88,7 +88,7 @@ The terminal field is present only when all of the following hold:
 
 - [x] Step 0 — Create an isolated implementation worktree and preserve the
   existing command-schema and activation-text changes.
-- [ ] Step 1 — Remove the skill process-output capture ceiling.
+- [x] Step 1 — Remove the skill process-output capture ceiling.
 - [ ] Step 2 — Preserve complete redacted terminal output through the runtime
   bridge.
 - [ ] Step 3 — Expose terminal output only for canonical skill command errors.
@@ -106,3 +106,17 @@ The terminal field is present only when all of the following hold:
   reports no broken requirements, and passed the two affected baseline modules
   (`13 passed`). This preserves the command-schema and activation guidance as
   prerequisite behavior rather than folding it into the terminal-error design.
+- 2026-07-16 — Step 1 complete. Replaced the artificial lowered-limit test with
+  a real command that writes 1,000,001 bytes and requires byte-for-byte complete
+  `result` and `stdout` values. RED was
+  `1 failed in 0.46s`: the assertion received
+  `{'code': 'OUTPUT_TOO_LARGE', 'message': 'skill command output exceeded
+  1000000 bytes', 'repair': None}`. Removed only the skill execution engine's
+  `MAX_OUTPUT_BYTES`, `_OutputLimitExceeded`, and output-limit error path;
+  stdout and stderr still drain concurrently, while existing timeout cleanup,
+  process-tree termination, decoding, newline normalization, and configured-
+  secret redaction remain in place. GREEN was `1 passed in 0.42s`. Required
+  verification then reported `20 passed in 2.30s` for
+  `tests/client_backend/test_skill_execution_engine.py`, `All checks passed!`
+  from Ruff on both changed Python files, and exit code 0 from
+  `git diff --check` (with only Git's LF-to-CRLF working-copy warnings).

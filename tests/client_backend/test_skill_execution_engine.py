@@ -15,7 +15,6 @@ from shared.skills.errors import (
     COMMAND_NOT_FOUND,
     EXECUTION_TIMEOUT,
     INVALID_ARGUMENTS,
-    OUTPUT_TOO_LARGE,
     PERMISSION_REQUIRED,
     SKILL_RUNTIME_STALE,
 )
@@ -449,9 +448,9 @@ async def test_windows_skill_command_is_released_only_after_job_attachment(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_output_limit_is_enforced(tmp_path, monkeypatch):
-    skill = _skill(tmp_path, "print('x' * 100)\n")
-    monkeypatch.setattr(execution_module, "MAX_OUTPUT_BYTES", 20)
+async def test_output_larger_than_one_megabyte_is_captured_completely(tmp_path):
+    output = "x" * 1_000_001
+    skill = _skill(tmp_path, "import sys\nsys.stdout.write('x' * 1_000_001)\n")
 
     envelope = await _engine(skill).execute(
         "skill::demo-skill::run_skill_command",
@@ -459,8 +458,9 @@ async def test_output_limit_is_enforced(tmp_path, monkeypatch):
         _context(),
     )
 
-    assert envelope["ok"] is False
-    assert envelope["error"]["code"] == OUTPUT_TOO_LARGE
+    assert envelope["ok"] is True, envelope.get("error")
+    assert envelope["result"] == output
+    assert envelope["stdout"] == output
 
 
 @pytest.mark.asyncio
