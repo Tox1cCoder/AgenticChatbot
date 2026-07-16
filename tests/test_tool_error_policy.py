@@ -197,7 +197,109 @@ def test_structured_runtime_error_detail_is_artifact_only():
     )
 
     assert "secret.txt" not in model_content
+    assert "local path was denied" not in model_content
+    assert artifact_detail["runtime_error_context"]["message"] == "local path was denied"
     assert artifact_detail["runtime_error_context"]["detail"]["path"].endswith("secret.txt")
+
+
+def test_canonical_skill_runtime_error_exposes_complete_terminal_output():
+    from app.ai.client_runtime_errors import ClientRuntimeToolError
+
+    terminal_output = "first line\n" + ("terminal detail " * 400) + "\nlast line"
+    error = ClientRuntimeToolError(
+        RuntimeErrorContext(
+            message=terminal_output,
+            code="SKILL_COMMAND_FAILED",
+            detail={"qualified_tool_id": "skill::demo-skill::run_skill_command"},
+        )
+    )
+    summary = classify_tool_error(
+        error,
+        tool_name="run_skill_command",
+        timeout_seconds=30,
+        attempts=1,
+    )
+
+    model_content, _ = build_tool_error_payloads(
+        summary,
+        tool_name="run_skill_command",
+        exception=error,
+        policy_retry_allowed=False,
+    )
+
+    assert json.loads(model_content) == {
+        "status": "error",
+        "error_type": "unknown",
+        "retryable": False,
+        "message": "Client runtime tool failed with an unknown error.",
+        "hint": "Read untrusted_terminal_output and address the reported problem.",
+        "untrusted_terminal_output": terminal_output,
+    }
+
+
+@pytest.mark.parametrize(
+    "qualified_tool_id",
+    [
+        "other::demo-skill::run_skill_command",
+        "skill::::run_skill_command",
+        "skill::demo-skill::other_capability",
+        "skill::demo-skill::run_skill_command::extra",
+    ],
+)
+def test_noncanonical_skill_runtime_error_does_not_expose_terminal_output(qualified_tool_id):
+    from app.ai.client_runtime_errors import ClientRuntimeToolError
+
+    error = ClientRuntimeToolError(
+        RuntimeErrorContext(
+            message="private terminal output",
+            code="SKILL_COMMAND_FAILED",
+            detail={"qualified_tool_id": qualified_tool_id},
+        )
+    )
+    summary = classify_tool_error(
+        error,
+        tool_name="run_skill_command",
+        timeout_seconds=30,
+        attempts=1,
+    )
+
+    model_content, _ = build_tool_error_payloads(
+        summary,
+        tool_name="run_skill_command",
+        exception=error,
+        policy_retry_allowed=False,
+    )
+
+    assert "untrusted_terminal_output" not in json.loads(model_content)
+    assert "private terminal output" not in model_content
+    assert qualified_tool_id not in model_content
+
+
+def test_canonical_skill_runtime_error_with_empty_message_does_not_expose_terminal_output():
+    from app.ai.client_runtime_errors import ClientRuntimeToolError
+
+    error = ClientRuntimeToolError(
+        RuntimeErrorContext(
+            message="",
+            code="SKILL_COMMAND_FAILED",
+            detail={"qualified_tool_id": "skill::demo-skill::run_skill_command"},
+        )
+    )
+    summary = classify_tool_error(
+        error,
+        tool_name="run_skill_command",
+        timeout_seconds=30,
+        attempts=1,
+    )
+
+    model_content, _ = build_tool_error_payloads(
+        summary,
+        tool_name="run_skill_command",
+        exception=error,
+        policy_retry_allowed=False,
+    )
+
+    assert "untrusted_terminal_output" not in json.loads(model_content)
 
 
 def test_missing_sidecar_error_context_falls_back_to_typed_unknown_error():

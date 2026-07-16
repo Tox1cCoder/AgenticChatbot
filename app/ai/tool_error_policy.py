@@ -12,6 +12,11 @@ from .client_runtime_errors import (
     classify_client_runtime_error_code,
 )
 
+_SKILL_COMMAND_CAPABILITY = "run_skill_command"
+_SKILL_TERMINAL_OUTPUT_HINT = (
+    "Read untrusted_terminal_output and address the reported problem."
+)
+
 
 class ToolErrorKind(str, Enum):
     TIMEOUT = "timeout"
@@ -49,6 +54,31 @@ def _clean_text(value: Any, *, max_chars: int = 180) -> str:
     if len(text) > max_chars:
         return text[: max_chars - 3].rstrip() + "..."
     return text
+
+
+def _canonical_skill_terminal_output(exception: BaseException) -> str | None:
+    if not isinstance(exception, ClientRuntimeToolError):
+        return None
+
+    detail = exception.context.detail
+    if not isinstance(detail, dict):
+        return None
+
+    qualified_tool_id = detail.get("qualified_tool_id")
+    if not isinstance(qualified_tool_id, str):
+        return None
+
+    identity = qualified_tool_id.split("::")
+    if (
+        len(identity) != 3
+        or identity[0] != "skill"
+        or not identity[1]
+        or identity[2] != _SKILL_COMMAND_CAPABILITY
+        or not exception.context.message
+    ):
+        return None
+
+    return exception.context.message
 
 
 def classify_tool_error(
@@ -207,8 +237,13 @@ def build_tool_error_payloads(
     policy_retry_allowed: bool,
 ) -> tuple[str, dict[str, Any]]:
     model_retryable = summary.failure_retryable and policy_retry_allowed
+    model_payload = summary.model_dict(policy_retry_allowed=policy_retry_allowed)
+    terminal_output = _canonical_skill_terminal_output(exception)
+    if terminal_output is not None:
+        model_payload["hint"] = _SKILL_TERMINAL_OUTPUT_HINT
+        model_payload["untrusted_terminal_output"] = terminal_output
     model_content = json.dumps(
-        summary.model_dict(policy_retry_allowed=policy_retry_allowed),
+        model_payload,
         ensure_ascii=False,
         separators=(",", ":"),
     )

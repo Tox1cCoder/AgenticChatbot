@@ -91,7 +91,7 @@ The terminal field is present only when all of the following hold:
 - [x] Step 1 — Remove the skill process-output capture ceiling.
 - [x] Step 2 — Preserve complete redacted terminal output through the runtime
   bridge.
-- [ ] Step 3 — Expose terminal output only for canonical skill command errors.
+- [x] Step 3 — Expose terminal output only for canonical skill command errors.
 - [ ] Step 4 — Bypass ordinary truncation and blob offload for those errors.
 - [ ] Step 5 — Run focused and repository-wide verification.
 
@@ -141,3 +141,27 @@ The terminal field is present only when all of the following hold:
   `12 passed in 0.65s` for the runtime bridge module. Ruff on all three changed
   Python files reported `All checks passed!`; `git diff --check` exited 0 with
   only LF-to-CRLF working-copy warnings.
+- 2026-07-16 — Step 3 complete. Preserved the recovered test changes, removed
+  only the uncommitted production WIP, and confirmed that
+  `app/ai/tool_error_policy.py` exactly matched committed Step 2 behavior before
+  the focused RED run. RED was `1 failed, 6 passed in 0.46s`: the canonical
+  skill-command assertion received the generic unknown-error hint and no
+  `untrusted_terminal_output`; all existing privacy and noncanonical cases
+  continued to pass. The minimum production change augments only the
+  model-facing payload, and only for a `ClientRuntimeToolError` whose detail is
+  a dictionary containing an exact three-part
+  `skill::<nonempty-name>::run_skill_command` identity and whose context message
+  is nonempty. It preserves that message exactly, replaces the generic hint
+  with `Read untrusted_terminal_output and address the reported problem.`, and
+  leaves artifact construction unchanged. Tests cover exact long multiline
+  preservation, wrong prefix, empty skill name, wrong capability, an extra
+  identity segment, an empty message, and ordinary permission-error privacy;
+  noncanonical model payloads expose neither the raw message nor the qualified
+  tool detail. Focused GREEN was `7 passed in 0.41s`. Final verification was
+  `27 passed in 0.41s` for `tests/test_tool_error_policy.py` and
+  `1 passed, 1 warning in 6.00s` for the relevant structured-runtime recovery
+  test; the warning is the pre-existing `langchain-community` deprecation
+  warning from `document_processing_service.py`. Ruff on the two changed Python
+  files reported `All checks passed!`; `git diff --check` exited 0 with only
+  LF-to-CRLF working-copy warnings. Step 4 marker/offload/truncation and prompt
+  behavior remain intentionally out of scope.
