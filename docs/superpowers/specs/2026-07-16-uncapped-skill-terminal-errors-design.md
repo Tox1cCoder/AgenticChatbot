@@ -194,3 +194,31 @@ The terminal field is present only when all of the following hold:
   file was `All checks passed!`; `git diff --check` exited 0 with only
   LF-to-CRLF working-copy warnings. Repository-wide Step 5 verification remains
   intentionally incomplete.
+- 2026-07-16 — Step 4 review hardening complete. Review identified that the
+  Step 3 terminal-output decision trusted only client runtime detail and that
+  Step 4 reconstructed its preservation decision by reparsing presentation
+  JSON. Added regressions first for internal and client-MCP invocations forging
+  canonical skill detail, a `client_skill` invocation whose trusted and runtime
+  qualified IDs disagree, a matching canonical `client_skill` using the actual
+  nonzero-exit `RUNTIME_ERROR` code, fail-closed direct builder calls, and
+  internal-signal consumption. RED was
+  `9 failed, 2 passed, 65 deselected, 1 warning in 6.09s`: the builder lacked
+  trusted invocation arguments, omitted an explicit preservation signal, and
+  exposed forged or mismatched terminal output. The payload builder now
+  requires the server-owned invocation origin to equal `client_skill`, the
+  trusted invocation ID to have the exact
+  `skill::<nonempty-name>::run_skill_command` form, and runtime detail to equal
+  that trusted ID before exposing terminal output. Optional identity arguments
+  fail closed for static/non-policy callers. Error-code eligibility was not
+  added or changed. The policy-governed exception path passes its resolved
+  identity into the builder, which emits `_preserve_model_content` only for an
+  eligible payload; `_append_tool_error_output` pops that private signal and
+  maps it to the ephemeral public marker before artifact persistence. No JSON
+  reparsing remains, and tests confirm the private signal does not leak to
+  outputs, renders, artifacts, or `ToolMessage` metadata. Focused GREEN was
+  `11 passed, 65 deselected, 1 warning in 5.86s`. Final six-module verification
+  was `152 passed, 1 warning in 9.64s`; the warning remains the pre-existing
+  `langchain-community` deprecation warning from
+  `document_processing_service.py`. Ruff on all changed Python files reported
+  `All checks passed!`; `git diff --check` exited 0 with only LF-to-CRLF
+  working-copy warnings. Step 5 remains intentionally incomplete.

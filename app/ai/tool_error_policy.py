@@ -16,6 +16,7 @@ _SKILL_COMMAND_CAPABILITY = "run_skill_command"
 _SKILL_TERMINAL_OUTPUT_HINT = (
     "Read untrusted_terminal_output and address the reported problem."
 )
+PRESERVE_MODEL_CONTENT_ARTIFACT_KEY = "_preserve_model_content"
 
 
 class ToolErrorKind(str, Enum):
@@ -56,24 +57,34 @@ def _clean_text(value: Any, *, max_chars: int = 180) -> str:
     return text
 
 
-def _canonical_skill_terminal_output(exception: BaseException) -> str | None:
-    if not isinstance(exception, ClientRuntimeToolError):
+def _canonical_skill_terminal_output(
+    exception: BaseException,
+    *,
+    invocation_tool_origin: str | None,
+    invocation_qualified_tool_id: str | None,
+) -> str | None:
+    if (
+        not isinstance(exception, ClientRuntimeToolError)
+        or invocation_tool_origin != "client_skill"
+        or not isinstance(invocation_qualified_tool_id, str)
+    ):
+        return None
+
+    invocation_identity = invocation_qualified_tool_id.split("::")
+    if (
+        len(invocation_identity) != 3
+        or invocation_identity[0] != "skill"
+        or not invocation_identity[1]
+        or invocation_identity[2] != _SKILL_COMMAND_CAPABILITY
+    ):
         return None
 
     detail = exception.context.detail
     if not isinstance(detail, dict):
         return None
 
-    qualified_tool_id = detail.get("qualified_tool_id")
-    if not isinstance(qualified_tool_id, str):
-        return None
-
-    identity = qualified_tool_id.split("::")
     if (
-        len(identity) != 3
-        or identity[0] != "skill"
-        or not identity[1]
-        or identity[2] != _SKILL_COMMAND_CAPABILITY
+        detail.get("qualified_tool_id") != invocation_qualified_tool_id
         or not exception.context.message
     ):
         return None
@@ -235,10 +246,16 @@ def build_tool_error_payloads(
     tool_name: str,
     exception: BaseException,
     policy_retry_allowed: bool,
+    invocation_tool_origin: str | None = None,
+    invocation_qualified_tool_id: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     model_retryable = summary.failure_retryable and policy_retry_allowed
     model_payload = summary.model_dict(policy_retry_allowed=policy_retry_allowed)
-    terminal_output = _canonical_skill_terminal_output(exception)
+    terminal_output = _canonical_skill_terminal_output(
+        exception,
+        invocation_tool_origin=invocation_tool_origin,
+        invocation_qualified_tool_id=invocation_qualified_tool_id,
+    )
     if terminal_output is not None:
         model_payload["hint"] = _SKILL_TERMINAL_OUTPUT_HINT
         model_payload["untrusted_terminal_output"] = terminal_output
@@ -260,4 +277,6 @@ def build_tool_error_payloads(
     }
     if isinstance(exception, ClientRuntimeToolError):
         artifact_detail["runtime_error_context"] = exception.context.model_dump(mode="json")
+    if terminal_output is not None:
+        artifact_detail[PRESERVE_MODEL_CONTENT_ARTIFACT_KEY] = True
     return model_content, artifact_detail

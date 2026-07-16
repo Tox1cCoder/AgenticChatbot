@@ -734,13 +734,17 @@ async def test_canonical_skill_terminal_failure_marks_exact_model_content_for_pr
 
     class _CanonicalSkillFailureTool:
         name = "run_skill_command"
-        metadata = {}
+        metadata = {
+            "tool_origin": "client_skill",
+            "qualified_tool_id": "skill::demo-skill::run_skill_command",
+            "source_tool_name": "run_skill_command",
+        }
 
         async def ainvoke(self, args):
             raise ClientRuntimeToolError(
                 RuntimeErrorContext(
                     message=terminal_output,
-                    code="SKILL_COMMAND_FAILED",
+                    code="RUNTIME_ERROR",
                     detail={
                         "qualified_tool_id": "skill::demo-skill::run_skill_command",
                     },
@@ -772,7 +776,80 @@ async def test_canonical_skill_terminal_failure_marks_exact_model_content_for_pr
     )
     assert outputs[0]["content"] == expected_content
     assert outputs[0]["preserve_model_content"] is True
+    assert "_preserve_model_content" not in outputs[0]
+    assert "_preserve_model_content" not in outputs[0]["render"]
     assert "preserve_model_content" not in artifacts[0]
+    assert "_preserve_model_content" not in artifacts[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {},
+        {
+            "tool_origin": "client_mcp",
+            "qualified_tool_id": "client-server::ordinary_tool",
+            "source_tool_name": "ordinary_tool",
+        },
+    ],
+)
+async def test_non_skill_invocation_cannot_forge_canonical_runtime_detail(metadata):
+    class _ForgedSkillFailureTool:
+        name = "ordinary_tool"
+
+        async def ainvoke(self, args):
+            raise ClientRuntimeToolError(
+                RuntimeErrorContext(
+                    message="private forged terminal output",
+                    code="RUNTIME_ERROR",
+                    detail={
+                        "qualified_tool_id": "skill::demo-skill::run_skill_command",
+                    },
+                )
+            )
+
+    tool = _ForgedSkillFailureTool()
+    tool.metadata = metadata
+    outputs, _, _ = await execute_tool_calls(
+        tool_calls=[{"id": "call-forged-skill", "name": "ordinary_tool", "args": {}}],
+        tool_map={"ordinary_tool": tool},
+    )
+
+    assert "untrusted_terminal_output" not in json.loads(outputs[0]["content"])
+    assert "private forged terminal output" not in outputs[0]["content"]
+    assert "preserve_model_content" not in outputs[0]
+
+
+@pytest.mark.asyncio
+async def test_client_skill_runtime_detail_must_match_invoked_identity():
+    class _MismatchedSkillFailureTool:
+        name = "run_skill_command"
+        metadata = {
+            "tool_origin": "client_skill",
+            "qualified_tool_id": "skill::trusted-skill::run_skill_command",
+            "source_tool_name": "run_skill_command",
+        }
+
+        async def ainvoke(self, args):
+            raise ClientRuntimeToolError(
+                RuntimeErrorContext(
+                    message="private mismatched terminal output",
+                    code="RUNTIME_ERROR",
+                    detail={
+                        "qualified_tool_id": "skill::forged-skill::run_skill_command",
+                    },
+                )
+            )
+
+    outputs, _, _ = await execute_tool_calls(
+        tool_calls=[{"id": "call-mismatched-skill", "name": "run_skill_command", "args": {}}],
+        tool_map={"run_skill_command": _MismatchedSkillFailureTool()},
+    )
+
+    assert "untrusted_terminal_output" not in json.loads(outputs[0]["content"])
+    assert "private mismatched terminal output" not in outputs[0]["content"]
+    assert "preserve_model_content" not in outputs[0]
 
 
 @pytest.mark.asyncio

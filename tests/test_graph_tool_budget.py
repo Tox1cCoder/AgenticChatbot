@@ -339,5 +339,6 @@ def test_apply_tool_outputs_preserves_marked_content_but_truncates_ordinary_outp
     preserved_message, ordinary_message = state["messages"]
     assert preserved_message.content == preserved_content
     assert "preserve_model_content" not in preserved_message.additional_kwargs
+    assert "_preserve_model_content" not in preserved_message.additional_kwargs
     assert ordinary_message.content != ordinary_content
     assert ordinary_message.content.endswith("[truncated]")

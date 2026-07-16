@@ -23,6 +23,7 @@ from .client_runtime_tools import (
     is_client_tool,
 )
 from .tool_error_policy import (
+    PRESERVE_MODEL_CONTENT_ARTIFACT_KEY,
     ToolErrorKind,
     ToolErrorSummary,
     build_tool_error_payloads,
@@ -1417,6 +1418,8 @@ async def invoke_tool_with_policy(
             tool_name=tool_name,
             exception=outcome.exception,
             policy_retry_allowed=policy_retry_allowed,
+            invocation_tool_origin=policy.identity.tool_origin,
+            invocation_qualified_tool_id=policy.identity.qualified_tool_id,
         )
         artifact_detail["attempt_history"] = attempt_history[-5:]
         artifact_detail["policy"] = policy_snapshot
@@ -1610,17 +1613,16 @@ async def execute_tool_calls(
             or artifact_detail.get("error_type")
             or "Tool execution failed"
         )
+        preserve_model_content = (
+            artifact_detail.pop(PRESERVE_MODEL_CONTENT_ARTIFACT_KEY, False) is True
+        )
         output = {
             "tool_call_id": tool_call_id,
             "name": tool_name,
             "content": model_content,
             "render": render,
         }
-        try:
-            model_payload = json.loads(model_content)
-        except (TypeError, ValueError):
-            model_payload = None
-        if isinstance(model_payload, dict) and "untrusted_terminal_output" in model_payload:
+        if preserve_model_content:
             output["preserve_model_content"] = True
         outputs.append(output)
         artifact = build_tool_artifact(

@@ -230,11 +230,13 @@ def test_canonical_skill_runtime_error_exposes_complete_terminal_output():
         attempts=1,
     )
 
-    model_content, _ = build_tool_error_payloads(
+    model_content, artifact_detail = build_tool_error_payloads(
         summary,
         tool_name="run_skill_command",
         exception=error,
         policy_retry_allowed=False,
+        invocation_tool_origin="client_skill",
+        invocation_qualified_tool_id="skill::demo-skill::run_skill_command",
     )
 
     assert json.loads(model_content) == {
@@ -245,6 +247,78 @@ def test_canonical_skill_runtime_error_exposes_complete_terminal_output():
         "hint": "Read untrusted_terminal_output and address the reported problem.",
         "untrusted_terminal_output": terminal_output,
     }
+    assert artifact_detail["_preserve_model_content"] is True
+
+
+@pytest.mark.parametrize(
+    ("invocation_tool_origin", "invocation_qualified_tool_id"),
+    [
+        ("internal", "skill::demo-skill::run_skill_command"),
+        ("client_mcp", "skill::demo-skill::run_skill_command"),
+        ("client_skill", "skill::other-skill::run_skill_command"),
+        ("client_skill", "skill::demo-skill::other_capability"),
+    ],
+)
+def test_canonical_runtime_detail_requires_matching_trusted_skill_invocation(
+    invocation_tool_origin,
+    invocation_qualified_tool_id,
+):
+    from app.ai.client_runtime_errors import ClientRuntimeToolError
+
+    error = ClientRuntimeToolError(
+        RuntimeErrorContext(
+            message="private terminal output",
+            code="RUNTIME_ERROR",
+            detail={"qualified_tool_id": "skill::demo-skill::run_skill_command"},
+        )
+    )
+    summary = classify_tool_error(
+        error,
+        tool_name="run_skill_command",
+        timeout_seconds=30,
+        attempts=1,
+    )
+
+    model_content, artifact_detail = build_tool_error_payloads(
+        summary,
+        tool_name="run_skill_command",
+        exception=error,
+        policy_retry_allowed=False,
+        invocation_tool_origin=invocation_tool_origin,
+        invocation_qualified_tool_id=invocation_qualified_tool_id,
+    )
+
+    assert "untrusted_terminal_output" not in json.loads(model_content)
+    assert "private terminal output" not in model_content
+    assert "_preserve_model_content" not in artifact_detail
+
+
+def test_canonical_runtime_detail_fails_closed_without_trusted_invocation_identity():
+    from app.ai.client_runtime_errors import ClientRuntimeToolError
+
+    error = ClientRuntimeToolError(
+        RuntimeErrorContext(
+            message="private terminal output",
+            code="RUNTIME_ERROR",
+            detail={"qualified_tool_id": "skill::demo-skill::run_skill_command"},
+        )
+    )
+    summary = classify_tool_error(
+        error,
+        tool_name="run_skill_command",
+        timeout_seconds=30,
+        attempts=1,
+    )
+
+    model_content, artifact_detail = build_tool_error_payloads(
+        summary,
+        tool_name="run_skill_command",
+        exception=error,
+        policy_retry_allowed=False,
+    )
+
+    assert "untrusted_terminal_output" not in json.loads(model_content)
+    assert "_preserve_model_content" not in artifact_detail
 
 
 @pytest.mark.parametrize(
@@ -278,6 +352,8 @@ def test_noncanonical_skill_runtime_error_does_not_expose_terminal_output(qualif
         tool_name="run_skill_command",
         exception=error,
         policy_retry_allowed=False,
+        invocation_tool_origin="client_skill",
+        invocation_qualified_tool_id="skill::demo-skill::run_skill_command",
     )
 
     assert "untrusted_terminal_output" not in json.loads(model_content)
@@ -307,6 +383,8 @@ def test_canonical_skill_runtime_error_with_empty_message_does_not_expose_termin
         tool_name="run_skill_command",
         exception=error,
         policy_retry_allowed=False,
+        invocation_tool_origin="client_skill",
+        invocation_qualified_tool_id="skill::demo-skill::run_skill_command",
     )
 
     assert "untrusted_terminal_output" not in json.loads(model_content)
