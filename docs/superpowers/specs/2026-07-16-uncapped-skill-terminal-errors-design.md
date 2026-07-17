@@ -266,3 +266,17 @@ The terminal field is present only when all of the following hold:
   existing 5 KB configured-secret redaction regression remains unchanged.
   Review confirmed the production behavior already satisfies this boundary,
   so no production code change was needed.
+- 2026-07-17 — Step 5 final post-review verification. After commit `12d555d`,
+  the complete repository suite reported
+  `1945 passed, 14 skipped, 27 warnings in 101.24s`; the exact 12-file focused
+  matrix, including the new greater-than-one-megabyte stderr regression,
+  reported `217 passed, 1 warning in 12.62s`. Repository Ruff lint reported
+  `All checks passed!`, Ruff format reported `579 files already formatted`, and
+  `git diff --check d7888a4dde922a5bfe89cc464b63faad7c8d57fb...HEAD`
+  exited 0 with no output. Verification again used process-only original
+  environment values and the documented temporary Uvicorn `--reload` server;
+  the server process tree was terminated, port 8000 had no listener, and the
+  ignored take100 fixture directory was cleaned back to only `take100_api.py`.
+  No environment, session, credential, or cache file was copied. The original
+  workspace still has exactly its intended four modified files and patch hash
+  `6732f2a49c6f6dc7eba8423371ff9117f73d26e9`.
