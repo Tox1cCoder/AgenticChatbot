@@ -86,7 +86,7 @@ Two machines on the same account publish independent catalogs and use separate p
 
 Every attempted command writes one profile-local JSONL audit record containing the skill, fixed capability name, redacted arguments, result status, duration, device, and session. Raw command output and secret values are excluded.
 
-Command confinement is not an operating-system sandbox. An approved skill command runs with the sidecar user's filesystem and network privileges, just as coding-agent commands do; install only bundles you trust. The runtime limits command selection, environment/secrets, device routing, time, output, and audit scope, but it does not virtualize the host.
+Command confinement is not an operating-system sandbox. An approved skill command runs with the sidecar user's filesystem and network privileges, just as coding-agent commands do; install only bundles you trust. Skill command stdout/stderr capture has no application-owned byte ceiling. Timeout and process containment, plus configured-secret redaction, remain in force. This command-execution statement does not change unrelated setup, server, native-command, transport, or client-device limits. The runtime limits command selection, environment/secrets, device routing, time, and audit scope, but it does not virtualize the host.
 
 ## Secret API
 

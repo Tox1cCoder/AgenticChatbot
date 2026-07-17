@@ -464,6 +464,31 @@ async def test_output_larger_than_one_megabyte_is_captured_completely(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_nonzero_exit_preserves_stderr_larger_than_one_megabyte(tmp_path):
+    terminal_output = "BEGIN:" + ("e" * 1_000_000) + ":END"
+    expected_message = f"skill command exited with code 37: {terminal_output}"
+    skill = _skill(
+        tmp_path,
+        "import sys\nsys.stderr.write('BEGIN:' + ('e' * 1_000_000) + ':END')\nsys.exit(37)\n",
+    )
+
+    envelope = await _engine(skill).execute(
+        "skill::demo-skill::run_skill_command",
+        {"argv": ["demo-cli"]},
+        _context(),
+    )
+
+    assert len(terminal_output.encode("utf-8")) > 1_000_000
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == "RUNTIME_ERROR"
+    message = envelope["error"]["message"]
+    assert message.startswith("skill command exited with code 37: BEGIN:")
+    assert message.endswith(":END")
+    assert len(message) == len(expected_message)
+    assert message == expected_message
+
+
+@pytest.mark.asyncio
 async def test_nonzero_exit_preserves_complete_redacted_stderr(tmp_path):
     secret = "very-secret"
     terminal_output = f"BEGIN:{secret}:" + ("x" * 5_000) + ":END"

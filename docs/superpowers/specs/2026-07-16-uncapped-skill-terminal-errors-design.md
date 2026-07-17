@@ -251,3 +251,18 @@ The terminal field is present only when all of the following hold:
   remained on port 8000. The original workspace still has exactly the intended
   four modified files, and `git diff | git hash-object --stdin` remains
   `6732f2a49c6f6dc7eba8423371ff9117f73d26e9`.
+- 2026-07-17 — Step 5 final-review follow-up. Clarified the operator guide that
+  skill command stdout/stderr capture has no application-owned byte ceiling,
+  while timeout/process containment and configured-secret redaction remain;
+  unrelated setup, server, native-command, transport, and client-device limits
+  are unchanged. Added a symmetric real-process regression whose nonzero skill
+  command writes 1,000,010 bytes to stderr and verifies the exact
+  `RUNTIME_ERROR` message length and content, including its `BEGIN:`/`:END`
+  boundaries, with no `OUTPUT_TOO_LARGE` behavior. The focused test reported
+  `1 passed, 23 deselected in 0.39s`; the complete execution-engine module
+  reported `24 passed in 2.56s`. Scoped Ruff lint reported
+  `All checks passed!`, Ruff format reported `1 file already formatted`, and
+  `git diff --check` exited 0 with only LF-to-CRLF working-copy warnings. The
+  existing 5 KB configured-secret redaction regression remains unchanged.
+  Review confirmed the production behavior already satisfies this boundary,
+  so no production code change was needed.
