@@ -93,7 +93,7 @@ The terminal field is present only when all of the following hold:
   bridge.
 - [x] Step 3 — Expose terminal output only for canonical skill command errors.
 - [x] Step 4 — Bypass ordinary truncation and blob offload for those errors.
-- [ ] Step 5 — Run focused and repository-wide verification.
+- [x] Step 5 — Run focused and repository-wide verification.
 
 ## Implementation Log and Design Decisions
 
@@ -222,3 +222,32 @@ The terminal field is present only when all of the following hold:
   `document_processing_service.py`. Ruff on all changed Python files reported
   `All checks passed!`; `git diff --check` exited 0 with only LF-to-CRLF
   working-copy warnings. Step 5 remains intentionally incomplete.
+- 2026-07-17 — Step 5 complete. Initial repository-wide lint exposed only
+  pre-existing `shared/skills/__init__.py` import-order and line-length drift;
+  canonical formatting was committed as `25d0caf`. The repository formatter
+  then exposed five actual formatter-only files (feature normalization plus
+  pre-existing `demo.py` and `shared/skills/hashing.py` drift), committed as
+  `fb70a6a`. Fresh final Ruff gates reported `All checks passed!` and
+  `579 files already formatted`. The first full-suite collection attempt also
+  established that `tests/test_take100_api.py` non-hermetically imports the
+  ignored local `skills/take100/take100_api.py`. Copied only that source fixture
+  from the preserved workspace; no `.take100-session.json`, environment file,
+  credential, or cache was copied, and its targeted test reported
+  `4 passed in 0.04s`. The isolated worktree also lacked the ignored non-secret
+  bundle-build fixture and the process environment supplied by the original
+  `.env`; restored only `scripts/build-client-backend-bundle.ps1` on disk and
+  loaded the original environment into verification processes without printing
+  or persisting its values. Representative provider, Gemini-agent, PostgreSQL,
+  checkpoint, and bundle tests reported `7 passed, 2 warnings in 16.74s`.
+  Live integration used the documented Windows-safe Uvicorn `--reload`
+  subprocess form, waited for readiness, and terminated the complete process
+  tree afterward. Final full pytest reported
+  `1944 passed, 14 skipped, 27 warnings in 102.07s`; the exact 12-file focused
+  matrix reported `216 passed, 1 warning in 12.72s`. The range
+  `git diff --check d7888a4dde922a5bfe89cc464b63faad7c8d57fb...HEAD`
+  exited 0 with no output. Tracked feature-worktree status was clean before this
+  required documentation update; the two local fixtures are ignored, the
+  take100 fixture directory contains only `take100_api.py`, and no server
+  remained on port 8000. The original workspace still has exactly the intended
+  four modified files, and `git diff | git hash-object --stdin` remains
+  `6732f2a49c6f6dc7eba8423371ff9117f73d26e9`.
