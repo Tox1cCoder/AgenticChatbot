@@ -585,8 +585,7 @@ class TestWidgetToolExecutionBinding:
                     "name": "widget_create",
                     "args": {
                         "session_id": "current_session",
-                        "widget_type": "table",
-                        "initial_state": '{"rows":[]}',
+                        "initial_state": {"html": "<!doctype html><html></html>", "height": 320},
                     },
                 }
             ],
@@ -624,8 +623,7 @@ class TestWidgetToolExecutionBinding:
                     "name": "widget_create",
                     "args": {
                         "session_id": "manual-session",
-                        "widget_type": "table",
-                        "initial_state": '{"rows":[]}',
+                        "initial_state": {"html": "<!doctype html><html></html>", "height": 320},
                     },
                 }
             ],
@@ -641,8 +639,7 @@ class TestWidgetToolExecutionBinding:
 # ---------------------------------------------------------------------------
 class _WidgetCreateInput(BaseModel):
     session_id: str
-    widget_type: str
-    initial_state: str
+    initial_state: dict[str, Any]
 
 
 class TestWidgetToolBindingWrappers:
@@ -671,8 +668,7 @@ class TestWidgetToolBindingWrappers:
         await wrapped_tools[0].ainvoke(
             {
                 "session_id": "current_session",
-                "widget_type": "table",
-                "initial_state": '{"rows":[]}',
+                "initial_state": {"html": "<!doctype html><html></html>", "height": 320},
             }
         )
 
