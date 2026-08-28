@@ -21,6 +21,8 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
+from langchain_core.messages import ToolMessage
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import Send
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 from typing_extensions import NotRequired, TypedDict
@@ -46,6 +48,7 @@ __all__ = [
     "WorkerTaskProposal",
     "collect_worker_results",
     "dispatch_workers",
+    "planning_control_error",
     "validate_dispatch_call",
 ]
 
@@ -136,6 +139,17 @@ class InvalidPlanningDispatch(ValueError):
         super().__init__(code)
         self.code = code
         self.tool_call_id = tool_call_id
+
+
+def planning_control_error(error: InvalidPlanningDispatch) -> ToolMessage:
+    """Return the one deterministic model-facing rejection for a dispatch call."""
+    return ToolMessage(
+        id=f"planning-control:{error.tool_call_id}",
+        content=f"Planning dispatch refused: {error.code}",
+        name="dispatch_subagents",
+        tool_call_id=error.tool_call_id,
+        status="error",
+    )
 
 
 def _parent_context(
@@ -236,7 +250,7 @@ def validate_dispatch_call(
 class PlanningState(TypedDict):
     """Planning-graph state. Worker messages never appear here."""
 
-    worker_tasks: list[WorkerTask]
+    planning_dispatch: PlanningDispatch
     limits: PlanningLimits
     runtime_request: dict[str, Any]
     worker_results: NotRequired[list[WorkerResult]]
@@ -250,13 +264,7 @@ def dispatch_workers(state: PlanningState) -> list[Send]:
     :func:`validate_dispatch_call`; it never truncates a model request into a
     partial fan-out.
     """
-    tasks = list(state["worker_tasks"])
-
-    seen: set[str] = set()
-    for task in tasks:
-        if task.task_id in seen:
-            raise ValueError(f"duplicate worker task id: {task.task_id!r}")
-        seen.add(task.task_id)
+    tasks = state["planning_dispatch"].tasks
 
     return [
         Send(
@@ -279,11 +287,20 @@ def collect_worker_results(
     an accident of latency and would make the same plan synthesize differently
     on different runs.
     """
-    task_keys = {(task.dispatch_id, task.task_id) for task in tasks}
-    accepted = [
-        result for result in results if (result.dispatch_id, result.task_id) in task_keys
-    ]
-    return sorted(accepted, key=lambda result: (result.position, result.task_id))
+    canonical_tasks = {(task.dispatch_id, task.task_id): task for task in tasks}
+    accepted: list[WorkerResult] = []
+    seen: set[tuple[str, str]] = set()
+    for result in results:
+        identity = (result.dispatch_id, result.task_id)
+        task = canonical_tasks.get(identity)
+        if task is None or result.position != task.position or identity in seen:
+            continue
+        seen.add(identity)
+        accepted.append(result)
+    return sorted(
+        accepted,
+        key=lambda result: canonical_tasks[(result.dispatch_id, result.task_id)].position,
+    )
 
 
 class PlanningOrchestrator:
@@ -297,7 +314,7 @@ class PlanningOrchestrator:
         limits: PlanningLimits,
     ) -> None:
         self._specialist_factory = specialist_factory
-        self._rag_execution_factory = rag_execution_factory
+        self._rag_execution = rag_execution_factory.build()
         self._limits = limits
 
     async def run_worker(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -313,6 +330,8 @@ class PlanningOrchestrator:
                 result = await self._run_rag_worker(task, runtime_request)
             else:
                 result = await self._run_specialist_worker(task, runtime_request)
+        except GraphBubbleUp:
+            raise
         except TimeoutError:
             return {"worker_results": [self._failed(task, "worker_timeout")]}
         except Exception as exc:  # noqa: BLE001 - normalized into a typed result
@@ -349,8 +368,7 @@ class PlanningOrchestrator:
         """RAG workers use the same graph and grounding policy as top-level RAG."""
         from app.ai.workflow.rag_execution import RagExecutionRequest
 
-        run = self._rag_execution_factory.build()
-        result = await run.ainvoke(
+        result = await self._rag_execution.ainvoke(
             RagExecutionRequest(
                 objective=task.objective,
                 conversation_id=runtime_request.get("conversation_id"),
