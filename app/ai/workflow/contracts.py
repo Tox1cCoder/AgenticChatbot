@@ -176,12 +176,15 @@ class WorkerResult(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    dispatch_id: str
     task_id: str = Field(min_length=1, max_length=160)
+    position: int = Field(ge=0)
     agent_id: str = Field(min_length=1, max_length=160)
     status: WorkerStatus
     content: str = ""
     artifacts: tuple[dict[str, JsonValue], ...] = ()
     evidence: tuple[dict[str, JsonValue], ...] = ()
+    images: tuple[dict[str, JsonValue], ...] = ()
     error_code: str | None = None
 
 

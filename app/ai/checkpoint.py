@@ -16,6 +16,7 @@ from app.ai.workflow.contracts import (
     WorkerResult,
     WorkflowError,
 )
+from app.ai.workflow.planning_execution import PlanningDispatch
 from app.core.config import Settings
 
 _CHECKPOINT_ALLOWED_TYPES = (
@@ -32,6 +33,7 @@ _CHECKPOINT_ALLOWED_TYPES = (
     OutcomeProvenance,
     ResponseOutcome,
     WorkerResult,
+    PlanningDispatch,
     WorkflowError,
 )
 

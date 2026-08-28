@@ -45,16 +45,28 @@ def test_transition_reducer_accepts_none_and_single_values():
     assert append_transitions([first], None) == [first]
 
 
-def test_worker_result_reducer_rejects_duplicate_task_ids():
-    first = WorkerResult(task_id="t1", agent_id="search_agent", status="completed", content="a")
-    duplicate = WorkerResult(task_id="t1", agent_id="chat_agent", status="completed", content="b")
-    with pytest.raises(InvalidWorkflowStateUpdate):
-        append_worker_results([first], [duplicate])
+def test_worker_result_identity_is_dispatch_and_task():
+    """A task id may recur in another dispatch, but not in the same dispatch."""
+    first = WorkerResult(
+        dispatch_id="d1", task_id="t1", position=0,
+        agent_id="chat_agent", status="completed", content="one",
+    )
+    second = first.model_copy(update={"dispatch_id": "d2", "content": "two"})
+
+    assert append_worker_results([], [first, second]) == [first, second]
+    with pytest.raises(InvalidWorkflowStateUpdate, match="d1.*t1"):
+        append_worker_results([first], [first])
 
 
 def test_worker_result_reducer_preserves_dispatch_order():
-    first = WorkerResult(task_id="t1", agent_id="search_agent", status="completed", content="a")
-    second = WorkerResult(task_id="t2", agent_id="rag_agent", status="failed", content="")
+    first = WorkerResult(
+        dispatch_id="d1", task_id="t1", position=0,
+        agent_id="search_agent", status="completed", content="a",
+    )
+    second = WorkerResult(
+        dispatch_id="d1", task_id="t2", position=1,
+        agent_id="rag_agent", status="failed", content="",
+    )
     assert append_worker_results([first], [second]) == [first, second]
 
 
@@ -76,6 +88,10 @@ def test_graph_state_declares_v2_routing_identity_fields():
         "pending_transition",
         "agent_outcome",
         "worker_results",
+        "planning_dispatch",
+        "planning_dispatch_waves",
+        "planning_dispatched_task_count",
+        "planning_control_call_id",
         "execution_phase",
         "workflow_error",
     ):

@@ -17,6 +17,7 @@ from app.ai.workflow.contracts import (
     WorkflowError,
     WorkflowRoutingException,
 )
+from app.ai.workflow.planning_execution import WorkerTaskProposal
 
 
 def _agent_response(content: str = "answer") -> AgentResponse:
@@ -139,7 +140,9 @@ def test_a_specialist_outcome_carries_only_server_owned_fields():
 
 def test_worker_result_status_has_no_awaiting_approval():
     result = WorkerResult(
+        dispatch_id="d1",
         task_id="t1",
+        position=0,
         agent_id="search_agent",
         status="completed",
         content="worker output",
@@ -148,7 +151,23 @@ def test_worker_result_status_has_no_awaiting_approval():
     assert "public_messages" not in WorkerResult.model_fields
 
     with pytest.raises(ValidationError):
-        WorkerResult(task_id="t1", agent_id="search_agent", status="awaiting_approval", content="")
+        WorkerResult(
+            dispatch_id="d1", task_id="t1", position=0,
+            agent_id="search_agent", status="awaiting_approval", content="",
+        )
+
+
+def test_model_proposal_cannot_widen_tool_scope():
+    """A model proposal cannot supply server-owned worker tool permissions."""
+    with pytest.raises(ValidationError):
+        WorkerTaskProposal.model_validate(
+            {
+                "task_id": "t1",
+                "objective": "inspect",
+                "agent_id": "chat_agent",
+                "allowed_tool_ids": ["admin::delete"],
+            }
+        )
 
 
 def test_workflow_error_codes_are_closed_and_details_are_json_safe():

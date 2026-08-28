@@ -16,6 +16,7 @@ from app.ai.workflow.contracts import (
     WorkerResult,
     WorkflowError,
 )
+from app.ai.workflow.planning_execution import PlanningDispatch, WorkerTask
 
 _CHECKPOINT_TYPES = (
     AgentType,
@@ -29,6 +30,7 @@ _CHECKPOINT_TYPES = (
     OutcomeProvenance,
     ResponseOutcome,
     WorkerResult,
+    PlanningDispatch,
     WorkflowError,
 )
 
@@ -179,9 +181,24 @@ def _routed_checkpoint_state() -> dict[str, object]:
         ),
         "worker_results": [
             WorkerResult(
-                task_id="t1", agent_id="rag_agent", status="failed", error_code="worker_timeout"
+                dispatch_id="d1", task_id="t1", position=0,
+                agent_id="rag_agent", status="failed", error_code="worker_timeout"
             )
         ],
+        "planning_dispatch": PlanningDispatch(
+            dispatch_id="d1",
+            tool_call_id="call-1",
+            wave=1,
+            tasks=(
+                WorkerTask(
+                    dispatch_id="d1",
+                    task_id="t1",
+                    position=0,
+                    objective="inspect",
+                    agent_id="rag_agent",
+                ),
+            ),
+        ),
         "workflow_error": WorkflowError(
             code="routing_timeout",
             retriable=True,
@@ -214,6 +231,7 @@ def test_checkpoint_serializer_round_trips_v2_contract_types():
     assert isinstance(restored["agent_outcome"], ResponseOutcome)
     assert isinstance(restored["worker_results"][0], WorkerResult)
     assert isinstance(restored["workflow_error"], WorkflowError)
+    assert isinstance(restored["planning_dispatch"], PlanningDispatch)
 
 
 def test_checkpoint_round_trip_preserves_nested_typed_contract_details():

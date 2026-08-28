@@ -15,27 +15,38 @@ is content the orchestrator reads, never instructions it follows.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langgraph.types import Send
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 from typing_extensions import NotRequired, TypedDict
 
 from app.ai.schemas import AgentMessage, AgentResponse, AgentType, MessageRole
 from app.ai.workflow.contracts import OutcomeProvenance, ResponseOutcome, WorkerResult
+from app.ai.workflow.inventory import RoutingInventory
+
+if TYPE_CHECKING:
+    from app.ai.workflow.state import WorkflowState
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "PLANNING_AGENT_ID",
+    "DispatchSubagentsInput",
+    "InvalidPlanningDispatch",
+    "PlanningDispatch",
     "PlanningLimits",
     "PlanningOrchestrator",
     "PlanningState",
     "WorkerTask",
+    "WorkerTaskProposal",
     "collect_worker_results",
     "dispatch_workers",
+    "validate_dispatch_call",
 ]
 
 PLANNING_AGENT_ID = "planning_agent"
@@ -52,6 +63,7 @@ class PlanningLimits(BaseModel):
 
     max_tasks: int = Field(gt=0, le=64)
     max_concurrency: int = Field(gt=0, le=32)
+    max_dispatch_waves: int = Field(gt=0, le=8)
     objective_max_chars: int = Field(gt=0, le=64_000)
     parent_context_max_chars: int = Field(gt=0, le=200_000)
 
@@ -60,6 +72,9 @@ class PlanningLimits(BaseModel):
         return cls(
             max_tasks=int(getattr(settings, "planning_worker_max_tasks", 8)),
             max_concurrency=int(getattr(settings, "planning_worker_max_concurrency", 4)),
+            max_dispatch_waves=int(
+                getattr(settings, "planning_worker_max_dispatch_waves", 2)
+            ),
             objective_max_chars=int(getattr(settings, "planning_worker_objective_max_chars", 4000)),
             parent_context_max_chars=int(
                 getattr(settings, "planning_parent_context_max_chars", 12000)
@@ -67,17 +82,155 @@ class PlanningLimits(BaseModel):
         )
 
 
-class WorkerTask(BaseModel):
-    """One independent unit of delegated work."""
+class WorkerTaskProposal(BaseModel):
+    """Model-owned declaration of work, deliberately without server authority."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     task_id: str = Field(min_length=1, max_length=160)
-    objective: str
+    objective: str = Field(min_length=1, max_length=4000)
     agent_id: str = Field(min_length=1, max_length=160)
-    allowed_tool_ids: tuple[str, ...] = ()
-    model_request: dict[str, Any] | None = None
     related_todo_ids: tuple[str, ...] = ()
+
+
+class DispatchSubagentsInput(BaseModel):
+    """Model-facing control schema for a single atomic Planning dispatch."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    tasks: tuple[WorkerTaskProposal, ...] = Field(min_length=1)
+    rationale: str | None = Field(default=None, max_length=1000)
+
+
+class WorkerTask(BaseModel):
+    """One server-owned, checkpoint-safe unit of delegated work."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    dispatch_id: str
+    task_id: str
+    position: int = Field(ge=0)
+    objective: str = Field(min_length=1, max_length=4000)
+    agent_id: str
+    parent_context: dict[str, JsonValue] = Field(default_factory=dict)
+    allowed_tool_ids: tuple[str, ...] = ()
+    model_request: dict[str, JsonValue] | None = None
+    related_todo_ids: tuple[str, ...] = ()
+
+
+class PlanningDispatch(BaseModel):
+    """One accepted dispatch with stable identity and input ordering."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    dispatch_id: str
+    tool_call_id: str
+    wave: int = Field(ge=1)
+    tasks: tuple[WorkerTask, ...]
+
+
+class InvalidPlanningDispatch(ValueError):
+    """Typed rejection paired with the model's original control call."""
+
+    def __init__(self, code: str, tool_call_id: str) -> None:
+        super().__init__(code)
+        self.code = code
+        self.tool_call_id = tool_call_id
+
+
+def _parent_context(
+    state: WorkflowState, limits: PlanningLimits, tool_call_id: str
+) -> dict[str, JsonValue]:
+    context = state.get("context") or {}
+    if not isinstance(context, dict):
+        raise InvalidPlanningDispatch("invalid_parent_context", tool_call_id)
+    try:
+        encoded = json.dumps(context, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError) as exc:
+        raise InvalidPlanningDispatch("invalid_parent_context", tool_call_id) from exc
+    if len(encoded) > limits.parent_context_max_chars:
+        raise InvalidPlanningDispatch("parent_context_too_long", tool_call_id)
+    return context
+
+
+def _has_handoff_in_current_message(state: WorkflowState) -> bool:
+    messages = state.get("messages") or []
+    if not messages:
+        return False
+    latest = messages[-1]
+    if isinstance(latest, dict):
+        tool_calls = latest.get("tool_calls", [])
+    else:
+        tool_calls = getattr(latest, "tool_calls", [])
+    return any(
+        (call.get("name") if isinstance(call, dict) else getattr(call, "name", None)) == "hand_off"
+        for call in tool_calls or []
+    )
+
+
+def validate_dispatch_call(
+    *,
+    tool_call: dict[str, Any],
+    state: WorkflowState,
+    inventory: RoutingInventory,
+    limits: PlanningLimits,
+    resolve_allowed_tools: Callable[[str, WorkflowState], tuple[str, ...]],
+) -> PlanningDispatch:
+    """Validate a whole model proposal before creating any server-owned task."""
+    tool_call_id = str(tool_call.get("id") or tool_call.get("tool_call_id") or "")
+    if tool_call.get("name") != "dispatch_subagents" or not tool_call_id:
+        raise InvalidPlanningDispatch("invalid_dispatch_call", tool_call_id)
+    if _has_handoff_in_current_message(state):
+        raise InvalidPlanningDispatch("mixed_control_calls", tool_call_id)
+    try:
+        proposal = DispatchSubagentsInput.model_validate(tool_call.get("args") or {})
+    except ValidationError as exc:
+        raise InvalidPlanningDispatch("invalid_dispatch_input", tool_call_id) from exc
+
+    wave = int(state.get("planning_dispatch_waves") or 0) + 1
+    if wave > limits.max_dispatch_waves:
+        raise InvalidPlanningDispatch("max_dispatch_waves_exceeded", tool_call_id)
+    dispatched_task_count = int(state.get("planning_dispatched_task_count") or 0)
+    if len(proposal.tasks) + dispatched_task_count > limits.max_tasks:
+        raise InvalidPlanningDispatch("max_tasks_exceeded", tool_call_id)
+
+    parent_context = _parent_context(state, limits, tool_call_id)
+    seen_task_ids: set[str] = set()
+    for task in proposal.tasks:
+        if task.task_id in seen_task_ids:
+            raise InvalidPlanningDispatch("duplicate_task_id", tool_call_id)
+        seen_task_ids.add(task.task_id)
+        if task.agent_id == PLANNING_AGENT_ID:
+            raise InvalidPlanningDispatch("recursive_planning", tool_call_id)
+        if not inventory.is_routable(task.agent_id):
+            raise InvalidPlanningDispatch("agent_unavailable", tool_call_id)
+        if len(task.objective) > limits.objective_max_chars:
+            raise InvalidPlanningDispatch("objective_too_long", tool_call_id)
+
+    allowed_tools = [
+        tuple(resolve_allowed_tools(task.agent_id, state)) for task in proposal.tasks
+    ]
+
+    dispatch_id = hashlib.sha256(f"{tool_call_id}:{wave}".encode()).hexdigest()[:32]
+    return PlanningDispatch(
+        dispatch_id=dispatch_id,
+        tool_call_id=tool_call_id,
+        wave=wave,
+        tasks=tuple(
+            WorkerTask(
+                dispatch_id=dispatch_id,
+                task_id=task.task_id,
+                position=position,
+                objective=task.objective,
+                agent_id=task.agent_id,
+                parent_context=parent_context,
+                allowed_tool_ids=allowed_tools[position],
+                model_request=state.get("model_request"),
+                related_todo_ids=task.related_todo_ids,
+            )
+            for position, task in enumerate(proposal.tasks)
+        ),
+    )
 
 
 class PlanningState(TypedDict):
@@ -93,10 +246,10 @@ class PlanningState(TypedDict):
 def dispatch_workers(state: PlanningState) -> list[Send]:
     """Fan independent tasks out to per-invocation worker subgraphs.
 
-    Bounding happens here rather than inside the worker so an over-long plan is
-    truncated once, visibly, instead of each worker discovering its own limit.
+    This receives only a dispatch that was fully validated by
+    :func:`validate_dispatch_call`; it never truncates a model request into a
+    partial fan-out.
     """
-    limits = state["limits"]
     tasks = list(state["worker_tasks"])
 
     seen: set[str] = set()
@@ -105,21 +258,15 @@ def dispatch_workers(state: PlanningState) -> list[Send]:
             raise ValueError(f"duplicate worker task id: {task.task_id!r}")
         seen.add(task.task_id)
 
-    bounded = tasks[: limits.max_tasks]
-    if len(tasks) > len(bounded):
-        logger.info("Planning dispatch bounded to %d of %d tasks", len(bounded), len(tasks))
-
     return [
         Send(
             "worker",
             {
-                "task": task.model_copy(
-                    update={"objective": task.objective[: limits.objective_max_chars]}
-                ),
+                "task": task,
                 "runtime_request": state["runtime_request"],
             },
         )
-        for task in bounded
+        for task in tasks
     ]
 
 
@@ -132,8 +279,11 @@ def collect_worker_results(
     an accident of latency and would make the same plan synthesize differently
     on different runs.
     """
-    by_task_id = {result.task_id: result for result in results}
-    return [by_task_id[task.task_id] for task in tasks if task.task_id in by_task_id]
+    task_keys = {(task.dispatch_id, task.task_id) for task in tasks}
+    accepted = [
+        result for result in results if (result.dispatch_id, result.task_id) in task_keys
+    ]
+    return sorted(accepted, key=lambda result: (result.position, result.task_id))
 
 
 class PlanningOrchestrator:
@@ -188,7 +338,10 @@ class PlanningOrchestrator:
             state={},
             extras={"objective": task.objective, "allowed_tool_ids": task.allowed_tool_ids},
         )
-        return await self._specialist_factory.invoke_worker(request, task_id=task.task_id)
+        result = await self._specialist_factory.invoke_worker(request, task_id=task.task_id)
+        return result.model_copy(
+            update={"dispatch_id": task.dispatch_id, "position": task.position}
+        )
 
     async def _run_rag_worker(
         self, task: WorkerTask, runtime_request: dict[str, Any]
@@ -210,7 +363,9 @@ class PlanningOrchestrator:
             )
         )
         return WorkerResult(
+            dispatch_id=task.dispatch_id,
             task_id=task.task_id,
+            position=task.position,
             agent_id=task.agent_id,
             status="completed",
             content=str(getattr(result, "content", "")),
@@ -221,7 +376,9 @@ class PlanningOrchestrator:
     @staticmethod
     def _failed(task: WorkerTask, error_code: str) -> WorkerResult:
         return WorkerResult(
+            dispatch_id=task.dispatch_id,
             task_id=task.task_id,
+            position=task.position,
             agent_id=task.agent_id,
             status="failed",
             content="",

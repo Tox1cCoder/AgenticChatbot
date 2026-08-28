@@ -31,6 +31,7 @@ from app.ai.workflow.contracts import (
     WorkerResult,
     WorkflowError,
 )
+from app.ai.workflow.planning_execution import PlanningDispatch
 
 __all__ = [
     "CHECKPOINT_THREAD_PREFIX",
@@ -67,19 +68,21 @@ def append_worker_results(
     existing: list[WorkerResult] | WorkerResult | None,
     update: list[WorkerResult] | WorkerResult | None,
 ) -> list[WorkerResult]:
-    """Append worker results, rejecting duplicate task IDs.
+    """Append worker results, rejecting duplicate dispatch/task identities.
 
     A duplicate task ID means two branches claimed the same dispatched task;
     silently overwriting one would hide a lost result.
     """
     merged = _as_list(existing)
-    seen = {result.task_id for result in merged}
+    seen = {(result.dispatch_id, result.task_id) for result in merged}
     for result in _as_list(update):
-        if result.task_id in seen:
+        identity = (result.dispatch_id, result.task_id)
+        if identity in seen:
             raise InvalidWorkflowStateUpdate(
-                f"duplicate worker result for task_id={result.task_id!r}"
+                "duplicate worker result for "
+                f"dispatch_id={result.dispatch_id!r}, task_id={result.task_id!r}"
             )
-        seen.add(result.task_id)
+        seen.add(identity)
         merged.append(result)
     return merged
 
@@ -146,6 +149,10 @@ class WorkflowState(TypedDict):
     pending_transition: NotRequired[PendingTransition | None]
     agent_outcome: NotRequired[ResponseOutcome | None]
     worker_results: NotRequired[Annotated[list[WorkerResult], append_worker_results]]
+    planning_dispatch: NotRequired[PlanningDispatch | None]
+    planning_dispatch_waves: NotRequired[int | None]
+    planning_dispatched_task_count: NotRequired[int | None]
+    planning_control_call_id: NotRequired[str | None]
     execution_phase: NotRequired[ExecutionPhase]
     workflow_error: NotRequired[WorkflowError | None]
 
