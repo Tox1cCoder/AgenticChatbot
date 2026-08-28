@@ -16,12 +16,15 @@ is content the orchestrator reads, never instructions it follows.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
-from langchain_core.messages import ToolMessage
+from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
+from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
+from langchain_core.messages import HumanMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Send
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
@@ -43,10 +46,12 @@ __all__ = [
     "PlanningDispatch",
     "PlanningLimits",
     "PlanningOrchestrator",
+    "PlanningWorkerRuntime",
     "PlanningState",
     "WorkerTask",
     "WorkerTaskProposal",
     "collect_worker_results",
+    "build_worker_request",
     "dispatch_workers",
     "planning_control_error",
     "validate_dispatch_call",
@@ -303,6 +308,175 @@ def collect_worker_results(
     )
 
 
+def build_worker_request(task: WorkerTask, state: WorkflowState) -> Any:
+    """Build the one authenticated request a specialist worker receives.
+
+    The objective is a user message, not a system-prompt interpolation.  The
+    parent context and tool/HITL authority stay as server-owned extras so an
+    untrusted task objective cannot reconfigure the worker that reads it.
+    """
+    from app.ai.workflow.specialists import SpecialistRequest
+
+    context = state.get("context") or {}
+    hitl_policy = context.get("hitl_policy", {}) if isinstance(context, dict) else {}
+    attachments = state.get("attachments") or []
+    return SpecialistRequest(
+        agent_id=task.agent_id,
+        conversation_id=state.get("conversation_id"),
+        user_id=state.get("user_id"),
+        device_id=state.get("device_id"),
+        persona=state.get("persona"),
+        model_request=task.model_request,
+        messages=[HumanMessage(content=task.objective)],
+        history=[],
+        state={"attachments": attachments},
+        hitl_policy=hitl_policy,
+        attachments=attachments,
+        extras={
+            "worker": True,
+            "dispatch_id": task.dispatch_id,
+            "task_id": task.task_id,
+            "position": task.position,
+            "parent_context": task.parent_context,
+            "allowed_tool_ids": task.allowed_tool_ids,
+            "hitl_policy": hitl_policy,
+            "custom_agents": state.get("custom_agents") or {},
+        },
+    )
+
+
+class PlanningWorkerRuntime:
+    """Run one scoped worker without creating a nested workflow graph."""
+
+    def __init__(
+        self,
+        *,
+        specialist_factory: Any,
+        rag_execution_graph: Any,
+        custom_definition_resolver: Callable[[WorkerTask, WorkflowState], Any] | None = None,
+    ) -> None:
+        self.specialist_factory = specialist_factory
+        self.rag_execution_graph = rag_execution_graph
+        self._custom_definition_resolver = custom_definition_resolver
+
+    async def run(
+        self,
+        task: WorkerTask,
+        state: WorkflowState,
+        writer: Callable[[dict[str, Any]], Any] | None = None,
+    ) -> WorkerResult:
+        """Return a typed private result or let LangGraph control flow escape."""
+        if callable(writer):
+            writer(
+                {
+                    "type": "planning_worker",
+                    "phase": "start",
+                    "dispatch_id": task.dispatch_id,
+                    "task_id": task.task_id,
+                    "agent_id": task.agent_id,
+                }
+            )
+        if task.agent_id == PLANNING_AGENT_ID:
+            return self._failed(task, "recursive_planning")
+        try:
+            if task.agent_id == RAG_AGENT_ID:
+                result = await self._run_rag(task, state)
+            else:
+                result = await self._run_specialist(task, state)
+        except GraphBubbleUp:
+            raise
+        except (ModelCallLimitExceededError, ToolCallLimitExceededError):
+            result = self._failed(task, "agent_execution_limit")
+        except TimeoutError:
+            result = self._failed(task, "worker_timeout")
+        except KeyError:
+            result = self._failed(task, "agent_unavailable")
+        except Exception as exc:  # noqa: BLE001 - type the worker boundary
+            logger.warning("Planning worker %s failed: %s", task.task_id, exc)
+            result = self._failed(task, "tool_execution_failed")
+        if callable(writer):
+            writer(
+                {
+                    "type": "planning_worker",
+                    "phase": "end",
+                    "dispatch_id": task.dispatch_id,
+                    "task_id": task.task_id,
+                    "agent_id": task.agent_id,
+                    "status": result.status,
+                }
+            )
+        return result
+
+    async def _run_specialist(self, task: WorkerTask, state: WorkflowState) -> WorkerResult:
+        if task.agent_id.startswith("custom_agent:"):
+            definition = (
+                self._custom_definition_resolver(task, state)
+                if self._custom_definition_resolver is not None
+                else None
+            )
+            if definition is None:
+                raise KeyError(task.agent_id)
+            self.specialist_factory.register(definition)
+        request = build_worker_request(task, state)
+        result = await self.specialist_factory.invoke_worker(request, task_id=task.task_id)
+        return result.model_copy(
+            update={
+                "dispatch_id": task.dispatch_id,
+                "position": task.position,
+                "task_id": task.task_id,
+                "agent_id": task.agent_id,
+            }
+        )
+
+    async def _run_rag(self, task: WorkerTask, state: WorkflowState) -> WorkerResult:
+        from app.ai.workflow.rag_execution import RagExecutionRequest
+
+        request = RagExecutionRequest(
+            objective=task.objective,
+            conversation_id=state.get("conversation_id"),
+            user_id=state.get("user_id"),
+            device_id=state.get("device_id"),
+            model_request=task.model_request,
+            allowed_tool_ids=task.allowed_tool_ids,
+            mode="worker",
+            task_id=task.task_id,
+        )
+        invoke = self.rag_execution_graph.ainvoke
+        accepts_context = "context" in inspect.signature(invoke).parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in inspect.signature(invoke).parameters.values()
+        )
+        if accepts_context:
+            result = await invoke(request, context=state)
+        else:
+            # Compatibility for pre-cutover test doubles only.  Do not catch a
+            # runtime TypeError here: it is a real worker failure, not a signal
+            # to replay a tool call without its authenticated context.
+            result = await invoke(request)
+        return WorkerResult(
+            dispatch_id=task.dispatch_id,
+            task_id=task.task_id,
+            position=task.position,
+            agent_id=task.agent_id,
+            status="completed",
+            content=str(getattr(result, "content", "")),
+            evidence=tuple(getattr(result, "evidence", ()) or ()),
+            artifacts=tuple(getattr(result, "artifacts", ()) or ()),
+            images=tuple(getattr(result, "images", ()) or ()),
+        )
+
+    @staticmethod
+    def _failed(task: WorkerTask, error_code: str) -> WorkerResult:
+        return WorkerResult(
+            dispatch_id=task.dispatch_id,
+            task_id=task.task_id,
+            position=task.position,
+            agent_id=task.agent_id,
+            status="failed",
+            error_code=error_code,
+        )
+
+
 class PlanningOrchestrator:
     """Runs one Planning turn's workers and synthesizes their results."""
 
@@ -310,12 +484,18 @@ class PlanningOrchestrator:
         self,
         *,
         specialist_factory: Any,
-        rag_execution_factory: Any,
+        rag_execution_graph: Any,
         limits: PlanningLimits,
+        custom_definition_resolver: Callable[[WorkerTask, WorkflowState], Any] | None = None,
     ) -> None:
         self._specialist_factory = specialist_factory
-        self._rag_execution = rag_execution_factory.build()
         self._limits = limits
+        self._rag_execution = rag_execution_graph
+        self.planning_worker_runtime = PlanningWorkerRuntime(
+            specialist_factory=specialist_factory,
+            rag_execution_graph=rag_execution_graph,
+            custom_definition_resolver=custom_definition_resolver,
+        )
 
     async def run_worker(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Execute one dispatched task and return only its typed result."""
@@ -326,10 +506,7 @@ class PlanningOrchestrator:
             return {"worker_results": [self._failed(task, "recursive_planning")]}
 
         try:
-            if task.agent_id == RAG_AGENT_ID:
-                result = await self._run_rag_worker(task, runtime_request)
-            else:
-                result = await self._run_specialist_worker(task, runtime_request)
+            result = await self.planning_worker_runtime.run(task, runtime_request)
         except GraphBubbleUp:
             raise
         except TimeoutError:
@@ -343,53 +520,13 @@ class PlanningOrchestrator:
     async def _run_specialist_worker(
         self, task: WorkerTask, runtime_request: dict[str, Any]
     ) -> WorkerResult:
-        from app.ai.workflow.specialists import SpecialistRequest
-
-        request = SpecialistRequest(
-            agent_id=task.agent_id,
-            conversation_id=runtime_request.get("conversation_id"),
-            user_id=runtime_request.get("user_id"),
-            device_id=runtime_request.get("device_id"),
-            persona=runtime_request.get("persona"),
-            model_request=task.model_request or runtime_request.get("model_request"),
-            messages=[],
-            history=[],
-            state={},
-            extras={"objective": task.objective, "allowed_tool_ids": task.allowed_tool_ids},
-        )
-        result = await self._specialist_factory.invoke_worker(request, task_id=task.task_id)
-        return result.model_copy(
-            update={"dispatch_id": task.dispatch_id, "position": task.position}
-        )
+        return await self.planning_worker_runtime._run_specialist(task, runtime_request)
 
     async def _run_rag_worker(
         self, task: WorkerTask, runtime_request: dict[str, Any]
     ) -> WorkerResult:
         """RAG workers use the same graph and grounding policy as top-level RAG."""
-        from app.ai.workflow.rag_execution import RagExecutionRequest
-
-        result = await self._rag_execution.ainvoke(
-            RagExecutionRequest(
-                objective=task.objective,
-                conversation_id=runtime_request.get("conversation_id"),
-                user_id=runtime_request.get("user_id"),
-                device_id=runtime_request.get("device_id"),
-                model_request=task.model_request or runtime_request.get("model_request"),
-                allowed_tool_ids=task.allowed_tool_ids,
-                mode="worker",
-                task_id=task.task_id,
-            )
-        )
-        return WorkerResult(
-            dispatch_id=task.dispatch_id,
-            task_id=task.task_id,
-            position=task.position,
-            agent_id=task.agent_id,
-            status="completed",
-            content=str(getattr(result, "content", "")),
-            evidence=tuple(getattr(result, "evidence", ()) or ()),
-            artifacts=tuple(getattr(result, "artifacts", ()) or ()),
-        )
+        return await self.planning_worker_runtime._run_rag(task, runtime_request)
 
     @staticmethod
     def _failed(task: WorkerTask, error_code: str) -> WorkerResult:

@@ -38,6 +38,7 @@ from app.ai.schemas import (
     MessageRole,
 )
 from app.ai.tool_execution_policy import resolve_tool_execution_policy
+from app.ai.workflow.contracts import WorkerResult
 from app.core.config import settings
 
 # ---------------------------------------------------------------------------
@@ -350,6 +351,41 @@ class _StubWorkflow:
             model_override=model_override,
             task_id=task_id,
         )
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_uses_scoped_worker_runtime_when_the_workflow_provides_it():
+    class ScopedWorkflow(_StubWorkflow):
+        planning_worker_runtime = object()
+
+        async def resolve_planning_worker_tool_scope(self, agent_id, state):
+            assert agent_id == "search_agent"
+            assert state["user_id"] == "user-1"
+            return ("server::search",)
+
+        async def run_scoped_planning_worker(self, task, parent_state):
+            self.task = task
+            self.parent_state = parent_state
+            return WorkerResult(
+                dispatch_id=task.dispatch_id,
+                task_id=task.task_id,
+                position=task.position,
+                agent_id=task.agent_id,
+                status="completed",
+                content="scoped result",
+            )
+
+    workflow = ScopedWorkflow(lambda **_kwargs: _ok_response("legacy result"))
+    dispatcher = PlanningSubagentDispatcher(workflow=workflow, settings=settings)
+    result = await dispatcher.dispatch(
+        DispatchSubagentsInput(tasks=[PlanningSubagentTask(**_valid_task("w1", "search_agent"))]),
+        parent_state={"user_id": "user-1", "context": {"hitl_policy": {"enabled": True}}},
+    )
+
+    assert result.results[0].answer == "scoped result"
+    assert workflow.task.objective == _valid_task("w1", "search_agent")["task"]
+    assert workflow.task.allowed_tool_ids == ("server::search",)
+    assert workflow.task.position == 0
 
 
 def _ok_response(content: str) -> AgentResponse:

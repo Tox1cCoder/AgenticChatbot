@@ -162,6 +162,14 @@ def test_graph_registers_validation_and_finalization_nodes(compiled_graph):
     assert nodes >= SPECIALIST_NODE_NAMES
 
 
+def test_rag_uses_its_shared_execution_graph_not_a_parent_tool_stage(compiled_graph):
+    graph = compiled_graph.get_graph()
+    rag_targets = {edge.target for edge in graph.edges if edge.source == "rag_agent"}
+
+    assert "rag_tools" not in graph.nodes
+    assert rag_targets == {"validate_output", "finalize", "resolve_transition"}
+
+
 def test_transition_resolver_is_the_only_route_between_specialists(compiled_graph):
     """Every specialist can reach the resolver, and the resolver reaches them.
 

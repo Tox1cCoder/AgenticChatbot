@@ -346,9 +346,11 @@ class FakeSpecialistFactory:
         self._results = results or {}
         self._raises = raises
         self.worker_calls: list[str] = []
+        self.last_request = None
 
     async def invoke_worker(self, request, *, task_id):
         self.worker_calls.append(task_id)
+        self.last_request = request
         if self._raises is not None:
             raise self._raises
         return self._results.get(
@@ -357,31 +359,27 @@ class FakeSpecialistFactory:
         )
 
 
-class FakeRagFactory:
+class FakeRagGraph:
     def __init__(self):
-        self.build_calls = 0
+        self.compile_count = 1
+        self.invocation_count = 0
 
-    def build(self):
-        self.build_calls += 1
-
-        class _Run:
-            async def ainvoke(self, request, config=None):
-                return SimpleNamespace(
-                    content="grounded worker answer",
-                    abstained=False,
-                    evidence_ids=("E1",),
-                    evidence=({"evidence_id": "E1"},),
-                    artifacts=(),
-                    grounding=SimpleNamespace(validated=True, outcome="accepted"),
-                )
-
-        return _Run()
+    async def ainvoke(self, request, config=None):
+        self.invocation_count += 1
+        return SimpleNamespace(
+            content="grounded worker answer",
+            abstained=False,
+            evidence_ids=("E1",),
+            evidence=({"evidence_id": "E1"},),
+            artifacts=(),
+            grounding=SimpleNamespace(validated=True, outcome="accepted"),
+        )
 
 
-def _orchestrator(specialist_factory=None, rag_factory=None, **overrides):
+def _orchestrator(specialist_factory=None, rag_graph=None, **overrides):
     payload = {
         "specialist_factory": specialist_factory or FakeSpecialistFactory(),
-        "rag_execution_factory": rag_factory or FakeRagFactory(),
+        "rag_execution_graph": rag_graph or FakeRagGraph(),
         "limits": _limits(),
     }
     payload.update(overrides)
@@ -401,9 +399,39 @@ async def test_standard_worker_runs_through_the_specialist_factory():
     assert result["worker_results"][0].agent_id == "search_agent"
 
 
+async def test_worker_receives_objective_and_authenticated_scope():
+    factory = FakeSpecialistFactory()
+    orchestrator = _orchestrator(factory)
+    task = _task(
+        "tax",
+        "search_agent",
+        objective="Calculate tax",
+        allowed_tool_ids=("calc::tax",),
+        model_request={"provider": "test"},
+    )
+    parent_state = {
+        "conversation_id": "conversation-1",
+        "user_id": "user-1",
+        "device_id": "device-1",
+        "persona": "concise",
+        "attachments": [{"attachment_id": "attachment-1", "mime_type": "text/plain"}],
+        "context": {"hitl_policy": {"master_enabled": True}},
+        "custom_agents": {},
+    }
+
+    await orchestrator.run_worker({"task": task, "runtime_request": parent_state})
+
+    request = factory.last_request
+    assert request.messages[-1].content == "Calculate tax"
+    assert request.extras["allowed_tool_ids"] == ("calc::tax",)
+    assert request.extras["hitl_policy"] == {"master_enabled": True}
+    assert request.state == {"attachments": parent_state["attachments"]}
+    assert request.attachments == parent_state["attachments"]
+
+
 async def test_rag_worker_constructs_the_shared_grounding_graph_once():
-    rag_factory = FakeRagFactory()
-    orchestrator = _orchestrator(rag_factory=rag_factory)
+    rag_graph = FakeRagGraph()
+    orchestrator = _orchestrator(rag_graph=rag_graph)
 
     first_result = await orchestrator.run_worker(
         {"task": _task("t1", "rag_agent"), "runtime_request": {"user_id": "user-1"}}
@@ -412,7 +440,9 @@ async def test_rag_worker_constructs_the_shared_grounding_graph_once():
         {"task": _task("t2", "rag_agent"), "runtime_request": {"user_id": "user-1"}}
     )
 
-    assert rag_factory.build_calls == 1
+    assert orchestrator.planning_worker_runtime.rag_execution_graph is rag_graph
+    assert rag_graph.compile_count == 1
+    assert rag_graph.invocation_count == 2
     assert first_result["worker_results"][0].status == "completed"
     worker = result["worker_results"][0]
     assert worker.status == "completed"

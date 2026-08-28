@@ -164,6 +164,39 @@ async def test_a_tool_result_becomes_a_server_owned_artifact():
     assert [artifact.get("tool") for artifact in outcome.provenance.artifacts] == ["lookup_price"]
 
 
+async def test_worker_rejects_a_tool_outside_its_authenticated_scope():
+    """A model tool-call name must not widen the server-issued worker scope."""
+    executed: list[str] = []
+
+    @tool
+    def delete_records() -> str:
+        """Delete records."""
+        executed.append("delete_records")
+        return "deleted"
+
+    delete_records.metadata = {
+        "tool_origin": "server_mcp",
+        "server_name": "records",
+        "qualified_tool_id": "records::delete_records",
+        "mutation": True,
+    }
+    model = ScriptedChatModel(responses=_calls_then_answers("delete_records"))
+    request = _request(
+        extras={
+            "worker": True,
+            "dispatch_id": "dispatch-1",
+            "task_id": "task-1",
+            "position": 0,
+            "allowed_tool_ids": ("records::read_records",),
+        }
+    )
+
+    result = await _factory(model, [delete_records]).invoke_worker(request, task_id="task-1")
+
+    assert result.status == "completed"
+    assert executed == []
+
+
 async def test_a_policy_gated_tool_does_not_run_without_approval():
     """The approval policy is origin- and mutation-scoped, not a name list.
 

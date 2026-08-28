@@ -34,6 +34,7 @@ from app.ai.tool_execution import (
     ensure_agent_tool_map,
     execute_tool_calls,
 )
+from app.ai.tool_execution_policy import resolve_tool_identity
 from app.ai.utils import apply_hitl_decisions, normalize_tool_call
 from app.core.runtime_modeling import ResolvedRuntimeModelConfig
 
@@ -71,6 +72,7 @@ class SpecialistToolScope:
         device_id: str | None,
         rich_response_capable: bool = True,
         internal_tools: list[Any] | None = None,
+        allowed_tool_ids: tuple[str, ...] | None = None,
     ) -> None:
         self.agent = agent
         self.agent_key = agent_key
@@ -79,10 +81,15 @@ class SpecialistToolScope:
         self.device_id = device_id
         self.rich_response_capable = rich_response_capable
         self.internal_tools = internal_tools
+        self.allowed_tool_ids = (
+            frozenset(str(tool_id) for tool_id in allowed_tool_ids)
+            if allowed_tool_ids is not None
+            else None
+        )
         self._tool_map: dict[str, Any] | None = None
         self._bound: dict[str, Any] = {}
 
-    def offer(self, tools: Sequence[Any]) -> None:
+    def offer(self, tools: Sequence[Any]) -> list[Any]:
         """Record the tool objects this invocation actually bound to the model.
 
         Execution and approval must judge the same objects the model was
@@ -90,9 +97,30 @@ class SpecialistToolScope:
         ``hand_off``, a skill tool — is still callable, so it belongs in the
         execution map too.
         """
-        self._bound = {tool.name: tool for tool in tools if getattr(tool, "name", None)}
+        allowed = [
+            tool
+            for tool in tools
+            if getattr(tool, "name", None) and self.allows_tool(tool, str(tool.name))
+        ]
+        self._bound = {tool.name: tool for tool in allowed}
         if self._tool_map is not None:
             self._tool_map.update(self._bound)
+        return allowed
+
+    def allows_tool(self, tool: Any, exposed_name: str) -> bool:
+        """Return whether this authenticated invocation permits ``tool``."""
+        if self.allowed_tool_ids is None:
+            return True
+        try:
+            identity = resolve_tool_identity(tool, exposed_tool_name=exposed_name)
+        except Exception:  # noqa: BLE001 - a malformed identity fails closed
+            return False
+        return identity.qualified_tool_id in self.allowed_tool_ids
+
+    def allows_call(self, call: dict[str, Any], tool_map: dict[str, Any]) -> bool:
+        name = str(call.get("name") or "")
+        tool = tool_map.get(name)
+        return tool is not None and self.allows_tool(tool, name)
 
     async def tool_map(self) -> dict[str, Any]:
         """The execution map for this invocation, resolved once.
@@ -102,13 +130,16 @@ class SpecialistToolScope:
         that follow it.
         """
         if self._tool_map is None:
-            self._tool_map = await ensure_agent_tool_map(
+            resolved = await ensure_agent_tool_map(
                 self.agent,
                 conversation_id=self.conversation_id,
                 user_id=self.user_id,
                 device_id=self.device_id,
                 internal_tools=self.internal_tools,
             )
+            self._tool_map = {
+                name: tool for name, tool in resolved.items() if self.allows_tool(tool, name)
+            }
             self._tool_map.update(self._bound)
         return self._tool_map
 
@@ -289,13 +320,28 @@ class ToolExecutionMiddleware(AgentMiddleware):
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         """Bind the tool set as it stands now, not as it stood at compile time."""
-        tools = list(await self._tool_factory() or [])
-        self._scope.offer(tools)
+        tools = self._scope.offer(list(await self._tool_factory() or []))
         return await handler(request.override(tools=tools))
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         call = normalize_tool_call(request.tool_call)
         tool_map = await self._scope.tool_map()
+
+        if not self._scope.allows_call(call, tool_map):
+            self.artifacts.append(
+                {
+                    "tool_call_id": str(call.get("id") or ""),
+                    "tool": str(call.get("name") or "tool"),
+                    "status": "error",
+                    "error_code": "tool_not_allowed",
+                }
+            )
+            return ToolMessage(
+                content="Error: this tool is outside the authenticated worker scope.",
+                tool_call_id=str(call.get("id") or ""),
+                name=str(call.get("name") or "tool"),
+                status="error",
+            )
 
         if _returns_control_command(tool_map.get(call.get("name"))):
             # A control decision, not a value. The framework tool node turns
@@ -369,6 +415,27 @@ class ToolApprovalMiddleware(AgentMiddleware):
 
         calls = [normalize_tool_call(call) for call in last_ai.tool_calls]
         tool_map = await self._scope.tool_map()
+        out_of_scope = [call for call in calls if not self._scope.allows_call(call, tool_map)]
+        if out_of_scope:
+            rejections = [
+                ToolMessage(
+                    content="Error: this tool is outside the authenticated worker scope.",
+                    tool_call_id=str(call.get("id") or ""),
+                    name=str(call.get("name") or "tool"),
+                    status="error",
+                )
+                for call in out_of_scope
+            ]
+            self.rejected_artifacts.extend(
+                {
+                    "tool_call_id": str(call.get("id") or ""),
+                    "tool": str(call.get("name") or "tool"),
+                    "status": "error",
+                    "error_code": "tool_not_allowed",
+                }
+                for call in out_of_scope
+            )
+            return {"messages": [last_ai, *rejections]}
         gated_ids = calls_requiring_approval(
             calls, policy=self._policy, tool_map=tool_map, mcp_manager=await _mcp_manager()
         )

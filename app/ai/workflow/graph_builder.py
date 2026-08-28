@@ -52,20 +52,23 @@ SPECIALIST_NODE_NAMES: frozenset[str] = frozenset({*BASE_SPECIALIST_NODES, "cust
 
 TRANSITION_RESOLVER_NODE = "resolve_transition"
 
-# Specialists whose model/tool loop already runs inside a compiled
-# ``create_agent`` subgraph. RAG and Planning join them in Tasks 7 and 8.
+# Specialists whose model/tool loop already runs inside a compiled private
+# graph.  RAG uses ``RagExecutionGraph``; the other entries use
+# ``create_agent``. Planning retains its legacy tool stage until its own
+# dispatcher migration.
 SUBGRAPH_SPECIALIST_NODES: tuple[str, ...] = (
     "chat_agent",
+    "rag_agent",
     "search_agent",
     "image_generator_agent",
     "canvas_agent",
     "custom_agent",
 )
 
-# Pre-v2 execution stages that still run as top-level nodes. RAG and Planning
-# move theirs inside subgraphs in Tasks 7 and 8; the standard specialists no
-# longer have one at all.
-TOOL_STAGE_NODES: tuple[str, ...] = ("rag_tools", "planning_tools")
+# Pre-v2 execution stages that still run as top-level nodes.  RAG has no
+# parent-level tool stage: its complete model/tool/grounding loop is owned by
+# the one shared ``RagExecutionGraph``.
+TOOL_STAGE_NODES: tuple[str, ...] = ("planning_tools",)
 
 
 def make_route_node():
@@ -181,8 +184,8 @@ def build_workflow_graph(
     )
 
     # Standard specialists run their whole model/tool loop inside a compiled
-    # ``create_agent`` subgraph, so they have no parent-level tool stage. RAG
-    # and Planning keep theirs until Tasks 7 and 8 move them into subgraphs.
+    # ``create_agent`` subgraph. RAG does the same in the shared execution
+    # graph, while Planning still has a parent-level control/tool stage.
     subgraph_specialists = {
         node_name: make_subgraph_specialist_wrapper(
             node_name, _specialist_invoker(workflow, node_name)
@@ -190,17 +193,10 @@ def build_workflow_graph(
         for node_name in SUBGRAPH_SPECIALIST_NODES
     }
 
-    specialist_callables = {
-        "rag_agent": workflow._rag_node,
-        "planning_agent": workflow._planning_node,
-    }
-    stage_routers = {
-        "rag_agent": workflow._should_call_rag_tools,
-        "planning_agent": workflow._should_call_planning_tools,
-    }
+    specialist_callables = {"planning_agent": workflow._planning_node}
+    stage_routers = {"planning_agent": workflow._should_call_planning_tools}
     stage_targets_by_node = {
-        "rag_agent": {"end": "validate_output", "rag_tools": "rag_tools"},
-        "planning_agent": {"end": "validate_output", "planning_tools": "planning_tools"},
+        "planning_agent": {"end": "validate_output", "planning_tools": "planning_tools"}
     }
 
     for node_name, wrapper in subgraph_specialists.items():
@@ -237,13 +233,6 @@ def build_workflow_graph(
             destinations=tuple(sorted({*targets.values(), "finalize"})),
         )
 
-    graph.add_node(
-        "rag_tools",
-        make_tool_stage_wrapper(
-            "rag_tools", workflow._rag_tools_node, stage_router=workflow._should_continue_rag
-        ),
-        destinations=stage_destinations,
-    )
     graph.add_node(
         "planning_tools",
         make_tool_stage_wrapper(

@@ -24,6 +24,7 @@ from typing import Any
 
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import Command
 
 from app.ai.schemas import AgentMessage, AgentResponse, AgentType, MessageRole
@@ -495,12 +496,7 @@ class SpecialistFactory:
         assistant message and never performs a parent-level handoff.
         """
         if request.agent_id == PLANNING_AGENT_ID:
-            return WorkerResult(
-                task_id=task_id,
-                agent_id=request.agent_id,
-                status="failed",
-                error_code="recursive_planning",
-            )
+            return self._worker_result(request, task_id, "failed", error_code="recursive_planning")
 
         try:
             definition = self.definition_for(request.agent_id)
@@ -510,36 +506,30 @@ class SpecialistFactory:
                 context=self._runtime_context(request),
                 config=self._run_config(request),
             )
+        except GraphBubbleUp:
+            raise
         except (ModelCallLimitExceededError, ToolCallLimitExceededError):
-            return WorkerResult(
-                task_id=task_id,
-                agent_id=request.agent_id,
-                status="failed",
-                error_code="agent_execution_limit",
+            return self._worker_result(
+                request, task_id, "failed", error_code="agent_execution_limit"
             )
         except TimeoutError:
-            return WorkerResult(
-                task_id=task_id,
-                agent_id=request.agent_id,
-                status="failed",
-                error_code="worker_timeout",
-            )
+            return self._worker_result(request, task_id, "failed", error_code="worker_timeout")
+        except KeyError:
+            return self._worker_result(request, task_id, "failed", error_code="agent_unavailable")
         except Exception as exc:  # noqa: BLE001 - normalized into a typed result
             logger.warning("Worker %s failed for task %s: %s", request.agent_id, task_id, exc)
-            return WorkerResult(
-                task_id=task_id,
-                agent_id=request.agent_id,
-                status="failed",
-                error_code="tool_execution_failed",
+            return self._worker_result(
+                request, task_id, "failed", error_code="tool_execution_failed"
             )
 
         produced = self._produced_messages(request, result)
-        return WorkerResult(
-            task_id=task_id,
-            agent_id=request.agent_id,
-            status="completed",
+        return self._worker_result(
+            request,
+            task_id,
+            "completed",
             content=_final_text(produced),
             artifacts=tuple(tool_execution.artifacts),
+            images=tuple(tool_execution.images),
         )
 
     # -- construction ----------------------------------------------------
@@ -552,6 +542,12 @@ class SpecialistFactory:
         system_prompt = await _resolve(definition.system_prompt_factory, request)
         tools = await _resolve(definition.tool_factory, request) or []
 
+        allowed_tool_ids = request.extras.get("allowed_tool_ids")
+        scoped_ids = (
+            tuple(str(tool_id) for tool_id in allowed_tool_ids)
+            if isinstance(allowed_tool_ids, (list, tuple))
+            else None
+        )
         scope = SpecialistToolScope(
             agent=definition.agent,
             agent_key=_tool_state_key(definition),
@@ -560,11 +556,12 @@ class SpecialistFactory:
             device_id=request.device_id,
             rich_response_capable=rich_response_capable_from_context(request.state.get("context")),
             internal_tools=request.extras.get("internal_tools"),
+            allowed_tool_ids=scoped_ids,
         )
         # Seed the scope with the tools bound at build time. A resumed run
         # re-enters after the model call, so the refresh in the execution
         # middleware never fires and this is the only offer it gets.
-        scope.offer(tools)
+        tools = scope.offer(tools)
         tool_execution = ToolExecutionMiddleware(
             scope=scope,
             tool_factory=lambda: _resolve(definition.tool_factory, request),
@@ -596,6 +593,23 @@ class SpecialistFactory:
             context_schema=SpecialistRuntimeContext,
         )
         return agent, tool_execution
+
+    @staticmethod
+    def _worker_result(
+        request: SpecialistRequest,
+        task_id: str,
+        status: str,
+        **values: Any,
+    ) -> WorkerResult:
+        extras = request.extras
+        return WorkerResult(
+            dispatch_id=str(extras.get("dispatch_id") or ""),
+            task_id=task_id,
+            position=int(extras.get("position") or 0),
+            agent_id=request.agent_id,
+            status=status,
+            **values,
+        )
 
     def _limit(self, name: str, default: int) -> int:
         return int(getattr(self._settings, name, default) or default)

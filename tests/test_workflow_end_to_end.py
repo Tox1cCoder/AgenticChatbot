@@ -676,33 +676,27 @@ async def test_an_answer_citing_retrieved_evidence_publishes():
 
 
 async def test_a_real_rag_answer_with_citations_is_publishable():
-    """The live RAG path renders ``[E1]`` into its own answer text.
-
-    Now that a *claim* selects ``rag_grounding``, the pre-v2 wrapper has to
-    carry the evidence the runtime recorded — otherwise every legitimate
-    citation would be read as invented and every grounded answer would fail.
-    """
+    """The shared RAG execution outcome carries server-owned evidence."""
 
     class GroundedRagWorkflow(ScriptedWorkflow):
         def __init__(self):
             super().__init__({})
 
-            async def _rag(state):
+        async def invoke_specialist_subgraph(self, node_name, state):
+            if node_name == "rag_agent":
                 self._next(state.get("active_agent_id"), state)
-                context = dict(state.get("context") or {})
-                context["tool_artifacts"] = [
-                    {
-                        "tool_call_id": "search-1",
-                        "rag_evidence": {"records": [{"evidence_id": "E1"}]},
-                    }
-                ]
-                return {
-                    **state,
-                    "context": context,
-                    "response": _response("rag_agent", "Revenue rose [E1]."),
-                }
-
-            self._rag_node = _rag
+                return _answer(
+                    "rag_agent",
+                    "Revenue rose [E1].",
+                    evidence=({"evidence_id": "E1"},),
+                    artifacts=(
+                        {
+                            "tool_call_id": "search-1",
+                            "rag_evidence": {"records": [{"evidence_id": "E1"}]},
+                        },
+                    ),
+                )
+            return await super().invoke_specialist_subgraph(node_name, state)
 
     final, _ = await _run_turn(GroundedRagWorkflow(), ScriptedRoutingService("rag_agent"))
 

@@ -101,11 +101,17 @@ from .utils import (
     make_json_safe,
     normalize_tool_call,
 )
-from .workflow.contracts import TurnIdentity
+from .workflow.contracts import OutcomeProvenance, ResponseOutcome, TurnIdentity
 from .workflow.custom_agents import CustomAgentsMixin
 from .workflow.graph_builder import SPECIALIST_NODE_NAMES, build_workflow_graph
 from .workflow.inventory import CUSTOM_AGENT_NODE
+from .workflow.planning_execution import PlanningWorkerRuntime, WorkerTask
 from .workflow.planning_loop import PlanningLoopMixin
+from .workflow.rag_execution import (
+    RagAgentExecutionRuntime,
+    RagExecutionGraph,
+    RagExecutionRequest,
+)
 from .workflow.rag_loop import RagLoopMixin
 from .workflow.routing import RoutingContextBuilder, RoutingService
 from .workflow.runtime_context import WorkflowRuntimeContext, build_runtime_inventory
@@ -288,6 +294,16 @@ class MultiAgentWorkflow(
         self._model_usage_recorder = model_usage_recorder
 
         self._specialist_factory = self._build_specialist_factory()
+        self.rag_execution_graph = RagExecutionGraph(
+            runtime=RagAgentExecutionRuntime(self.rag_agent),
+            grounded_answer_gate=self.rag_agent.grounded_answer_gate,
+            settings=settings,
+        )
+        self.planning_worker_runtime = PlanningWorkerRuntime(
+            specialist_factory=self._specialist_factory,
+            rag_execution_graph=self.rag_execution_graph,
+            custom_definition_resolver=self._worker_custom_definition,
+        )
         self.graph = self._build_graph()
         self._cleanup_agents = [
             self.chat_agent,
@@ -919,6 +935,67 @@ class MultiAgentWorkflow(
             routing_context_builder=self.routing_context_builder,
             active_canvas=active_canvas_descriptor,
             runtime_time=build_runtime_time_context_block().strip() or None,
+            rag_execution_graph=self.rag_execution_graph,
+            planning_worker_runtime=self.planning_worker_runtime,
+        )
+
+    async def invoke_rag_execution(self, state: GraphState) -> ResponseOutcome:
+        """Map the shared RAG graph's private result onto a public outcome."""
+        objective = ""
+        for message in reversed(state.get("messages") or []):
+            if isinstance(message, HumanMessage):
+                objective = coerce_response_text(message.content)
+                break
+        conversation_id = state.get("conversation_id")
+        history_getter = getattr(self, "_get_conversation_history", None)
+        conversation_history = (
+            await history_getter(
+                conversation_id,
+                state.get("user_id"),
+                agent_key="rag",
+                state=state,
+            )
+            if callable(history_getter)
+            else []
+        )
+        attachments_getter = getattr(self, "_get_state_attachments", None)
+        attachments = (
+            attachments_getter(state)
+            if callable(attachments_getter)
+            else list(state.get("attachments") or [])
+        )
+        result = await self.rag_execution_graph.ainvoke(
+            RagExecutionRequest(
+                objective=objective,
+                conversation_id=conversation_id,
+                user_id=state.get("user_id"),
+                device_id=state.get("device_id"),
+                model_request=state.get("model_request"),
+                history=conversation_history,
+                persona=state.get("persona"),
+                attachments=attachments,
+                mode="public",
+            ),
+            context=state,
+        )
+        metadata = {"grounded_answer": result.grounding.to_metadata()}
+        if result.images:
+            metadata["images"] = list(result.images)
+        return ResponseOutcome(
+            agent_id="rag_agent",
+            response=AgentResponse(
+                agent_type=AgentType.RAG,
+                agent_id="rag_agent",
+                message=AgentMessage(role=MessageRole.ASSISTANT, content=result.content),
+                metadata=metadata,
+                tool_artifacts=list(result.artifacts) or None,
+            ),
+            provenance=OutcomeProvenance(
+                output_policy_ids=("rag_grounding",),
+                evidence=tuple(result.evidence),
+                artifacts=tuple(result.artifacts),
+                images=tuple(result.images),
+            ),
         )
 
     def _conversation_has_documents(self, conversation_id: str | None) -> bool:
@@ -1384,6 +1461,54 @@ class MultiAgentWorkflow(
             settings=settings,
         )
 
+    def _worker_custom_definition(self, task: Any, state: GraphState) -> Any | None:
+        """Resolve an attached custom worker immediately before compilation."""
+        custom_agent = self._build_custom_agent(state, task.agent_id)
+        if custom_agent is None:
+            return None
+        return build_custom_specialist_definition(custom_agent)
+
+    async def resolve_planning_worker_tool_scope(
+        self, agent_id: str, state: GraphState
+    ) -> tuple[str, ...]:
+        """Derive one worker's allowed tool identities from live server state.
+
+        This runs before the worker graph is compiled.  The Planning model
+        never supplies a tool id: it receives only the eventual result, while
+        this method snapshots the authenticated tools that the requested agent
+        can actually use for this user, conversation, and device.
+        """
+        from .tool_execution import ensure_agent_tool_map
+        from .tool_execution_policy import resolve_tool_identity
+
+        agent = self._resolve_runtime_agent(state, agent_id)
+        if agent is None:
+            raise KeyError(agent_id)
+        self._hydrate_deferred_tool_snapshot_from_state(state, agent=agent)
+        tool_map = await ensure_agent_tool_map(
+            agent,
+            conversation_id=state.get("conversation_id"),
+            user_id=state.get("user_id"),
+            device_id=state.get("device_id"),
+        )
+        identities: set[str] = set()
+        for exposed_name, tool in tool_map.items():
+            try:
+                identities.add(
+                    resolve_tool_identity(
+                        tool, exposed_tool_name=str(exposed_name)
+                    ).qualified_tool_id
+                )
+            except Exception:  # noqa: BLE001 - malformed metadata is not an authority grant
+                continue
+        return tuple(sorted(identities))
+
+    async def run_scoped_planning_worker(
+        self, task: WorkerTask, parent_state: GraphState
+    ) -> Any:
+        """Dispatch a server-validated Planning worker through the shared runtime."""
+        return await self.planning_worker_runtime.run(task, parent_state)
+
     async def _specialist_request_for(self, node_name: str, state: GraphState) -> SpecialistRequest:
         """Assemble one invocation's authenticated scope and inputs."""
         state_view = GraphStateView(state)
@@ -1467,6 +1592,12 @@ class MultiAgentWorkflow(
         every turn, so an edited or detached configuration takes effect
         immediately.
         """
+        if node_name == "rag_agent":
+            outcome = await self.invoke_rag_execution(state)
+            self._record_specialist_tool_results(state, outcome.provenance)
+            self._attach_final_agent_metadata(state, outcome.response)
+            return outcome
+
         request = await self._specialist_request_for(node_name, state)
 
         if node_name == CUSTOM_AGENT_NODE:

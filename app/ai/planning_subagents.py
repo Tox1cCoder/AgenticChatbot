@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import json
 import logging
 import time
@@ -32,7 +33,7 @@ from typing_extensions import TypedDict
 from ..core.config import settings as global_settings
 from .agent_metadata import agent_identity
 from .schemas import AgentResponse
-from .workflow.planning_execution import PlanningLimits
+from .workflow.planning_execution import PlanningLimits, WorkerTask
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,7 @@ class _FanOutState(TypedDict):
 
     tasks: list
     parent_state: dict
+    dispatch_id: str
     results: Annotated[list, _collect_results]
 
 
@@ -459,6 +461,20 @@ def _build_task_prompt(task: PlanningSubagentTask) -> str:
     return "\n".join(parts).strip()
 
 
+def _legacy_dispatch_id(task: PlanningSubagentTask, parent_state: dict[str, Any]) -> str:
+    """Give a legacy tool invocation a server-owned canonical dispatch id."""
+    turn_identity = parent_state.get("turn_identity")
+    request_id = getattr(turn_identity, "request_id", "") if turn_identity else ""
+    material = f"{request_id}:{task.id}:{time.time_ns()}"
+    return hashlib.sha256(material.encode()).hexdigest()[:32]
+
+
+def _worker_parent_context(parent_state: dict[str, Any]) -> dict[str, Any]:
+    """Copy only the parent context that the worker contract accepts."""
+    context = parent_state.get("context")
+    return dict(context) if isinstance(context, dict) else {}
+
+
 def _summarize_requested_model(
     override: SubagentModelOverride | None,
 ) -> dict[str, Any] | None:
@@ -543,8 +559,16 @@ class PlanningSubagentDispatcher:
                 len(request.tasks),
             )
 
+        dispatch_id = hashlib.sha256(
+            f"{time.time_ns()}:{id(parent_state)}:{','.join(task.id for task in tasks)}".encode()
+        ).hexdigest()[:32]
         final = await self._fan_out_graph().ainvoke(
-            {"tasks": tasks, "parent_state": parent_state, "results": []},
+            {
+                "tasks": tasks,
+                "parent_state": parent_state,
+                "dispatch_id": dispatch_id,
+                "results": [],
+            },
             config={"max_concurrency": limits.max_concurrency},
         )
 
@@ -559,12 +583,25 @@ class PlanningSubagentDispatcher:
 
         def send_workers(state: _FanOutState) -> list[Send]:
             return [
-                Send("worker", {"task": task, "parent_state": state["parent_state"]})
-                for task in state["tasks"]
+                Send(
+                    "worker",
+                    {
+                        "task": task,
+                        "parent_state": state["parent_state"],
+                        "dispatch_id": state["dispatch_id"],
+                        "position": position,
+                    },
+                )
+                for position, task in enumerate(state["tasks"])
             ]
 
         async def worker(payload: dict[str, Any]) -> dict[str, Any]:
-            result = await self.run_one(payload["task"], parent_state=payload["parent_state"])
+            result = await self.run_one(
+                payload["task"],
+                parent_state=payload["parent_state"],
+                dispatch_id=payload["dispatch_id"],
+                position=payload["position"],
+            )
             return {"results": [result]}
 
         graph = StateGraph(_FanOutState)
@@ -580,6 +617,8 @@ class PlanningSubagentDispatcher:
         task: PlanningSubagentTask,
         *,
         parent_state: dict[str, Any],
+        dispatch_id: str | None = None,
+        position: int = 0,
     ) -> PlanningSubagentResult:
         """Run a single worker, converting exceptions/timeouts into structured results."""
         wall_start = time.perf_counter()
@@ -648,11 +687,46 @@ class PlanningSubagentDispatcher:
                 },
             )
 
-        prompt = _build_task_prompt(task)
+        runtime = getattr(self._workflow, "planning_worker_runtime", None)
+        scope_resolver = getattr(self._workflow, "resolve_planning_worker_tool_scope", None)
+        scoped_worker_runner = getattr(self._workflow, "run_scoped_planning_worker", None)
         try:
+            if runtime is not None and callable(scope_resolver) and callable(scoped_worker_runner):
+                try:
+                    allowed_tool_ids = await scope_resolver(task.agent, parent_state)
+                except GraphBubbleUp:
+                    raise
+                except Exception:  # noqa: BLE001 - scope construction fails closed
+                    logger.exception("Planning worker scope resolution failed for %s", task.id)
+                    allowed_tool_ids = ()
+                worker_task = WorkerTask(
+                    dispatch_id=dispatch_id or _legacy_dispatch_id(task, parent_state),
+                    task_id=task.id,
+                    position=position,
+                    objective=task.task,
+                    agent_id=task.agent,
+                    parent_context=_worker_parent_context(parent_state),
+                    allowed_tool_ids=tuple(allowed_tool_ids),
+                    model_request=build_worker_model_request(
+                        parent_model_request=parent_state.get("model_request"),
+                        agent_key=_AGENT_NAME_TO_KEY.get(task.agent, task.agent),
+                        override=task.model_override,
+                    ),
+                    related_todo_ids=tuple(task.related_todo_ids),
+                )
+                worker_result = await scoped_worker_runner(worker_task, parent_state)
+                return await _emit_end(
+                    _result(
+                        "completed" if worker_result.status == "completed" else "failed",
+                        worker_result.content,
+                        error=worker_result.error_code,
+                        artifacts=list(worker_result.artifacts),
+                    )
+                )
+
             response = await self._workflow._run_agent_in_isolated_context(
                 agent_name=task.agent,
-                task_prompt=prompt,
+                task_prompt=_build_task_prompt(task),
                 parent_state=parent_state,
                 related_todo_ids=list(task.related_todo_ids),
                 model_override=task.model_override,

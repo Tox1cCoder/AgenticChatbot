@@ -47,6 +47,8 @@ class WorkflowRuntimeContext:
     active_canvas: dict[str, Any] | None = None
     runtime_time: str | None = None
     locale: str | None = None
+    rag_execution_graph: Any = None
+    planning_worker_runtime: Any = None
 
     async def build_routing_context(self, state: dict[str, Any], inventory: RoutingInventory):
         """Assemble the bounded routing context for this turn.

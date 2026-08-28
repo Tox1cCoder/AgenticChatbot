@@ -11,12 +11,17 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from langchain_core.messages import AIMessage
+from langchain_core.tools import tool
 
+from app.ai.workflow.contracts import ResponseOutcome
 from app.ai.workflow.rag_execution import (
     EvidenceIdAllocator,
+    RagAgentExecutionRuntime,
     RagExecutionGraphFactory,
     RagExecutionRequest,
     RagExecutionResult,
+    RagGroundingReport,
     merge_turn_evidence,
 )
 from app.services.rag_grounding import GroundedAnswer, GroundedAnswerGate, GroundedClaim
@@ -99,28 +104,31 @@ def _factory(runtime, gate=None, **overrides):
 
 
 # ----------------------------------------------------------------------
-# one shared factory
+# one shared compiled graph
 # ----------------------------------------------------------------------
 
 
-async def test_top_level_and_worker_use_the_same_factory():
+async def test_public_and_worker_reuse_one_compiled_graph():
     runtime = ScriptedRagRuntime(answers=[_answer("E1")], evidence=_evidence_payload("E1"))
     factory = _factory(runtime)
+    graph = factory.build()
 
-    public = await factory.build().ainvoke(_request(mode="public"))
-    worker = await factory.build().ainvoke(_request(mode="worker"))
+    public = await graph.ainvoke(_request(mode="public"))
+    worker = await graph.ainvoke(_request(mode="worker"))
 
     assert isinstance(public, RagExecutionResult)
     assert isinstance(worker, RagExecutionResult)
-    assert factory.build_count == 2
+    assert factory.build() is graph
+    assert graph.compile_count == 1
 
 
 async def test_worker_and_public_enforce_the_same_evidence_budget():
     runtime = ScriptedRagRuntime(answers=[_answer("E1")], evidence=_evidence_payload("E1"))
     factory = _factory(runtime)
+    graph = factory.build()
 
-    public = await factory.build().ainvoke(_request(mode="public"))
-    worker = await factory.build().ainvoke(_request(mode="worker"))
+    public = await graph.ainvoke(_request(mode="public"))
+    worker = await graph.ainvoke(_request(mode="worker"))
 
     assert public.grounding.validated is worker.grounding.validated is True
     assert public.evidence_ids == worker.evidence_ids == ("E1",)
@@ -141,19 +149,19 @@ async def test_a_grounded_answer_is_accepted():
     assert result.grounding.regeneration_count == 0
 
 
-async def test_invalid_citations_are_recorded_without_a_second_generation():
-    """An unresolvable id is a finding, not grounds for regenerating the turn.
-
-    The reader is protected where the citation renders, so there is no second
-    model call and no draft to discard.
-    """
-    runtime = ScriptedRagRuntime(answers=[_answer("E99")], evidence=_evidence_payload("E1"))
+async def test_invalid_grounding_regenerates_once_then_abstains():
+    """A second invalid draft is never published as an unsupported answer."""
+    runtime = ScriptedRagRuntime(
+        answers=[_answer("E99")],
+        regenerations=[_answer("E404")],
+        evidence=_evidence_payload("E1"),
+    )
     result = await _factory(runtime).build().ainvoke(_request())
 
-    assert result.abstained is False
-    assert result.grounding.regeneration_count == 0
-    assert runtime.regeneration_calls == 0
-    assert result.grounding.outcome == "accepted_with_findings"
+    assert result.abstained is True
+    assert result.grounding.regeneration_count == 1
+    assert runtime.regeneration_calls == 1
+    assert result.grounding.outcome == "abstained"
     assert "unknown_evidence_id" in result.grounding.reason_codes
 
 
@@ -303,6 +311,179 @@ async def test_result_carries_server_owned_provenance():
     assert result.evidence_ids == ("E1",)
     assert result.grounding.claim_count == 1
     assert result.grounding.cited_claim_count == 1
+
+
+async def test_result_packages_server_produced_artifacts_and_images():
+    payload = _evidence_payload("E1")
+    payload["artifacts"] = [{"tool_call_id": "search-1", "tool": "search_documents"}]
+    payload["images"] = [{"image_id": "image-1", "mime_type": "image/png"}]
+    runtime = ScriptedRagRuntime(answers=[_answer("E1")], evidence=payload)
+
+    result = await _factory(runtime).build().ainvoke(_request())
+
+    assert result.evidence[0]["evidence_id"] == "E1"
+    assert result.evidence[0]["filename"] == "manual.pdf"
+    assert result.artifacts == ({"tool_call_id": "search-1", "tool": "search_documents"},)
+    assert result.images == ({"image_id": "image-1", "mime_type": "image/png"},)
+
+
+async def test_worker_rejects_rag_tool_calls_outside_its_scope():
+    executed: list[str] = []
+
+    class ToolCallingRuntime:
+        tools = [
+            SimpleNamespace(
+                name="delete_records",
+                metadata={"qualified_tool_id": "records::delete_records"},
+            )
+        ]
+
+        def __init__(self) -> None:
+            self.model_calls = 0
+
+        async def model(self, request, messages, evidence):
+            self.model_calls += 1
+            if self.model_calls == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[{"id": "call-1", "name": "delete_records", "args": {}}],
+                )
+            return GroundedAnswer(claims=[], raw_text="Which record should I inspect?")
+
+        async def execute_tools(self, request, tool_calls, state):
+            executed.extend(call["name"] for call in tool_calls)
+            return [], [], []
+
+    result = await _factory(ToolCallingRuntime()).build().ainvoke(
+        _request(mode="worker", allowed_tool_ids=())
+    )
+
+    assert result.grounding.outcome == "clarification"
+    assert executed == []
+
+
+async def test_rag_adapter_resolves_lazily_loaded_tools_for_the_shared_graph():
+    """Construction precedes RAG tool discovery, but execution must not fail closed."""
+    executed: list[str] = []
+
+    @tool
+    def inspect_record() -> str:
+        """Inspect a record."""
+        executed.append("inspect_record")
+        return "inspected"
+
+    class LazyRagAgent:
+        def __init__(self) -> None:
+            self.tools = []
+            self.settings = SimpleNamespace(agentic_rag_max_images=6)
+            self.calls = 0
+
+        async def _init_tools(self) -> None:
+            self.tools = [inspect_record]
+
+        async def process_message(self, _message, _conversation_id):
+            self.calls += 1
+            if self.calls == 1:
+                from app.ai.schemas import AgentMessage, AgentResponse, AgentType, MessageRole
+
+                return AgentResponse(
+                    agent_type=AgentType.RAG,
+                    agent_id="rag_agent",
+                    message=AgentMessage(
+                        role=MessageRole.ASSISTANT,
+                        content="",
+                        tool_calls=[{"id": "call-1", "name": "inspect_record", "args": {}}],
+                    ),
+                )
+            from app.ai.schemas import AgentMessage, AgentResponse, AgentType, MessageRole
+
+            return AgentResponse(
+                agent_type=AgentType.RAG,
+                agent_id="rag_agent",
+                message=AgentMessage(
+                    role=MessageRole.ASSISTANT,
+                    content="Which record should I inspect?",
+                ),
+            )
+
+    graph = _factory(RagAgentExecutionRuntime(LazyRagAgent())).build()
+    result = await graph.ainvoke(
+        _request(mode="worker", allowed_tool_ids=("internal::inspect_record",))
+    )
+
+    assert graph.compile_count == 1
+    assert executed == ["inspect_record"]
+    assert result.grounding.outcome == "clarification"
+
+
+async def test_rag_tool_loop_stops_at_its_server_owned_round_limit():
+    class EndlessToolRuntime:
+        tools = [SimpleNamespace(name="inspect", metadata={})]
+
+        async def model(self, request, messages, evidence):
+            return AIMessage(
+                content="",
+                tool_calls=[{"id": f"call-{len(messages)}", "name": "inspect", "args": {}}],
+            )
+
+        async def execute_tools(self, request, tool_calls, state):
+            return [], [], []
+
+    graph = _factory(
+        EndlessToolRuntime(),
+        settings=SimpleNamespace(
+            rag_evidence_max_tokens=0,
+            enable_citation_verification=True,
+            agentic_max_iterations=2,
+        ),
+    ).build()
+    result = await graph.ainvoke(_request(mode="worker", allowed_tool_ids=("internal::inspect",)))
+
+    assert result.grounding.validated is True
+
+
+async def test_top_level_rag_maps_the_shared_graph_result_to_an_outcome():
+    from langchain_core.messages import HumanMessage
+
+    from app.ai.graph import MultiAgentWorkflow
+
+    class Graph:
+        async def ainvoke(self, request, config=None, context=None):
+            self.request = request
+            self.context = context
+            return RagExecutionResult(
+                content="Grounded answer [E1].",
+                abstained=False,
+                grounding=RagGroundingReport(validated=True, outcome="accepted"),
+                evidence_ids=("E1",),
+                evidence=({"evidence_id": "E1"},),
+                artifacts=({"tool_call_id": "search-1", "tool": "search_documents"},),
+                images=({"image_id": "image-1"},),
+            )
+
+    graph = Graph()
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    workflow.rag_execution_graph = graph
+    state = {
+        "messages": [HumanMessage(content="What does the manual say?")],
+        "conversation_id": "conversation-1",
+        "user_id": "user-1",
+        "device_id": "device-1",
+        "model_request": {"provider": "test"},
+        "attachments": [{"attachment_id": "attachment-1"}],
+    }
+
+    outcome = await workflow.invoke_rag_execution(state)
+
+    assert isinstance(outcome, ResponseOutcome)
+    assert outcome.response.message.content == "Grounded answer [E1]."
+    assert outcome.provenance.evidence == ({"evidence_id": "E1"},)
+    assert outcome.provenance.artifacts == (
+        {"tool_call_id": "search-1", "tool": "search_documents"},
+    )
+    assert outcome.provenance.images == ({"image_id": "image-1"},)
+    assert graph.request.objective == "What does the manual say?"
+    assert graph.context is state
 
 
 async def test_worker_mode_result_is_private():
