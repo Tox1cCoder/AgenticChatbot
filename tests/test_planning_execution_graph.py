@@ -276,6 +276,44 @@ def test_dispatch_rejects_handoff_in_the_same_model_message():
     assert raised.value.tool_call_id == "call-1"
 
 
+async def test_mixed_dispatch_control_pairs_every_sibling_without_execution():
+    """A rejected control call must leave a complete ToolMessage history."""
+    from app.ai.graph import MultiAgentWorkflow
+
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    state = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[
+                    _dispatch_call(_proposal(), tool_call_id="dispatch-1"),
+                    {"id": "todos-1", "name": "write_todos", "args": {"action": "list"}},
+                    {
+                        "id": "handoff-1",
+                        "name": "hand_off",
+                        "args": {"target_agent": "search_agent"},
+                    },
+                    {"id": "external-1", "name": "search_docs", "args": {"query": "x"}},
+                ],
+            )
+        ],
+        "context": {},
+        "todos": [],
+    }
+
+    result = await workflow._planning_tools_node(state)
+    paired = [message for message in result["messages"] if isinstance(message, ToolMessage)]
+
+    assert [(message.tool_call_id, message.name, message.status) for message in paired] == [
+        ("dispatch-1", "dispatch_subagents", "error"),
+        ("todos-1", "write_todos", "error"),
+        ("handoff-1", "hand_off", "error"),
+        ("external-1", "search_docs", "error"),
+    ]
+    assert all("mixed_control_calls" in str(message.content) for message in paired)
+    assert result.get("planning_dispatch") is None
+
+
 def test_dispatch_assigns_server_owned_identity_position_and_live_tool_scope():
     dispatch = _validate(tool_call=_dispatch_call(_proposal("first"), _proposal("second")))
 

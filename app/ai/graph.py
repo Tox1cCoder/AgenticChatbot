@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, Any, Optional
 from uuid import UUID
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import StateGraph
 from langgraph.graph.message import RemoveMessage
@@ -50,7 +49,6 @@ from .agents.planning_agent import PlanningAgent
 from .agents.rag_agent import RAGAgent
 from .agents.search_agent import SearchAgent, build_search_specialist_definition
 from .canvas_state import CANVAS_EDIT_DENIED_TOOL_NAMES, CanvasArtifactSnapshot
-from .custom_agent_runtime import is_custom_runtime_id
 from .history import ConversationHistoryProvider
 from .hitl_config import (
     build_interrupt_response,
@@ -68,11 +66,6 @@ from .image_generation import (
     use_media_delivery_service,
 )
 from .model_factory import ModelFactory
-from .rag_tool_actions import (
-    canonicalize_rag_tool_call,
-    execute_rag_search_tool_call,
-    fit_rag_tool_message_content,
-)
 from .research_budget import reset_research_budget
 from .schemas import (
     AgentMessage,
@@ -88,12 +81,6 @@ from .schemas import (
 )
 from .skills_tool import get_available_skill_summaries
 from .time_context import build_runtime_time_context_block
-from .tool_context import rich_response_capable_from_context, tool_execution_context
-from .tool_execution import (
-    build_rejected_tool_artifacts,
-    ensure_agent_tool_map,
-    execute_tool_calls,
-)
 from .utils import (
     address_decisions_to_interrupts,
     apply_hitl_decisions,
@@ -126,7 +113,6 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from ..repositories.document import DocumentRepository
     from ..usage.recorder import ModelUsageRecorder
-    from .planning_subagents import SubagentModelOverride
 
 _apply_decisions = apply_hitl_decisions
 
@@ -846,18 +832,16 @@ class MultiAgentWorkflow(
         values = getattr(state_snapshot, "values", {})
         state_view = GraphStateView(values)
         messages = state_view.messages()
-        if not messages:
-            return None
-
-        last_message = messages[-1]
-        if not isinstance(last_message, AIMessage) or not last_message.tool_calls:
-            return None
-
         conversation_id = state_view.conversation_id() or fallback_conversation_id or ""
-        interrupt_payload = self._get_interrupt_payload_from_state(
-            values,
-            last_message.tool_calls,
-        )
+        interrupt_payload = self._interrupt_payload_from_pending_interrupts(state_snapshot)
+        if interrupt_payload is None:
+            last_message = messages[-1] if messages else None
+            if not isinstance(last_message, AIMessage) or not last_message.tool_calls:
+                return None
+            interrupt_payload = self._get_interrupt_payload_from_state(
+                values,
+                last_message.tool_calls,
+            )
         interrupt_response = build_interrupt_response(interrupt_payload, thread_id, conversation_id)
 
         active_agent_id = state_view.active_agent_id() or "search_agent"
@@ -1853,532 +1837,6 @@ class MultiAgentWorkflow(
             request_id=str(conversation_id) if conversation_id else None,
         )
 
-    async def _run_agent_in_isolated_context(
-        self,
-        *,
-        agent_name: str,
-        task_prompt: str,
-        parent_state: GraphState,
-        related_todo_ids: list[str] | None = None,
-        model_override: "SubagentModelOverride | None" = None,
-        task_id: str | None = None,
-    ) -> AgentResponse:
-        """Run a single graph-agent against an isolated child state.
-
-        Worker intermediate messages stay local to the child state — they
-        are NOT appended to the parent ``messages`` list. The worker
-        inherits the parent's scoped identifiers (``conversation_id``,
-        ``user_id``, ``device_id``), persona, and model overrides so
-        MCP/client tools and per-user model routing keep working.
-
-        ``model_override`` (Phase 10) overlays a task-local model assignment
-        onto the worker's ``model_request`` without mutating parent or
-        sibling worker routing.
-        """
-        from .planning_subagents import build_worker_model_request
-
-        if agent_name == "planning_agent":
-            raise ValueError(
-                "planning_agent is not a valid subagent target — recursive planning is forbidden."
-            )
-
-        agent = self.agents.get(agent_name)
-        if agent is None and is_custom_runtime_id(agent_name):
-            # Custom worker: resolve from the parent conversation's attached
-            # custom agents (live config). Rejected if not attached.
-            agent = self._build_custom_agent(parent_state, agent_name)
-        if agent is None:
-            raise ValueError(f"Unknown subagent target: {agent_name}")
-
-        conversation_id = parent_state.get("conversation_id")
-        user_id = parent_state.get("user_id")
-        device_id = parent_state.get("device_id")
-        persona = parent_state.get("persona")
-        agent_key = getattr(agent, "agent_config_key", None) or agent_name
-        # Deferred tool state is keyed by tool_state_key (custom agents use their
-        # runtime id). Keep agent_key for model routing only.
-        tool_state_key = getattr(agent, "tool_state_key", None) or agent_key
-        model_request = build_worker_model_request(
-            parent_model_request=parent_state.get("model_request"),
-            agent_key=agent_key,
-            override=model_override,
-        )
-        # ``purpose`` + ``subagent_task_id`` let the v3 stream translator
-        # attribute this worker's model deltas to its subagent row instead of
-        # leaking them into the main answer/thinking stream.
-        run_config = RunnableConfig(
-            tags=["internal", "planning_subagent", f"subagent:{agent_name}"],
-            metadata={
-                "internal": True,
-                "purpose": "planning_subagent",
-                "subagent": True,
-                "subagent_agent": agent_name,
-                "subagent_task_id": task_id or agent_name,
-            },
-        )
-
-        worker_message = HumanMessage(content=task_prompt)
-        worker_turn = self._apply_current_turn_attachments(parent_state, [worker_message])
-        worker_messages, worker_has_images = worker_turn
-
-        # RAG worker: drive the same search_documents loop used by the graph,
-        # but keep all intermediate context local to this worker.
-        if agent_name == "rag_agent":
-            max_agentic_images = getattr(settings, "agentic_rag_max_images", 6)
-            rag_context = dict(parent_state.get("context") or {})
-            rag_tool_messages: list[AIMessage | ToolMessage] = []
-            legacy_tool_context: list[str] = []
-            accumulated_artifacts: list[dict[str, Any]] = []
-            rag_tool_map: dict[str, Any] | None = None
-            rag_worker_iterations = 0
-            rag_worker_error_signature: dict[str, str] | None = None
-            rag_worker_error_count = 0
-            rag_worker_error_limit = max(
-                1,
-                int(getattr(settings, "tool_execution_consecutive_errors_limit", 3) or 3),
-            )
-            rag_worker_iteration_limit = max(
-                1, int(getattr(settings, "agentic_max_iterations", 50) or 50)
-            )
-
-            while True:
-                rag_worker_iterations += 1
-                if rag_worker_iterations > rag_worker_iteration_limit:
-                    return AgentResponse(
-                        agent_type=getattr(agent, "agent_type", AgentType.RAG),
-                        agent_id=agent_name,
-                        message=AgentMessage(
-                            role=MessageRole.ASSISTANT,
-                            content="Worker stopped after reaching its tool iteration limit.",
-                        ),
-                        metadata={"pause_reason": "worker_max_iterations"},
-                        tool_artifacts=list(accumulated_artifacts),
-                    )
-                agent_msg = AgentMessage(
-                    role=MessageRole.USER,
-                    content=task_prompt,
-                    metadata={
-                        "persona": persona,
-                        "history": [],
-                        "original_query": task_prompt,
-                        "rag_tool_messages": list(rag_tool_messages),
-                        "tool_context": list(legacy_tool_context),
-                        "agentic_images": list(rag_context.get("agentic_images") or []),
-                        "model_request": model_request,
-                        "user_id": user_id,
-                        "device_id": device_id,
-                        "run_config": run_config,
-                    },
-                    attachments=self._get_state_attachments(parent_state),
-                )
-                response = await agent.process_message(agent_msg, conversation_id)
-
-                if response.error:
-                    self._discard_evidence_token_counter(agent, response.metadata or {})
-                    if accumulated_artifacts:
-                        response.tool_artifacts = accumulated_artifacts
-                    return response
-
-                tool_calls = response.message.tool_calls or []
-                if not tool_calls:
-                    self._discard_evidence_token_counter(agent, response.metadata or {})
-                    if accumulated_artifacts:
-                        existing_artifacts = list(response.tool_artifacts or [])
-                        for artifact in accumulated_artifacts:
-                            if artifact not in existing_artifacts:
-                                existing_artifacts.append(artifact)
-                        response.tool_artifacts = existing_artifacts
-                    # This answer goes to Planning, which will synthesize it into
-                    # a public one. Grounding it here is what stops a worker's
-                    # unchecked citation from arriving wearing the same brackets
-                    # as a real one. The same gate as the top-level RAG node, on
-                    # the evidence this worker itself retrieved: worker context
-                    # is local, so a wider pool would let one worker authorize
-                    # another's citation.
-                    return await self._apply_grounded_answer_gate(
-                        {
-                            # ``rag_tool_messages`` carries this worker's own
-                            # tool calls, which is how the gate scopes evidence
-                            # to the calls that actually produced it.
-                            "messages": list(rag_tool_messages),
-                            "context": {"tool_artifacts": list(accumulated_artifacts)},
-                        },
-                        response,
-                    )
-
-                normalized_calls = [
-                    canonicalize_rag_tool_call(normalize_tool_call(tc)) for tc in tool_calls
-                ]
-                response_metadata = response.metadata or {}
-                request_budget = response_metadata.get("request_budget") or {}
-                raw_allowance = request_budget.get("evidence_token_allowance")
-                # Evidence packs fail closed on a missing allowance (zero
-                # tokens), but non-pack results must not: "absent" means the
-                # request budget never ran, so there is no authoritative
-                # remainder to enforce against.
-                allowance_authoritative = raw_allowance is not None
-                remaining_evidence_allowance = max(
-                    0,
-                    int(raw_allowance if allowance_authoritative else 0),
-                )
-                evidence_provider = str(response_metadata.get("provider") or "gemini")
-                evidence_model = str(response_metadata.get("model") or "gemini-2.5-flash")
-                evidence_token_counter = self._consume_evidence_token_counter(
-                    agent,
-                    response_metadata,
-                    provider=evidence_provider,
-                    model=evidence_model,
-                )
-                # A worker cannot ask for approval, so a gated call is refused
-                # rather than abandoning the turn. See
-                # ``_refuse_worker_approval_gated_calls``.
-                runnable_calls, approval_refusals = await self._refuse_worker_approval_gated_calls(
-                    parent_state, normalized_calls, agent=agent
-                )
-
-                # Every call the model made stays on the AIMessage, refused or
-                # not: a request without its paired result is an invalid history
-                # the next model call has to reconcile.
-                rag_tool_messages.append(
-                    AIMessage(
-                        content=response.message.content or "",
-                        tool_calls=[
-                            {
-                                "id": tool_call.get("id"),
-                                "name": tool_call.get("name"),
-                                "args": tool_call.get("args", {}),
-                            }
-                            for tool_call in normalized_calls
-                        ],
-                    )
-                )
-                if approval_refusals:
-                    accumulated_artifacts.extend(
-                        build_rejected_tool_artifacts(
-                            tool_calls=normalized_calls,
-                            rejected_feedback=approval_refusals,
-                        )
-                    )
-                    for tool_call in normalized_calls:
-                        feedback = approval_refusals.get(str(tool_call.get("id") or ""))
-                        if not feedback:
-                            continue
-                        rag_tool_messages.append(
-                            ToolMessage(
-                                content=feedback,
-                                tool_call_id=tool_call.get("id"),
-                                name=tool_call.get("name") or "unknown",
-                            )
-                        )
-                        legacy_tool_context.append(feedback)
-
-                rag_iteration_start = len(accumulated_artifacts)
-                for tool_call_data in runnable_calls:
-                    tool_name = tool_call_data.get("name")
-                    tool_id = tool_call_data.get("id")
-
-                    if tool_name == "search_documents":
-                        search = await execute_rag_search_tool_call(
-                            rag_agent=agent,
-                            tool_call=tool_call_data,
-                            conversation_id=conversation_id,
-                            user_id=user_id,
-                            context=rag_context,
-                            question=task_prompt,
-                            max_agentic_images=max_agentic_images,
-                            allowance=(
-                                remaining_evidence_allowance if allowance_authoritative else None
-                            ),
-                            remaining_allowance=remaining_evidence_allowance,
-                            evidence_token_counter=evidence_token_counter,
-                            evidence_provider=evidence_provider,
-                            evidence_model=evidence_model,
-                        )
-                        remaining_evidence_allowance = max(
-                            0,
-                            remaining_evidence_allowance - search.consumed_tokens,
-                        )
-                        accumulated_artifacts.append(search.artifact)
-                        rag_tool_messages.append(
-                            ToolMessage(
-                                content=search.public_text,
-                                tool_call_id=tool_id,
-                                name=tool_name,
-                            )
-                        )
-                        legacy_tool_context.append(search.public_text)
-                        continue
-
-                    if rag_tool_map is None:
-                        rag_tool_map = await ensure_agent_tool_map(
-                            agent,
-                            conversation_id=conversation_id,
-                            user_id=user_id,
-                            device_id=device_id,
-                        )
-                    with tool_execution_context(
-                        conversation_id,
-                        user_id,
-                        tool_state_key,
-                        device_id,
-                        rich_response_capable=rich_response_capable_from_context(
-                            parent_state.get("context")
-                        ),
-                    ):
-                        outputs, artifacts, _images = await execute_tool_calls(
-                            tool_calls=[tool_call_data],
-                            tool_map=rag_tool_map,
-                            capture_images=False,
-                            device_id=device_id,
-                            agent=agent,
-                            conversation_id=conversation_id,
-                            user_id=user_id,
-                        )
-                    accumulated_artifacts.extend(artifacts)
-                    for output in outputs:
-                        output_content, consumed_tokens, budget_omitted = (
-                            fit_rag_tool_message_content(
-                                content=output.get("content", ""),
-                                allowance=(
-                                    remaining_evidence_allowance
-                                    if allowance_authoritative
-                                    else None
-                                ),
-                                token_counter=evidence_token_counter,
-                                provider=evidence_provider,
-                                model=evidence_model,
-                                tool_call_id=output.get("tool_call_id") or tool_id,
-                                tool_name=tool_name,
-                            )
-                        )
-                        if budget_omitted:
-                            for artifact in artifacts:
-                                if artifact.get("tool_call_id") == (
-                                    output.get("tool_call_id") or tool_id
-                                ):
-                                    artifact["model_output_omitted"] = True
-                                    artifact["model_output_omitted_reason"] = "context_budget"
-                        rag_tool_messages.append(
-                            ToolMessage(
-                                content=output_content,
-                                tool_call_id=output.get("tool_call_id") or tool_id,
-                                name=tool_name,
-                            )
-                        )
-                        legacy_tool_context.append(output_content)
-                        remaining_evidence_allowance = max(
-                            0,
-                            remaining_evidence_allowance - consumed_tokens,
-                        )
-
-                rag_error_artifacts = [
-                    artifact
-                    for artifact in accumulated_artifacts[rag_iteration_start:]
-                    if isinstance(artifact, dict) and artifact.get("status") == "error"
-                ]
-                if rag_error_artifacts:
-                    signature = self._tool_error_signature(rag_error_artifacts[0])
-                    if signature == rag_worker_error_signature:
-                        rag_worker_error_count += 1
-                    else:
-                        rag_worker_error_signature = signature
-                        rag_worker_error_count = 1
-                    if rag_worker_error_count >= rag_worker_error_limit:
-                        return AgentResponse(
-                            agent_type=getattr(agent, "agent_type", AgentType.RAG),
-                            agent_id=agent_name,
-                            message=AgentMessage(
-                                role=MessageRole.ASSISTANT,
-                                content=(
-                                    "Worker stopped after repeated tool errors. Use the "
-                                    "available tool results to explain the blocker."
-                                ),
-                            ),
-                            metadata={
-                                "pause_reason": "consecutive_tool_errors",
-                                "tool_error_streak": {
-                                    "count": rag_worker_error_count,
-                                    "limit": rag_worker_error_limit,
-                                    "signature": signature,
-                                },
-                            },
-                            tool_artifacts=list(accumulated_artifacts),
-                        )
-                else:
-                    rag_worker_error_signature = None
-                    rag_worker_error_count = 0
-
-        # Generic agent worker: tool-loop until final response, approval, or error.
-
-        tool_map: dict[str, Any] | None = None
-        accumulated_worker_artifacts: list[dict[str, Any]] = []
-        worker_iterations = 0
-        worker_error_signature: dict[str, str] | None = None
-        worker_error_count = 0
-        worker_error_limit = max(
-            1,
-            int(getattr(settings, "tool_execution_consecutive_errors_limit", 3) or 3),
-        )
-        worker_iteration_limit = max(
-            1, int(getattr(settings, "react_agent_max_iterations", 50) or 50)
-        )
-
-        while True:
-            worker_iterations += 1
-            if worker_iterations > worker_iteration_limit:
-                return AgentResponse(
-                    agent_type=getattr(agent, "agent_type", AgentType.CHAT),
-                    agent_id=agent_name,
-                    message=AgentMessage(
-                        role=MessageRole.ASSISTANT,
-                        content="Worker stopped after reaching its tool iteration limit.",
-                    ),
-                    metadata={"pause_reason": "worker_max_iterations"},
-                    tool_artifacts=list(accumulated_worker_artifacts),
-                )
-            response = await agent.invoke_model_with_history(
-                messages=list(worker_messages),
-                conversation_history=[],
-                persona=persona,
-                conversation_id=conversation_id,
-                user_id=user_id,
-                device_id=device_id,
-                model_request=model_request,
-                run_config=run_config,
-                # Workers run isolated; graph-level hand_off cannot apply here, so
-                # bind it off to keep the worker from wasting tokens on no-op
-                # delegation calls.
-                include_hand_off=False,
-            )
-
-            if response.error:
-                return response
-
-            tool_calls = response.message.tool_calls or []
-            if not tool_calls:
-                if accumulated_worker_artifacts:
-                    existing = list(response.tool_artifacts or [])
-                    existing.extend(accumulated_worker_artifacts)
-                    response.tool_artifacts = existing
-                self._mark_response_has_images(response, worker_has_images)
-                return response
-
-            normalized_worker_calls = [normalize_tool_call(tc) for tc in tool_calls]
-            # Build the worker tool_map once (reused across loop iterations so a tool
-            # loaded via tool_search stays available) and feed it to the approval gate
-            # so provenance resolves without a second ensure_agent_tool_map call.
-            if tool_map is None:
-                tool_map = await ensure_agent_tool_map(
-                    agent,
-                    conversation_id=conversation_id,
-                    user_id=user_id,
-                    device_id=device_id,
-                )
-            # A worker cannot ask for approval, so a gated call is refused
-            # rather than abandoning the turn. See
-            # ``_refuse_worker_approval_gated_calls``.
-            (
-                runnable_worker_calls,
-                approval_refusals,
-            ) = await self._refuse_worker_approval_gated_calls(
-                parent_state, normalized_worker_calls, tool_map=tool_map
-            )
-
-            # Every call the model made stays on the AIMessage, refused or not:
-            # a request without its paired result is an invalid history the next
-            # model call has to reconcile.
-            ai_kwargs: dict[str, Any] = {"content": response.message.content or ""}
-            if tool_calls:
-                ai_kwargs["tool_calls"] = tool_calls
-            worker_messages.append(AIMessage(**ai_kwargs))
-
-            if approval_refusals:
-                accumulated_worker_artifacts.extend(
-                    build_rejected_tool_artifacts(
-                        tool_calls=normalized_worker_calls,
-                        rejected_feedback=approval_refusals,
-                    )
-                )
-                for tool_call in normalized_worker_calls:
-                    feedback = approval_refusals.get(str(tool_call.get("id") or ""))
-                    if not feedback:
-                        continue
-                    worker_messages.append(
-                        ToolMessage(
-                            content=feedback,
-                            tool_call_id=tool_call.get("id"),
-                            name=tool_call.get("name") or "unknown",
-                        )
-                    )
-
-            with tool_execution_context(
-                conversation_id,
-                user_id,
-                tool_state_key,
-                device_id,
-                rich_response_capable=rich_response_capable_from_context(
-                    parent_state.get("context")
-                ),
-            ):
-                outputs, artifacts, _images = await execute_tool_calls(
-                    tool_calls=runnable_worker_calls,
-                    tool_map=tool_map,
-                    capture_images=False,
-                    device_id=device_id,
-                    agent=agent,
-                    conversation_id=conversation_id,
-                    user_id=user_id,
-                )
-
-            for output in outputs:
-                worker_messages.append(
-                    ToolMessage(
-                        content=output.get("content", ""),
-                        tool_call_id=output.get("tool_call_id"),
-                        name=output.get("name") or "tool",
-                    )
-                )
-
-            accumulated_worker_artifacts.extend(artifacts)
-            response.tool_artifacts = list(accumulated_worker_artifacts)
-
-            error_artifacts = [
-                artifact
-                for artifact in artifacts
-                if isinstance(artifact, dict) and artifact.get("status") == "error"
-            ]
-            if error_artifacts:
-                signature = self._tool_error_signature(error_artifacts[0])
-                if signature == worker_error_signature:
-                    worker_error_count += 1
-                else:
-                    worker_error_signature = signature
-                    worker_error_count = 1
-                if worker_error_count >= worker_error_limit:
-                    return AgentResponse(
-                        agent_type=getattr(agent, "agent_type", AgentType.CHAT),
-                        agent_id=agent_name,
-                        message=AgentMessage(
-                            role=MessageRole.ASSISTANT,
-                            content=(
-                                "Worker stopped after repeated tool errors. Use the available "
-                                "tool results to explain the blocker."
-                            ),
-                        ),
-                        metadata={
-                            "pause_reason": "consecutive_tool_errors",
-                            "tool_error_streak": {
-                                "count": worker_error_count,
-                                "limit": worker_error_limit,
-                                "signature": signature,
-                            },
-                        },
-                        tool_artifacts=list(accumulated_worker_artifacts),
-                    )
-            else:
-                worker_error_signature = None
-                worker_error_count = 0
-
     @staticmethod
     def _latest_user_text(state: GraphState) -> str:
         for message in reversed(state.get("messages", []) or []):
@@ -2667,10 +2125,8 @@ class MultiAgentWorkflow(
 
     async def execute_request_stream(self, request: WorkflowExecutionRequest):
         initial_state = self._build_initial_state_from_request(request)
-        # Custom subagents (dispatch_subagents) emit lifecycle events into this
-        # sink; it is drained between graph supersteps below. Only a weakref
-        # token enters graph state (state must stay msgpack-serializable for
-        # checkpointing); _build_planning_internal_tools resolves it back.
+        # Image previews use this live, weak-reference-backed sink. Only its
+        # token enters checkpointed state so the state remains serializable.
         subagent_event_sink = SubagentEventSink(maxsize=settings.subagent_event_queue_maxsize)
         if isinstance(initial_state, dict):
             context = initial_state.setdefault("context", {})
@@ -2762,7 +2218,7 @@ class MultiAgentWorkflow(
                 yield make_event("error", sequence=0, data={"error": str(exc)})
                 return
 
-        if snapshot is not None and snapshot.next:
+        if snapshot is not None and _pending_interrupts(snapshot):
             interrupt_event = self._pending_interrupt_event(
                 snapshot, thread_id=thread_id, conversation_id=conversation_id
             )
@@ -2800,20 +2256,24 @@ class MultiAgentWorkflow(
         thread_id: str | None,
         conversation_id: str | None,
     ):
-        """The interrupt event for a paused turn, or nothing if it is not paused.
+        """Project the authoritative pending checkpoint interrupt, if any.
 
-        A pause is only an approval stop when the last message is still holding
-        tool calls; anything else pending is a run that failed to reach the
-        finalizer, which is an error rather than a question for the user.
+        Nested RAG keeps tool calls in private ``rag_messages`` so the parent
+        public message intentionally has no matching AI tool call. The
+        checkpoint interrupt payload is the sole authority for every paused
+        production path.
         """
         messages = snapshot.values.get("messages") or []
         last_message = messages[-1] if messages else None
-        if not isinstance(last_message, AIMessage) or not last_message.tool_calls:
-            return None
-
         payload = self._interrupt_payload_from_pending_interrupts(
             snapshot
-        ) or self._get_interrupt_payload_from_state(snapshot.values, last_message.tool_calls)
+        )
+        if payload is None and isinstance(last_message, AIMessage) and last_message.tool_calls:
+            payload = self._get_interrupt_payload_from_state(
+                snapshot.values, last_message.tool_calls
+            )
+        if not isinstance(payload, dict) or not isinstance(payload.get("action_requests"), list):
+            return None
         return make_event(
             "interrupt",
             sequence=0,
@@ -2832,16 +2292,12 @@ class MultiAgentWorkflow(
         config = self._build_graph_config(thread_id)
         snapshot = await self.graph.aget_state(config)
 
-        pending_tool_calls = None
-        messages = snapshot.values.get("messages", [])
-        if messages:
-            last_message = messages[-1]
-            if (
-                isinstance(last_message, AIMessage)
-                and hasattr(last_message, "tool_calls")
-                and last_message.tool_calls
-            ):
-                pending_tool_calls = last_message.tool_calls
+        interrupt_payload = self._interrupt_payload_from_pending_interrupts(snapshot)
+        pending_tool_calls = (
+            interrupt_payload.get("action_requests")
+            if isinstance(interrupt_payload, dict)
+            else None
+        )
 
         return {
             "interrupted": bool(snapshot.next),

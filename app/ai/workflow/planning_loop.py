@@ -252,10 +252,29 @@ class PlanningLoopMixin:
         if dispatch_calls:
             control_messages: list[ToolMessage] = []
             if len(dispatch_calls) != 1 or len(normalized_calls) != 1:
-                error = InvalidPlanningDispatch(
-                    "mixed_control_calls", str(dispatch_calls[0].get("id") or "")
-                )
-                control_messages.append(planning_control_error(error))
+                # Every AI tool call must receive a paired ToolMessage before
+                # Planning sees another model turn.  We reject the *whole*
+                # mixed batch atomically, so none of these siblings reaches
+                # the generic executor or starts a worker.
+                for position, call in enumerate(normalized_calls):
+                    call_id = str(call.get("id") or f"mixed-control-{position}")
+                    name = str(call.get("name") or "unknown")
+                    if name == "dispatch_subagents":
+                        control_messages.append(
+                            planning_control_error(
+                                InvalidPlanningDispatch("mixed_control_calls", call_id)
+                            )
+                        )
+                    else:
+                        control_messages.append(
+                            ToolMessage(
+                                id=f"planning-control:{call_id}",
+                                tool_call_id=call_id,
+                                name=name,
+                                content="Planning dispatch refused: mixed_control_calls",
+                                status="error",
+                            )
+                        )
             else:
                 inventory = build_runtime_inventory(
                     base_agent_ids=list(self.agents.keys()),

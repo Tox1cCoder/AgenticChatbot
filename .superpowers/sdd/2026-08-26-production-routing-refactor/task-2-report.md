@@ -273,3 +273,150 @@ Output: `All checks passed!`; `git diff --check` also passed.
   as unimported compatibility/test residuals. No production topology reaches
   them; removal is deferred by the stated later cleanup because older test
   modules still import them.
+
+---
+
+## Fix round 2 — remove all legacy Planning execution paths
+
+### Implementation
+
+- Deleted `app/ai/planning_subagents.py`, including
+  `PlanningSubagentDispatcher`, its truncating compiled child graph, and the
+  executable `create_dispatch_subagents_tool` path. The only Planning
+  dispatch surface is now the control schema intercepted by the outer graph,
+  which validates before emitting its canonical `Send` values.
+- Deleted `MultiAgentWorkflow._run_agent_in_isolated_context` and the
+  associated stale RAG/generic tool imports. The outer graph's
+  `planning_dispatch -> Send(planning_worker|planning_rag_worker) ->
+  planning_collect` is the sole worker route.
+- Deleted the old model-metadata stream projection that existed solely to
+  attribute isolated-worker deltas. The live weak-reference stream sink is
+  retained for image previews; it is not a Planning execution fallback.
+- Made pending checkpoint interrupts authoritative for public streaming. A
+  nested RAG HITL pause now projects an `interrupt` event even if the public
+  transcript ends in a `HumanMessage` and its tool call exists only on the
+  private `rag_messages` channel.
+- When a `dispatch_subagents` call shares an AI message with any sibling,
+  Planning now writes a deterministic error `ToolMessage` for *each* sibling
+  call (dispatch, todo, handoff, and external identities), and returns before
+  either validation, tool execution, or fan-out.
+- Replaced stale compatibility tests with canonical coverage for
+  request-scoped custom worker definitions, authenticated worker attachments,
+  and the outer worker topology. Removed the dispatcher/isolated-loop stream
+  and HITL tests rather than retaining unimported test-only compatibility
+  harnesses.
+
+### Files changed in this fix round
+
+- Deleted `app/ai/planning_subagents.py`
+- Deleted `tests/test_planning_subagents.py`
+- Deleted `tests/test_graph_planning_subagents.py`
+- Deleted `tests/test_rag_inline_worker_evidence.py`
+- Updated `app/ai/graph.py`
+- Updated `app/ai/workflow/planning_loop.py`
+- Updated `app/services/event_streaming/langchain_v3.py`
+- Updated `tests/test_routing_legacy_removal.py`
+- Updated `tests/test_planning_execution_graph.py`
+- Updated `tests/test_hitl_interrupt_payload_recovery.py`
+- Updated migrated custom-worker, stream, image-context, and HITL-policy tests
+
+### TDD evidence
+
+#### RED
+
+```powershell
+$env:LANGSMITH_TRACING='false'
+$env:GEMINI_API_KEY='test-only-not-a-real-key'
+& 'C:\Users\ADMIN\Documents\Code Practice\Sample Chatbot\.venv\Scripts\python.exe' -m pytest -q tests/test_routing_legacy_removal.py::test_no_legacy_dispatcher_or_isolated_worker_path_remains -x
+```
+
+Output: `1 failed in 0.13s`; the failure identified that
+`app/ai/planning_subagents.py` still existed.
+
+```powershell
+$env:LANGSMITH_TRACING='false'
+$env:GEMINI_API_KEY='test-only-not-a-real-key'
+& 'C:\Users\ADMIN\Documents\Code Practice\Sample Chatbot\.venv\Scripts\python.exe' -m pytest -q tests/test_hitl_interrupt_payload_recovery.py::test_nested_rag_interrupt_projects_without_a_public_ai_tool_message -x
+```
+
+Output: `1 failed`; `_pending_interrupt_event` returned `None` because it
+required the public last message to be an AI tool-call message.
+
+```powershell
+$env:LANGSMITH_TRACING='false'
+$env:GEMINI_API_KEY='test-only-not-a-real-key'
+& 'C:\Users\ADMIN\Documents\Code Practice\Sample Chatbot\.venv\Scripts\python.exe' -m pytest -q tests/test_planning_execution_graph.py::test_mixed_dispatch_control_pairs_every_sibling_without_execution -x
+```
+
+Output: `1 failed in 9.13s`; only the `dispatch_subagents` call had a paired
+tool result, leaving sibling calls unmatched.
+
+#### GREEN
+
+```powershell
+$env:LANGSMITH_TRACING='false'
+$env:GEMINI_API_KEY='test-only-not-a-real-key'
+& 'C:\Users\ADMIN\Documents\Code Practice\Sample Chatbot\.venv\Scripts\python.exe' -m pytest -q tests/test_hitl_interrupt_payload_recovery.py::test_nested_rag_interrupt_projects_without_a_public_ai_tool_message tests/test_planning_execution_graph.py::test_mixed_dispatch_control_pairs_every_sibling_without_execution -x
+```
+
+Output: `2 passed in 18.53s`.
+
+```powershell
+$env:LANGSMITH_TRACING='false'
+$env:GEMINI_API_KEY='test-only-not-a-real-key'
+& 'C:\Users\ADMIN\Documents\Code Practice\Sample Chatbot\.venv\Scripts\python.exe' -m pytest -q tests/test_rag_execution_graph.py tests/test_worker_rag_grounding.py tests/test_worker_approval_gated_tools.py tests/test_planning_worker_fanout.py tests/test_planning_execution_graph.py tests/test_production_workflow_graph.py tests/test_hitl_interrupt_payload_recovery.py tests/test_routing_legacy_removal.py tests/test_custom_agents_planning.py tests/test_event_streaming_langgraph_normalizer.py tests/test_event_streaming_subagents.py tests/test_graph_image_context.py tests/test_hitl_gate_policy.py -x
+```
+
+Output: `147 passed in 22.37s`.
+
+```powershell
+& 'C:\Users\ADMIN\Documents\Code Practice\Sample Chatbot\.venv\Scripts\python.exe' -m ruff check app tests
+git diff --check
+```
+
+Output: `All checks passed!`; `git diff --check` exited `0` with no whitespace
+errors.
+
+### Self-review
+
+- Confirmed no production or test import can load `planning_subagents`, and
+  no executable dispatcher, truncating child graph, or isolated worker loop
+  remains.
+- Confirmed the public pause projection reads pending checkpoint interrupts
+  before considering public message shape, while stale state fallback remains
+  restricted to an actual public AI tool-call message.
+- Confirmed mixed-control rejection appends results in original tool-call
+  order and returns before any external map lookup, approval, execution, or
+  `Send` dispatch.
+- Confirmed migrated custom-worker coverage observes the local
+  `definition_override` and verifies the shared factory registry is unchanged.
+- Confirmed full linting and all requested topology/replay/HITL covering tests
+  pass.
+
+### Concerns
+
+- An earlier passing focused pytest process printed an intermittent Windows
+  `pyarrow` access-violation diagnostic while importing optional
+  sentence-transformer dependencies. It still exited `0`; the final 147-test
+  covering run completed cleanly. This is environment noise, not a product
+  test failure.
+
+### Follow-up pause-authority audit
+
+- Extended the same pending-checkpoint-interrupt authority to the non-stream
+  `execute_request`/`resume` interrupt response builder and the public
+  `get_state()` accessor. Neither now relies on a public AI tool-call message
+  when nested RAG owns the private tool history.
+
+```powershell
+$env:LANGSMITH_TRACING='false'
+$env:GEMINI_API_KEY='test-only-not-a-real-key'
+& 'C:\Users\ADMIN\Documents\Code Practice\Sample Chatbot\.venv\Scripts\python.exe' -m pytest -q tests/test_hitl_interrupt_payload_recovery.py -x
+& 'C:\Users\ADMIN\Documents\Code Practice\Sample Chatbot\.venv\Scripts\python.exe' -m ruff check app/ai/graph.py tests/test_hitl_interrupt_payload_recovery.py
+```
+
+Output: `7 passed in 16.76s`; `All checks passed!`.
+
+Final covering verification after the follow-up audit: the required topology,
+RAG grounding, worker HITL, replay, routing-removal, custom-worker, and stream
+tests completed with `149 passed in 21.36s`.

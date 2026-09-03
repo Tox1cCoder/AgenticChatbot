@@ -3,6 +3,7 @@ import inspect
 from langchain_core.messages import HumanMessage
 
 from app.ai.graph import MultiAgentWorkflow
+from app.ai.workflow.planning_execution import WorkerTask, build_worker_request
 
 ATTACHMENTS = [{"name": "screen.png", "mime": "image/png", "data": "abc"}]
 
@@ -53,8 +54,17 @@ def test_planning_node_applies_current_turn_attachments():
     assert "_apply_current_turn_attachments(" in source
 
 
-def test_isolated_worker_path_applies_parent_attachments():
-    source = inspect.getsource(MultiAgentWorkflow._run_agent_in_isolated_context)
+def test_outer_worker_request_carries_parent_attachments():
+    request = build_worker_request(
+        WorkerTask(
+            dispatch_id="dispatch-1",
+            task_id="worker-1",
+            position=0,
+            objective="inspect the attachment",
+            agent_id="chat_agent",
+        ),
+        {"attachments": ATTACHMENTS},
+    )
 
-    assert "_apply_current_turn_attachments(parent_state, [worker_message])" in source
-    assert "attachments=self._get_state_attachments(parent_state)" in source
+    assert request.attachments == ATTACHMENTS
+    assert request.state["attachments"] == ATTACHMENTS

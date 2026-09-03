@@ -14,6 +14,9 @@ from the snapshot's pending interrupts, not from committed state.
 
 from types import SimpleNamespace
 
+import pytest
+from langchain_core.messages import HumanMessage
+
 from app.ai.graph import MultiAgentWorkflow
 from app.ai.hitl_config import build_interrupt_response
 from app.ai.utils import (
@@ -28,9 +31,11 @@ def _interrupt(value):
     return SimpleNamespace(value=value, id="int-xyz")
 
 
-def _snapshot(*, interrupts=(), tasks=(), context=None):
-    values = {"context": context or {}}
-    return SimpleNamespace(interrupts=tuple(interrupts), tasks=tuple(tasks), values=values)
+def _snapshot(*, interrupts=(), tasks=(), context=None, messages=None, next_nodes=()):
+    values = {"context": context or {}, "messages": list(messages or [])}
+    return SimpleNamespace(
+        interrupts=tuple(interrupts), tasks=tuple(tasks), values=values, next=tuple(next_nodes)
+    )
 
 
 LIVE_CALL = {
@@ -97,3 +102,59 @@ def test_approve_all_roundtrip_uses_live_ids_not_stale_state():
     approved, rejected = apply_hitl_decisions([normalize_tool_call(LIVE_CALL)], resume_data)
     assert len(approved) == 1
     assert rejected == {}
+
+
+def test_nested_rag_interrupt_projects_without_a_public_ai_tool_message():
+    """Private ``rag_messages`` must not hide a checkpointed HITL pause."""
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    snapshot = _snapshot(
+        interrupts=[_interrupt({"action_requests": [LIVE_CALL], "metadata": {}})],
+        messages=[HumanMessage(content="Please update the document")],
+        next_nodes=("rag_execution",),
+    )
+
+    event = workflow._pending_interrupt_event(
+        snapshot, thread_id="thread-1", conversation_id="conversation-1"
+    )
+
+    assert event is not None
+    assert event.type == "interrupt"
+    assert event.data["pending_tool_calls"] == [LIVE_CALL]
+
+
+def test_nested_rag_interrupt_builds_nonstreaming_response_without_public_tool_call():
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    workflow.agents = {}
+    snapshot = _snapshot(
+        interrupts=[_interrupt({"action_requests": [LIVE_CALL], "metadata": {}})],
+        messages=[HumanMessage(content="Please update the document")],
+        next_nodes=("rag_execution",),
+    )
+
+    response = workflow._build_interrupt_agent_response(
+        snapshot, "thread-1", "conversation-1"
+    )
+
+    assert response is not None
+    assert response.metadata["interrupt"]["action_requests"][0]["tool_call_id"] == LIVE_CALL["id"]
+
+
+@pytest.mark.asyncio
+async def test_get_state_uses_pending_interrupts_for_private_rag_calls():
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    workflow.checkpointer = object()
+    snapshot = _snapshot(
+        interrupts=[_interrupt({"action_requests": [LIVE_CALL], "metadata": {}})],
+        messages=[HumanMessage(content="Please update the document")],
+        next_nodes=("rag_execution",),
+    )
+
+    class Graph:
+        async def aget_state(self, _config):
+            return snapshot
+
+    workflow.graph = Graph()
+    state = await workflow.get_state("thread-1")
+
+    assert state["interrupted"] is True
+    assert state["pending_tool_calls"] == [LIVE_CALL]

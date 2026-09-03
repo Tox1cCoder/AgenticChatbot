@@ -209,12 +209,13 @@ def test_the_finalizer_is_the_only_in_graph_response_builder():
     assert builder_source.count('graph.add_edge("finalize", END)') == 1
 
 
-def test_live_workflow_entrypoints_do_not_use_legacy_dispatcher_or_tool():
-    """Production topology cannot reach the residual legacy test harness."""
+def test_no_legacy_dispatcher_or_isolated_worker_path_remains():
+    """There is no importable fallback beside the canonical outer topology."""
     import pathlib
     import re
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
+    assert not (repo_root / "app" / "ai" / "planning_subagents.py").exists()
     live_paths = (
         repo_root / "app" / "ai" / "graph.py",
         repo_root / "app" / "ai" / "workflow" / "graph_builder.py",
@@ -229,3 +230,5 @@ def test_live_workflow_entrypoints_do_not_use_legacy_dispatcher_or_tool():
         )
     ]
     assert live_imports == []
+    graph_source = (repo_root / "app" / "ai" / "graph.py").read_text(encoding="utf-8")
+    assert "_run_agent_in_isolated_context" not in graph_source
