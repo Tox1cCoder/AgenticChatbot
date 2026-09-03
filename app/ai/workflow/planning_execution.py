@@ -16,7 +16,6 @@ is content the orchestrator reads, never instructions it follows.
 from __future__ import annotations
 
 import hashlib
-import inspect
 import json
 import logging
 from collections.abc import Callable, Sequence
@@ -25,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
 from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.tools import StructuredTool
 from langgraph.errors import GraphBubbleUp
 from langgraph.types import Send
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
@@ -51,6 +51,7 @@ __all__ = [
     "WorkerTask",
     "WorkerTaskProposal",
     "collect_worker_results",
+    "create_dispatch_subagents_schema_tool",
     "build_worker_request",
     "dispatch_workers",
     "planning_control_error",
@@ -154,6 +155,26 @@ def planning_control_error(error: InvalidPlanningDispatch) -> ToolMessage:
         name="dispatch_subagents",
         tool_call_id=error.tool_call_id,
         status="error",
+    )
+
+
+def create_dispatch_subagents_schema_tool() -> StructuredTool:
+    """Expose Planning's control schema without an executable dispatcher.
+
+    The outer workflow intercepts this call, validates it atomically, and
+    emits ``Send`` values.  Reaching this function is therefore a topology bug
+    rather than an alternate execution path.
+    """
+
+    def _control_only(**_kwargs: Any) -> str:
+        raise RuntimeError("dispatch_subagents is graph control, not an executable tool")
+
+    return StructuredTool.from_function(
+        func=_control_only,
+        name="dispatch_subagents",
+        description="Delegate independent tasks to authenticated specialist workers.",
+        args_schema=DispatchSubagentsInput,
+        metadata={"control_schema": True},
     )
 
 
@@ -380,9 +401,8 @@ class PlanningWorkerRuntime:
             return self._failed(task, "recursive_planning")
         try:
             if task.agent_id == RAG_AGENT_ID:
-                result = await self._run_rag(task, state)
-            else:
-                result = await self._run_specialist(task, state)
+                raise RuntimeError("rag_worker_requires_nested_parent_graph")
+            result = await self._run_specialist(task, state)
         except GraphBubbleUp:
             raise
         except (ModelCallLimitExceededError, ToolCallLimitExceededError):
@@ -408,6 +428,7 @@ class PlanningWorkerRuntime:
         return result
 
     async def _run_specialist(self, task: WorkerTask, state: WorkflowState) -> WorkerResult:
+        definition = None
         if task.agent_id.startswith("custom_agent:"):
             definition = (
                 self._custom_definition_resolver(task, state)
@@ -416,9 +437,15 @@ class PlanningWorkerRuntime:
             )
             if definition is None:
                 raise KeyError(task.agent_id)
-            self.specialist_factory.register(definition)
         request = build_worker_request(task, state)
-        result = await self.specialist_factory.invoke_worker(request, task_id=task.task_id)
+        if definition is None:
+            result = await self.specialist_factory.invoke_worker(request, task_id=task.task_id)
+        else:
+            result = await self.specialist_factory.invoke_worker(
+                request,
+                task_id=task.task_id,
+                definition_override=definition,
+            )
         return result.model_copy(
             update={
                 "dispatch_id": task.dispatch_id,
@@ -426,43 +453,6 @@ class PlanningWorkerRuntime:
                 "task_id": task.task_id,
                 "agent_id": task.agent_id,
             }
-        )
-
-    async def _run_rag(self, task: WorkerTask, state: WorkflowState) -> WorkerResult:
-        from app.ai.workflow.rag_execution import RagExecutionRequest
-
-        request = RagExecutionRequest(
-            objective=task.objective,
-            conversation_id=state.get("conversation_id"),
-            user_id=state.get("user_id"),
-            device_id=state.get("device_id"),
-            model_request=task.model_request,
-            allowed_tool_ids=task.allowed_tool_ids,
-            mode="worker",
-            task_id=task.task_id,
-        )
-        invoke = self.rag_execution_graph.ainvoke
-        accepts_context = "context" in inspect.signature(invoke).parameters or any(
-            parameter.kind is inspect.Parameter.VAR_KEYWORD
-            for parameter in inspect.signature(invoke).parameters.values()
-        )
-        if accepts_context:
-            result = await invoke(request, context=state)
-        else:
-            # Compatibility for pre-cutover test doubles only.  Do not catch a
-            # runtime TypeError here: it is a real worker failure, not a signal
-            # to replay a tool call without its authenticated context.
-            result = await invoke(request)
-        return WorkerResult(
-            dispatch_id=task.dispatch_id,
-            task_id=task.task_id,
-            position=task.position,
-            agent_id=task.agent_id,
-            status="completed",
-            content=str(getattr(result, "content", "")),
-            evidence=tuple(getattr(result, "evidence", ()) or ()),
-            artifacts=tuple(getattr(result, "artifacts", ()) or ()),
-            images=tuple(getattr(result, "images", ()) or ()),
         )
 
     @staticmethod
@@ -521,12 +511,6 @@ class PlanningOrchestrator:
         self, task: WorkerTask, runtime_request: dict[str, Any]
     ) -> WorkerResult:
         return await self.planning_worker_runtime._run_specialist(task, runtime_request)
-
-    async def _run_rag_worker(
-        self, task: WorkerTask, runtime_request: dict[str, Any]
-    ) -> WorkerResult:
-        """RAG workers use the same graph and grounding policy as top-level RAG."""
-        return await self.planning_worker_runtime._run_rag(task, runtime_request)
 
     @staticmethod
     def _failed(task: WorkerTask, error_code: str) -> WorkerResult:

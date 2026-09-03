@@ -31,7 +31,8 @@ from app.ai.workflow.contracts import (
     WorkerResult,
     WorkflowError,
 )
-from app.ai.workflow.planning_execution import PlanningDispatch
+from app.ai.workflow.planning_execution import PlanningDispatch, WorkerTask
+from app.ai.workflow.rag_execution import RagExecutionResult
 
 __all__ = [
     "CHECKPOINT_THREAD_PREFIX",
@@ -153,8 +154,29 @@ class WorkflowState(TypedDict):
     planning_dispatch_waves: NotRequired[int | None]
     planning_dispatched_task_count: NotRequired[int | None]
     planning_control_call_id: NotRequired[str | None]
+    planning_worker_task: NotRequired[WorkerTask | None]
     execution_phase: NotRequired[ExecutionPhase]
     workflow_error: NotRequired[WorkflowError | None]
+
+    # --- private nested RAG subgraph channels ---------------------------
+    # These names deliberately do not overlap public ``messages``.  The
+    # compiled RAG child inherits this graph's checkpointer and owns this
+    # request-scoped transcript/result only.
+    rag_request: NotRequired[dict[str, Any] | None]
+    rag_runtime_context: NotRequired[dict[str, Any] | None]
+    rag_messages: NotRequired[Annotated[list[BaseMessage], add_messages]]
+    rag_evidence_payloads: NotRequired[list[dict[str, Any]] | None]
+    rag_artifacts: NotRequired[list[dict[str, Any]] | None]
+    rag_images: NotRequired[list[dict[str, Any]] | None]
+    rag_evidence: NotRequired[Any]
+    rag_ambiguous_evidence_id_count: NotRequired[int | None]
+    rag_answer: NotRequired[Any]
+    rag_regeneration_count: NotRequired[int | None]
+    rag_finalization: NotRequired[Any]
+    rag_needs_regeneration: NotRequired[bool | None]
+    rag_retrieved: NotRequired[bool | None]
+    rag_tool_rounds: NotRequired[int | None]
+    rag_result: NotRequired[RagExecutionResult | None]
 
     # --- request scope ----------------------------------------------------
     conversation_id: NotRequired[str | None]

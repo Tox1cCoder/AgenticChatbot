@@ -108,7 +108,7 @@ def test_only_the_finalizer_reaches_end():
 
 
 # ----------------------------------------------------------------------
-# not removed yet — recorded, not excused
+# retained implementation modules
 # ----------------------------------------------------------------------
 
 # Legacy modules still reachable in production. Each entry names what still
@@ -145,13 +145,8 @@ def test_known_live_legacy_module_still_exists(relative_path):
     )
 
 
-def test_rag_and_planning_still_use_their_pre_v2_nodes():
-    """Records that Tasks 7 and 8 built their components but did not cut over.
-
-    The shared RAG graph and the Planning orchestrator exist and are tested,
-    but the graph still routes rag_agent and planning_agent to the pre-v2
-    loops. This asserts that gap so it cannot be mistaken for finished work.
-    """
+def test_rag_and_planning_dispatch_use_the_production_outer_topology():
+    """The shared RAG child and Planning Send stages are the live route."""
     from unittest.mock import MagicMock
 
     from app.ai.graph import create_workflow
@@ -159,7 +154,15 @@ def test_rag_and_planning_still_use_their_pre_v2_nodes():
     workflow = create_workflow(qdrant_client=MagicMock(), embedding_service=MagicMock())
     nodes = set(workflow.graph.get_graph().nodes)
 
-    assert "rag_tools" in nodes
+    assert {
+        "rag_execution",
+        "rag_publish",
+        "planning_dispatch",
+        "planning_worker",
+        "planning_collect",
+    } <= nodes
+    assert "planning_rag_worker" in nodes
+    assert "rag_tools" not in nodes
     assert "planning_tools" in nodes
 
 
@@ -206,28 +209,23 @@ def test_the_finalizer_is_the_only_in_graph_response_builder():
     assert builder_source.count('graph.add_edge("finalize", END)') == 1
 
 
-def test_the_shared_rag_graph_and_planning_orchestrator_are_not_wired_yet():
-    """Recorded, not excused: these are components, not the running path.
-
-    ``RagExecutionGraphFactory`` and ``PlanningOrchestrator`` are importable
-    and unit-tested, but nothing in ``app`` constructs either one — the RAG and
-    Planning nodes still run their pre-v2 loops. Delete this test when the
-    cutover lands; do not weaken it.
-    """
+def test_live_workflow_entrypoints_do_not_use_legacy_dispatcher_or_tool():
+    """Production topology cannot reach the residual legacy test harness."""
     import pathlib
     import re
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
-    constructed = [
+    live_paths = (
+        repo_root / "app" / "ai" / "graph.py",
+        repo_root / "app" / "ai" / "workflow" / "graph_builder.py",
+        repo_root / "app" / "ai" / "workflow" / "planning_loop.py",
+    )
+    live_imports = [
         path.relative_to(repo_root).as_posix()
-        for path in sorted((repo_root / "app").rglob("*.py"))
-        if path.name not in {"rag_execution.py", "planning_execution.py"}
-        and re.search(
-            r"(RagExecutionGraphFactory|PlanningOrchestrator)\s*\(",
+        for path in live_paths
+        if re.search(
+            r"(PlanningSubagentDispatcher|create_dispatch_subagents_tool)",
             path.read_text(encoding="utf-8"),
         )
     ]
-    assert constructed == [], (
-        f"the v2 RAG/Planning components are now constructed in {constructed} — "
-        "the cutover advanced, so update this record and the STILL_LIVE entries"
-    )
+    assert live_imports == []

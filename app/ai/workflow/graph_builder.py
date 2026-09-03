@@ -53,12 +53,10 @@ SPECIALIST_NODE_NAMES: frozenset[str] = frozenset({*BASE_SPECIALIST_NODES, "cust
 TRANSITION_RESOLVER_NODE = "resolve_transition"
 
 # Specialists whose model/tool loop already runs inside a compiled private
-# graph.  RAG uses ``RagExecutionGraph``; the other entries use
-# ``create_agent``. Planning retains its legacy tool stage until its own
-# dispatcher migration.
+# graph. RAG is added explicitly below because it needs a preparation and a
+# public-result projection around its checkpointed child graph.
 SUBGRAPH_SPECIALIST_NODES: tuple[str, ...] = (
     "chat_agent",
-    "rag_agent",
     "search_agent",
     "image_generator_agent",
     "canvas_agent",
@@ -184,8 +182,7 @@ def build_workflow_graph(
     )
 
     # Standard specialists run their whole model/tool loop inside a compiled
-    # ``create_agent`` subgraph. RAG does the same in the shared execution
-    # graph, while Planning still has a parent-level control/tool stage.
+    # ``create_agent`` subgraph. Planning has its parent-level control stage.
     subgraph_specialists = {
         node_name: make_subgraph_specialist_wrapper(
             node_name, _specialist_invoker(workflow, node_name)
@@ -206,6 +203,17 @@ def build_workflow_graph(
             destinations=("finalize", "resolve_transition", "validate_output"),
         )
 
+    # RAG is a true nested graph, not an async invocation from a parent node.
+    # Its ``checkpointer=True`` child inherits this graph's saver, including on
+    # HITL resume, and its private channels never overlap public messages.
+    graph.add_node("rag_agent", workflow._prepare_rag_execution)
+    graph.add_node("rag_execution", workflow.rag_execution_graph.compiled)
+    graph.add_node(
+        "rag_publish",
+        make_subgraph_specialist_wrapper("rag_agent", workflow._publish_rag_execution),
+        destinations=("finalize", "resolve_transition", "validate_output"),
+    )
+
     # The one component allowed to choose the next top-level specialist. A
     # specialist's handoff tool records a pending transition and comes here;
     # nothing else may move execution between agents.
@@ -218,7 +226,9 @@ def build_workflow_graph(
     # Declared destinations make the dynamic topology inspectable: the
     # "only finalize reaches END" invariant is checkable on the compiled graph
     # instead of living only in prose.
-    stage_destinations = tuple(sorted({*SPECIALIST_NODE_NAMES, "validate_output", "finalize"}))
+    stage_destinations = tuple(
+        sorted({*SPECIALIST_NODE_NAMES, "planning_dispatch", "validate_output", "finalize"})
+    )
 
     for node_name, specialist in specialist_callables.items():
         targets = stage_targets_by_node[node_name]
@@ -242,10 +252,28 @@ def build_workflow_graph(
         ),
         destinations=stage_destinations,
     )
+    graph.add_node("planning_dispatch", workflow._planning_dispatch_node)
+    graph.add_node(
+        "planning_worker",
+        workflow._planning_worker_node,
+        destinations=("planning_collect",),
+    )
+    graph.add_node("planning_rag_worker", workflow.rag_execution_graph.worker_subgraph)
+    graph.add_node("planning_collect", workflow._planning_collect_node)
+    graph.add_conditional_edges(
+        "planning_dispatch",
+        workflow._dispatch_planning_workers,
+        ["planning_worker", "planning_rag_worker"],
+    )
+    graph.add_edge("planning_worker", "planning_collect")
+    graph.add_edge("planning_rag_worker", "planning_collect")
+    graph.add_edge("planning_collect", "planning_agent")
     graph.add_node("validate_output", make_validate_output_node(), destinations=("finalize",))
     graph.add_node("finalize", make_finalize_node())
 
     graph.add_edge(START, "route")
+    graph.add_edge("rag_agent", "rag_execution")
+    graph.add_edge("rag_execution", "rag_publish")
     graph.add_edge("finalize", END)
 
     if checkpointer:

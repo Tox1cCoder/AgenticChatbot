@@ -149,6 +149,10 @@ def _carry_forward(state: dict[str, Any], result: dict[str, Any]) -> dict[str, A
         "current_task",
         "all_tasks",
         "custom_agents",
+        "planning_dispatch",
+        "planning_dispatch_waves",
+        "planning_dispatched_task_count",
+        "planning_control_call_id",
     ):
         if key in result and result[key] is not state.get(key):
             update[key] = result[key]
@@ -462,9 +466,6 @@ class SpecialistFactory:
 
     # -- registry --------------------------------------------------------
 
-    def register(self, definition: SpecialistDefinition) -> None:
-        self._definitions[definition.agent_id] = definition
-
     def definition_for(self, agent_id: str) -> SpecialistDefinition:
         definition = self._definitions.get(agent_id)
         if definition is None and agent_id.startswith(CUSTOM_AGENT_PREFIX):
@@ -475,9 +476,14 @@ class SpecialistFactory:
 
     # -- public invocation -----------------------------------------------
 
-    async def invoke(self, request: SpecialistRequest) -> ResponseOutcome:
+    async def invoke(
+        self,
+        request: SpecialistRequest,
+        *,
+        definition_override: SpecialistDefinition | None = None,
+    ) -> ResponseOutcome:
         """Run a specialist for a public turn and return a server-owned outcome."""
-        definition = self.definition_for(request.agent_id)
+        definition = definition_override or self.definition_for(request.agent_id)
         agent, tool_execution = await self._build(definition, request)
 
         result = await agent.ainvoke(
@@ -489,7 +495,13 @@ class SpecialistFactory:
         produced = self._produced_messages(request, result)
         return self._to_outcome(definition, request, produced, tool_execution)
 
-    async def invoke_worker(self, request: SpecialistRequest, *, task_id: str) -> WorkerResult:
+    async def invoke_worker(
+        self,
+        request: SpecialistRequest,
+        *,
+        task_id: str,
+        definition_override: SpecialistDefinition | None = None,
+    ) -> WorkerResult:
         """Run a specialist as a Planning worker.
 
         A worker returns a typed private result. It never appends a public
@@ -499,7 +511,7 @@ class SpecialistFactory:
             return self._worker_result(request, task_id, "failed", error_code="recursive_planning")
 
         try:
-            definition = self.definition_for(request.agent_id)
+            definition = definition_override or self.definition_for(request.agent_id)
             agent, tool_execution = await self._build(definition, request)
             result = await agent.ainvoke(
                 {"messages": self._invocation_messages(request)},

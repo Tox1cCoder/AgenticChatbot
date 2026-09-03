@@ -7,14 +7,22 @@ import logging
 from typing import Any
 
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import interrupt
 
 from app.ai.schemas import GraphState, GraphStateView, TodoStatus
 from app.ai.todo_actions import apply_write_todos_action
 from app.ai.tool_execution import build_rejected_tool_artifacts, ensure_agent_tool_map
 from app.ai.utils import apply_hitl_decisions, normalize_tool_call
+from app.ai.workflow.planning_execution import (
+    InvalidPlanningDispatch,
+    PlanningLimits,
+    create_dispatch_subagents_schema_tool,
+    planning_control_error,
+    validate_dispatch_call,
+)
+from app.ai.workflow.runtime_context import build_runtime_inventory
 from app.core.config import settings
-from app.services.event_streaming.subagents import resolve_subagent_event_sink
 
 logger = logging.getLogger("app.ai.graph")
 _apply_decisions = apply_hitl_decisions
@@ -23,12 +31,7 @@ _apply_decisions = apply_hitl_decisions
 class PlanningLoopMixin:
     """Relocated planning_loop methods for :class:`MultiAgentWorkflow`."""
 
-    def _build_planning_internal_tools(
-        self,
-        state: GraphState,
-        *,
-        executable: bool = False,
-    ) -> list[Any]:
+    def _build_planning_internal_tools(self, state: GraphState) -> list[Any]:
         """Return Planning-supervisor-only internal tools for this turn.
 
         ``dispatch_subagents`` is bound whenever the feature flag is on. The
@@ -41,27 +44,8 @@ class PlanningLoopMixin:
         if not getattr(settings, "planning_subagents_enabled", False):
             return []
 
-        from app.ai.planning_subagents import (
-            PlanningSubagentDispatcher,
-            create_dispatch_subagents_tool,
-        )
-
-        context = state.get("context") if isinstance(state.get("context"), dict) else {}
-        event_sink = resolve_subagent_event_sink(context.get("subagent_event_sink_token"))
-        dispatcher = (
-            PlanningSubagentDispatcher(
-                workflow=self,
-                settings=settings,
-                event_sink=event_sink,
-            )
-            if executable
-            else None
-        )
-        dispatch_tool = create_dispatch_subagents_tool(
-            dispatcher=dispatcher,
-            parent_state_provider=(lambda: state) if executable else None,
-        )
-        return [dispatch_tool]
+        del state
+        return [create_dispatch_subagents_schema_tool()]
 
     async def _planning_node(self, state: GraphState) -> GraphState:
         """
@@ -260,8 +244,73 @@ class PlanningLoopMixin:
         conversation_id = state.get("conversation_id")
         user_id = state.get("user_id")
 
-        # Separate write_todos calls from external/MCP tool calls.
+        # ``dispatch_subagents`` is graph control, never a generic tool.  It
+        # is validated atomically here and the outer topology owns all Send
+        # fan-out/worker/collection work.
         normalized_calls = [normalize_tool_call(tc) for tc in last_message.tool_calls]
+        dispatch_calls = [tc for tc in normalized_calls if tc.get("name") == "dispatch_subagents"]
+        if dispatch_calls:
+            control_messages: list[ToolMessage] = []
+            if len(dispatch_calls) != 1 or len(normalized_calls) != 1:
+                error = InvalidPlanningDispatch(
+                    "mixed_control_calls", str(dispatch_calls[0].get("id") or "")
+                )
+                control_messages.append(planning_control_error(error))
+            else:
+                inventory = build_runtime_inventory(
+                    base_agent_ids=list(self.agents.keys()),
+                    custom_agents=GraphStateView(state).custom_agents(),
+                    max_custom_agents=settings.router_context_max_custom_agents,
+                )
+                try:
+                    dispatch = validate_dispatch_call(
+                        tool_call=dispatch_calls[0],
+                        state=state,
+                        inventory=inventory,
+                        limits=PlanningLimits.from_settings(settings),
+                        # Identity resolution is async. The server performs it
+                        # before Send below; the validator still owns all
+                        # proposal, identity, wave, and cardinality checks.
+                        resolve_allowed_tools=lambda _agent_id, _state: (),
+                    )
+                    scoped_tasks = []
+                    for task in dispatch.tasks:
+                        allowed = await self.resolve_planning_worker_tool_scope(
+                            task.agent_id, state
+                        )
+                        scoped_tasks.append(task.model_copy(update={"allowed_tool_ids": allowed}))
+                    dispatch = dispatch.model_copy(update={"tasks": tuple(scoped_tasks)})
+                    state["planning_dispatch"] = dispatch
+                    state["planning_dispatch_waves"] = dispatch.wave
+                    state["planning_dispatched_task_count"] = int(
+                        state.get("planning_dispatched_task_count") or 0
+                    ) + len(dispatch.tasks)
+                    state["planning_control_call_id"] = dispatch.tool_call_id
+                except InvalidPlanningDispatch as error:
+                    control_messages.append(planning_control_error(error))
+                except GraphBubbleUp:
+                    raise
+                except KeyError:
+                    control_messages.append(
+                        planning_control_error(
+                            InvalidPlanningDispatch(
+                                "agent_unavailable", str(dispatch_calls[0].get("id") or "")
+                            )
+                        )
+                    )
+                except Exception:  # noqa: BLE001 - scope resolution is fail-closed
+                    control_messages.append(
+                        planning_control_error(
+                            InvalidPlanningDispatch(
+                                "agent_unavailable", str(dispatch_calls[0].get("id") or "")
+                            )
+                        )
+                    )
+            if control_messages:
+                state["messages"] = [*state.get("messages", []), *control_messages]
+            return state
+
+        # Separate write_todos calls from external/MCP tool calls.
         external_tool_calls = [tc for tc in normalized_calls if tc.get("name") != "write_todos"]
         write_todos_calls = [tc for tc in normalized_calls if tc.get("name") == "write_todos"]
 
@@ -276,15 +325,6 @@ class PlanningLoopMixin:
                 device_id=state.get("device_id"),
                 internal_tools=scoped_internal_tools,
             )
-
-        # Make Planning-supervisor-only tools (e.g. dispatch_subagents)
-        # callable from this turn. They are not part of the agent's MCP/server
-        # tool registry, so ensure_agent_tool_map doesn't surface them.
-        if any(tc.get("name") == "dispatch_subagents" for tc in external_tool_calls):
-            for tool in self._build_planning_internal_tools(state, executable=True):
-                tool_name = getattr(tool, "name", None)
-                if tool_name and tool_name not in tool_map:
-                    tool_map[tool_name] = tool
 
         tool_names_all = [tc.get("name") for tc in normalized_calls]
         logger.debug(f"[Planning Tools Node] Executing tools: {tool_names_all}")
@@ -493,6 +533,8 @@ class PlanningLoopMixin:
         return "planning_tools"
 
     def _should_continue_planning(self, state: GraphState) -> str:
+        if state.get("planning_dispatch") is not None:
+            return "planning_dispatch"
         # hand_off applied during this planning_tools turn re-routes the
         # conversation to a different top-level agent. Honor the new
         # active_agent_id so the planning loop yields to the target node.

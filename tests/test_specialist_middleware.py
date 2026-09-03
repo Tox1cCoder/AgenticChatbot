@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.errors import GraphBubbleUp
 
 from app.ai.workflow.middleware import (
     RequestBudgetMiddleware,
@@ -155,6 +156,22 @@ async def test_runtime_model_middleware_reraises_without_a_fallback_candidate():
         raise ConnectionError("down")
 
     with pytest.raises(ConnectionError):
+        await middleware.awrap_model_call(_model_request(), handler)
+
+
+async def test_runtime_model_middleware_never_treats_graph_interrupt_control_as_a_provider_error():
+    middleware = RuntimeModelMiddleware(
+        runtime_model_resolver=FakeResolver(_runtime_config()),
+        model_factory=FakeFactory(),
+        agent_key="chat",
+        user_id="user-1",
+        model_request=None,
+    )
+
+    async def handler(request):
+        raise GraphBubbleUp("pause for approval")
+
+    with pytest.raises(GraphBubbleUp):
         await middleware.awrap_model_call(_model_request(), handler)
 
 

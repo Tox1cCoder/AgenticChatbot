@@ -21,15 +21,15 @@ import logging
 from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal
-from uuid import uuid4
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.prebuilt import ToolNode
+from langgraph.types import interrupt
 from pydantic import BaseModel, ConfigDict, Field
 from typing_extensions import NotRequired, TypedDict
 
+from app.ai.workflow.contracts import WorkerResult
 from app.services.rag_grounding import (
     EvidencePack,
     GroundedAnswer,
@@ -45,7 +45,6 @@ __all__ = [
     "EvidenceIdAllocator",
     "RagAgentExecutionRuntime",
     "RagExecutionGraph",
-    "RagExecutionGraphFactory",
     "RagExecutionRequest",
     "RagExecutionResult",
     "RagGroundingReport",
@@ -164,23 +163,46 @@ def _append_records(existing: Any, update: Any) -> list[dict[str, Any]]:
 
 
 class RagExecutionState(TypedDict):
-    """Private state of one RAG run. Never shared across users or requests."""
+    """Namespaced private RAG channels embedded in ``WorkflowState``.
 
-    request: RagExecutionRequest
-    runtime_context: NotRequired[dict[str, Any]]
-    messages: Annotated[list[BaseMessage], add_messages]
-    evidence_payloads: NotRequired[Annotated[list[dict[str, Any]], _append_records]]
-    artifacts: NotRequired[Annotated[list[dict[str, Any]], _append_records]]
-    images: NotRequired[Annotated[list[dict[str, Any]], _append_records]]
-    evidence: NotRequired[EvidencePack | None]
-    ambiguous_evidence_id_count: NotRequired[int]
-    answer: NotRequired[GroundedAnswer | None]
-    regeneration_count: NotRequired[int]
-    finalization: NotRequired[Any]
-    needs_regeneration: NotRequired[bool]
-    retrieved: NotRequired[bool]
-    tool_rounds: NotRequired[int]
-    result: NotRequired[RagExecutionResult | None]
+    A compiled RAG graph is always a child of the production workflow.  Prefixing
+    every channel prevents the child from treating the parent conversation's
+    public ``messages`` channel as its ReAct transcript.
+    """
+
+    rag_request: dict[str, Any]
+    rag_runtime_context: NotRequired[dict[str, Any]]
+    rag_messages: Annotated[list[BaseMessage], add_messages]
+    rag_evidence_payloads: NotRequired[Annotated[list[dict[str, Any]], _append_records]]
+    rag_artifacts: NotRequired[Annotated[list[dict[str, Any]], _append_records]]
+    rag_images: NotRequired[Annotated[list[dict[str, Any]], _append_records]]
+    rag_evidence: NotRequired[EvidencePack | None]
+    rag_ambiguous_evidence_id_count: NotRequired[int]
+    rag_answer: NotRequired[GroundedAnswer | None]
+    rag_regeneration_count: NotRequired[int]
+    rag_finalization: NotRequired[Any]
+    rag_needs_regeneration: NotRequired[bool]
+    rag_retrieved: NotRequired[bool]
+    rag_tool_rounds: NotRequired[int]
+    rag_result: NotRequired[RagExecutionResult | None]
+
+
+class RagWorkerExecutionState(RagExecutionState):
+    """Private wrapper state for one parallel Planning RAG worker."""
+
+    planning_worker_task: Any
+    conversation_id: NotRequired[str | None]
+    user_id: NotRequired[str | None]
+    device_id: NotRequired[str | None]
+    persona: NotRequired[str | None]
+    attachments: NotRequired[list[Any] | None]
+    context: NotRequired[dict[str, Any] | None]
+
+
+class RagWorkerExecutionOutput(TypedDict):
+    """The only worker-wrapper value allowed back into the outer graph."""
+
+    worker_results: list[WorkerResult]
 
 
 class RagExecutionGraph:
@@ -205,12 +227,6 @@ class RagExecutionGraph:
         self._gate = grounded_answer_gate
         self._settings = settings
         self._checkpointer = checkpointer
-        self._tools = list(getattr(runtime, "tools", ()) or ())
-        self._tool_node = (
-            ToolNode(self._tools, handle_tool_errors=False)
-            if self._tools and not callable(getattr(runtime, "execute_tools", None))
-            else None
-        )
         self.compile_count = 0
 
         graph = StateGraph(RagExecutionState)
@@ -235,35 +251,101 @@ class RagExecutionGraph:
         graph.add_edge("regenerate_grounded", "validate_grounding")
         graph.add_edge("package_rag_result", END)
 
-        # A supplied saver (or ``True`` from a parent subgraph) is inherited.
-        # Standalone invocations deliberately compile without one: LangGraph
-        # rejects ``checkpointer=True`` for a root graph that has no parent.
-        self._compiled = (
-            graph.compile(checkpointer=self._checkpointer)
-            if self._checkpointer is not None
-            else graph.compile()
-        )
+        # This graph is deliberately compiled as a checkpointed *child*.  A
+        # root workflow owns the real saver and LangGraph inherits it for this
+        # subgraph; no production caller may invoke this compiled graph alone.
+        self._compiled = graph.compile(checkpointer=True)
+        self._worker_compiled = self._build_worker_subgraph()
         self.compile_count += 1
+
+    @property
+    def compiled(self) -> Any:
+        """The one child graph embedded by the production workflow."""
+        return self._compiled
+
+    @property
+    def worker_subgraph(self) -> Any:
+        """Nested wrapper whose only parent output is one ``WorkerResult``."""
+        return self._worker_compiled
+
+    def _build_worker_subgraph(self) -> Any:
+        graph = StateGraph(RagWorkerExecutionState, output_schema=RagWorkerExecutionOutput)
+        graph.add_node("prepare_worker_rag", self._prepare_worker)
+        graph.add_node("rag_execution", self._compiled)
+        graph.add_node("package_worker_rag", self._package_worker)
+        graph.add_edge(START, "prepare_worker_rag")
+        graph.add_edge("prepare_worker_rag", "rag_execution")
+        graph.add_edge("rag_execution", "package_worker_rag")
+        graph.add_edge("package_worker_rag", END)
+        return graph.compile(checkpointer=True)
+
+    @staticmethod
+    async def _prepare_worker(state: RagWorkerExecutionState) -> dict[str, Any]:
+        task = state.get("planning_worker_task")
+        if task is None:
+            raise RuntimeError("RAG worker wrapper reached without a canonical task")
+        return {
+            "rag_request": RagExecutionRequest(
+                objective=str(getattr(task, "objective", "")),
+                conversation_id=state.get("conversation_id"),
+                user_id=state.get("user_id"),
+                device_id=state.get("device_id"),
+                model_request=getattr(task, "model_request", None),
+                persona=state.get("persona"),
+                attachments=list(state.get("attachments") or []),
+                allowed_tool_ids=tuple(getattr(task, "allowed_tool_ids", ()) or ()),
+                mode="worker",
+                task_id=str(getattr(task, "task_id", "")),
+            ).model_dump(mode="python"),
+            "rag_messages": [HumanMessage(content=str(getattr(task, "objective", "")))],
+            "rag_runtime_context": {"context": dict(state.get("context") or {})},
+            "rag_regeneration_count": 0,
+            "rag_retrieved": False,
+            "rag_tool_rounds": 0,
+        }
+
+    @staticmethod
+    async def _package_worker(state: RagWorkerExecutionState) -> dict[str, Any]:
+        task = state.get("planning_worker_task")
+        result = state.get("rag_result")
+        if task is None or not isinstance(result, RagExecutionResult):
+            raise RuntimeError("RAG worker wrapper completed without task/result")
+        return {
+            "worker_results": [
+                WorkerResult(
+                    dispatch_id=str(getattr(task, "dispatch_id", "")),
+                    task_id=str(getattr(task, "task_id", "")),
+                    position=int(getattr(task, "position", 0)),
+                    agent_id=str(getattr(task, "agent_id", "rag_agent")),
+                    status="completed",
+                    content=result.content,
+                    evidence=tuple(result.evidence),
+                    artifacts=tuple(result.artifacts),
+                    images=tuple(result.images),
+                )
+            ]
+        }
 
     # -- nodes -----------------------------------------------------------
 
     async def _model_node(self, state: RagExecutionState) -> dict[str, Any]:
         """Run one model step after making the current server evidence visible."""
-        request = state["request"]
-        update: dict[str, Any] = {"regeneration_count": int(state.get("regeneration_count") or 0)}
-        if not state.get("retrieved") and callable(getattr(self._runtime, "retrieve", None)):
+        request = _request_from_state(state)
+        update: dict[str, Any] = {
+            "rag_regeneration_count": int(state.get("rag_regeneration_count") or 0)
+        }
+        if not state.get("rag_retrieved") and callable(getattr(self._runtime, "retrieve", None)):
             payload = await self._runtime.retrieve(request)
             update.update(_records_from_payload(payload))
-            update["retrieved"] = True
+            update["rag_retrieved"] = True
 
         evidence, ambiguous = self._evidence_for(state, update)
-        update["evidence"] = evidence
-        update["ambiguous_evidence_id_count"] = ambiguous
+        update["rag_ambiguous_evidence_id_count"] = ambiguous
 
         model = getattr(self._runtime, "model", None)
         if callable(model):
             produced = await _call_model(
-                model, request, state.get("messages") or [], evidence, state=state
+                model, request, state.get("rag_messages") or [], evidence, state=state
             )
         else:
             answer = await self._runtime.answer(request, evidence)
@@ -271,79 +353,119 @@ class RagExecutionGraph:
 
         answer, message = _model_output(produced)
         if answer is not None:
-            update["answer"] = answer
+            update["rag_answer"] = answer
         if message is not None:
-            update["messages"] = [message]
+            update["rag_messages"] = [message]
         return update
 
     async def _tools_node(self, state: RagExecutionState) -> dict[str, Any]:
         """Execute only authenticated tool calls and retain their server records."""
-        request = state["request"]
-        calls = _last_tool_calls(state.get("messages") or [])
-        allowed, refused = self._allowed_calls(request, calls)
+        request = _request_from_state(state)
+        calls = _last_tool_calls(state.get("rag_messages") or [])
+        authorizer = getattr(self._runtime, "authorize_tool_calls", None)
+        executor = getattr(self._runtime, "execute_authorized_tools", None)
+        if not callable(authorizer) or not callable(executor):
+            raise RuntimeError(
+                "RAG runtime must provide authenticated authorization and execution hooks"
+            )
+        allowed, refused, tool_map = await authorizer(request, calls)
+
+        approved, approval_rejections = self._approve_calls(
+            request=request, calls=allowed, tool_map=tool_map, state=state
+        )
         update: dict[str, Any] = {}
+        refused = [*refused, *approval_rejections]
         messages = [_refused_tool_message(call) for call in refused]
         if refused:
-            update["artifacts"] = [_refused_tool_artifact(call) for call in refused]
+            update["rag_artifacts"] = [_refused_tool_artifact(call) for call in refused]
 
-        executor = getattr(self._runtime, "execute_tools", None)
-        if allowed and callable(executor):
+        if approved:
             outputs, artifacts, images = await _call_tool_executor(
-                executor, request, allowed, state
+                executor, request, approved, state
             )
             messages.extend(_tool_message(output) for output in outputs)
-            update["artifacts"] = [*update.get("artifacts", []), *artifacts]
-            update["images"] = images
+            update["rag_artifacts"] = [*update.get("rag_artifacts", []), *artifacts]
+            update["rag_images"] = images
             payloads = _evidence_payloads_from_records([*outputs, *artifacts])
             if payloads:
-                update["evidence_payloads"] = payloads
-        elif allowed and self._tool_node is not None:
-            last = _last_ai_message(state.get("messages") or [])
-            if last is not None:
-                tool_state = await self._tool_node.ainvoke(
-                    {"messages": [last.model_copy(update={"tool_calls": allowed})]}
-                )
-                messages.extend(
-                    item
-                    for item in tool_state.get("messages", [])
-                    if isinstance(item, ToolMessage)
-                )
-        elif allowed:
-            messages.extend(_unknown_tool_message(call) for call in allowed)
+                update["rag_evidence_payloads"] = payloads
 
         if messages:
-            update["messages"] = messages
-        update["tool_rounds"] = int(state.get("tool_rounds") or 0) + 1
+            update["rag_messages"] = messages
+        update["rag_tool_rounds"] = int(state.get("rag_tool_rounds") or 0) + 1
         return update
+
+    @staticmethod
+    def _approve_calls(
+        *,
+        request: RagExecutionRequest,
+        calls: list[dict[str, Any]],
+        tool_map: dict[str, Any],
+        state: RagExecutionState,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Use the production HITL payload/decision pipeline before execution."""
+        if not calls:
+            return [], []
+        from app.ai.hitl_config import (
+            build_tool_interrupt_payload,
+            calls_requiring_approval,
+            policy_from_context,
+        )
+        from app.ai.utils import apply_hitl_decisions
+
+        context = (state.get("rag_runtime_context") or {}).get("context")
+        policy = policy_from_context(context if isinstance(context, dict) else None)
+        gated_ids = calls_requiring_approval(calls, policy=policy, tool_map=tool_map)
+        if not gated_ids:
+            return calls, []
+        gated = [call for call in calls if str(call.get("id") or "") in gated_ids]
+        decisions = interrupt(
+            build_tool_interrupt_payload(gated, tool_map=tool_map, device_id=request.device_id)
+        )
+        approved_gated, rejected = apply_hitl_decisions(gated, decisions or [])
+        approved_by_id = {str(call.get("id") or ""): call for call in approved_gated}
+        approved = [
+            approved_by_id.get(str(call.get("id") or ""), call)
+            for call in calls
+            if str(call.get("id") or "") not in gated_ids
+            or str(call.get("id") or "") in approved_by_id
+        ]
+        rejected_calls = [
+            call for call in gated if str(call.get("id") or "") in rejected
+        ]
+        return approved, rejected_calls
 
     async def _collect_outputs(self, state: RagExecutionState) -> dict[str, Any]:
         """Merge only records the server, not the model, produced."""
-        evidence, ambiguous = self._evidence_for(state)
-        return {"evidence": evidence, "ambiguous_evidence_id_count": ambiguous}
+        _evidence, ambiguous = self._evidence_for(state)
+        # ``EvidencePack`` contains immutable dataclasses and mapping proxies,
+        # which are deliberately not checkpoint values.  Its server-produced
+        # input payloads are persisted; every node reconstructs the pack.
+        return {"rag_ambiguous_evidence_id_count": ambiguous}
 
     async def _validate(self, state: RagExecutionState) -> dict[str, Any]:
         """Validate every terminal draft and reserve exactly one regeneration."""
-        request = state["request"]
-        evidence = state.get("evidence") or EvidencePack()
-        answer = state.get("answer") or _answer_from_messages(state.get("messages") or [])
+        request = _request_from_state(state)
+        evidence, _ambiguous = self._evidence_for(state)
+        answer = state.get("rag_answer") or _answer_from_messages(state.get("rag_messages") or [])
         answer = answer or GroundedAnswer()
-        ambiguous = int(state.get("ambiguous_evidence_id_count") or 0)
-        regeneration_count = int(state.get("regeneration_count") or 0)
+        ambiguous = int(state.get("rag_ambiguous_evidence_id_count") or 0)
+        regeneration_count = int(state.get("rag_regeneration_count") or 0)
 
         validation = self._gate.validate(answer, evidence)
         if answer.abstained:
             return {
-                "answer": answer,
-                "needs_regeneration": False,
-                "finalization": _finalization(
+                "rag_answer": answer,
+                "rag_needs_regeneration": False,
+                "rag_finalization": _finalization(
                     answer, validation, regeneration_count > 0, ambiguous, "abstained"
                 ),
             }
         if validation.valid:
             return {
-                "answer": answer,
-                "needs_regeneration": False,
-                "finalization": _finalization(
+                "rag_answer": answer,
+                "rag_needs_regeneration": False,
+                "rag_finalization": _finalization(
                     answer,
                     validation,
                     regeneration_count > 0,
@@ -353,25 +475,27 @@ class RagExecutionGraph:
             }
         if regeneration_count < 1:
             return {
-                "answer": answer,
-                "needs_regeneration": True,
-                "finalization": _finalization(answer, validation, False, ambiguous, "regenerating"),
+                "rag_answer": answer,
+                "rag_needs_regeneration": True,
+                "rag_finalization": _finalization(
+                    answer, validation, False, ambiguous, "regenerating"
+                ),
             }
 
         abstained = self._gate.abstain(
             question=request.objective, evidence=evidence, reason_codes=validation.reason_codes
         )
         return {
-            "answer": abstained,
-            "needs_regeneration": False,
-            "finalization": _finalization(abstained, validation, True, ambiguous, "abstained"),
+            "rag_answer": abstained,
+            "rag_needs_regeneration": False,
+            "rag_finalization": _finalization(abstained, validation, True, ambiguous, "abstained"),
         }
 
     async def _regenerate(self, state: RagExecutionState) -> dict[str, Any]:
-        request = state["request"]
-        evidence = state.get("evidence") or EvidencePack()
-        finalization = state.get("finalization")
-        reason_codes = tuple(getattr(getattr(finalization, "validation", None), "reason_codes", ()))
+        request = _request_from_state(state)
+        evidence, _ambiguous = self._evidence_for(state)
+        finalization = state.get("rag_finalization")
+        reason_codes = tuple((finalization or {}).get("reason_codes") or ())
         regenerate = getattr(self._runtime, "regenerate", None)
         answer = None
         if callable(regenerate):
@@ -382,30 +506,30 @@ class RagExecutionGraph:
             answer = self._gate.abstain(
                 question=request.objective, evidence=evidence, reason_codes=reason_codes
             )
-        return {"answer": answer, "regeneration_count": 1, "needs_regeneration": False}
+        return {"rag_answer": answer, "rag_regeneration_count": 1, "rag_needs_regeneration": False}
 
     async def _package(self, state: RagExecutionState) -> dict[str, Any]:
-        request = state["request"]
-        evidence = state.get("evidence") or EvidencePack()
-        finalization = state.get("finalization")
-        answer = state.get("answer") or GroundedAnswer()
+        request = _request_from_state(state)
+        evidence, _ambiguous = self._evidence_for(state)
+        finalization = state.get("rag_finalization")
+        answer = state.get("rag_answer") or GroundedAnswer()
 
         outcome = _outcome_for(finalization, answer, evidence)
         content = _render(answer, evidence)
         report = RagGroundingReport(
             validated=True,
             outcome=outcome,
-            regeneration_count=int(state.get("regeneration_count") or 0),
-            claim_count=getattr(finalization, "claim_count", len(answer.claims)),
-            cited_claim_count=getattr(
-                finalization,
-                "cited_claim_count",
-                sum(bool(claim.evidence_ids) for claim in answer.claims),
+            regeneration_count=int(state.get("rag_regeneration_count") or 0),
+            claim_count=int((finalization or {}).get("claim_count", len(answer.claims))),
+            cited_claim_count=int(
+                (finalization or {}).get(
+                    "cited_claim_count", sum(bool(claim.evidence_ids) for claim in answer.claims)
+                )
             ),
             evidence_id_count=len(evidence.evidence_ids),
-            ambiguous_evidence_id_count=int(state.get("ambiguous_evidence_id_count") or 0),
+            ambiguous_evidence_id_count=int(state.get("rag_ambiguous_evidence_id_count") or 0),
             reason_codes=tuple(
-                getattr(getattr(finalization, "validation", None), "reason_codes", ())
+                (finalization or {}).get("reason_codes") or ()
             ),
         )
         result = RagExecutionResult(
@@ -414,124 +538,36 @@ class RagExecutionGraph:
             grounding=report,
             evidence_ids=tuple(evidence.evidence_ids),
             evidence=tuple(evidence.to_dict().get("records", ())),
-            artifacts=tuple(_dict_records(state.get("artifacts"))),
-            images=tuple(_dict_records(state.get("images"))),
+            artifacts=tuple(_dict_records(state.get("rag_artifacts"))),
+            images=tuple(_dict_records(state.get("rag_images"))),
             mode=request.mode,
             task_id=request.task_id,
         )
-        return {"result": result}
+        return {"rag_result": result}
 
     # -- helpers ---------------------------------------------------------
 
     def _evidence_for(
         self, state: RagExecutionState, update: Mapping[str, Any] | None = None
     ) -> tuple[EvidencePack, int]:
-        payloads = [*_dict_records(state.get("evidence_payloads"))]
-        payloads.extend(_dict_records((update or {}).get("evidence_payloads")))
-        payloads.extend(_evidence_payloads_from_records(_dict_records(state.get("artifacts"))))
+        payloads = [*_dict_records(state.get("rag_evidence_payloads"))]
+        payloads.extend(_dict_records((update or {}).get("rag_evidence_payloads")))
+        payloads.extend(_evidence_payloads_from_records(_dict_records(state.get("rag_artifacts"))))
         payloads.extend(
-            _evidence_payloads_from_records(_dict_records((update or {}).get("artifacts")))
+            _evidence_payloads_from_records(_dict_records((update or {}).get("rag_artifacts")))
         )
         return merge_turn_evidence(payloads)
 
     def _after_model(self, state: RagExecutionState) -> Literal["tools", "validate"]:
-        has_calls = bool(_last_tool_calls(state.get("messages") or []))
+        has_calls = bool(_last_tool_calls(state.get("rag_messages") or []))
         max_rounds = int(getattr(self._settings, "agentic_max_iterations", 4) or 4)
-        if has_calls and int(state.get("tool_rounds") or 0) < max_rounds:
+        if has_calls and int(state.get("rag_tool_rounds") or 0) < max_rounds:
             return "tools"
         return "validate"
 
     @staticmethod
     def _after_validation(state: RagExecutionState) -> Literal["result", "regenerate"]:
-        return "regenerate" if state.get("needs_regeneration") else "result"
-
-    def _allowed_calls(
-        self, request: RagExecutionRequest, calls: list[dict[str, Any]]
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        if not request.allowed_tool_ids:
-            return ([], calls) if request.mode == "worker" else (calls, [])
-        allowed_ids = set(request.allowed_tool_ids)
-        runtime_tools = list(getattr(self._runtime, "tools", ()) or ())
-        tool_map = {
-            str(getattr(tool, "name", "")): tool
-            for tool in [*self._tools, *runtime_tools]
-            if getattr(tool, "name", None)
-        }
-        allowed: list[dict[str, Any]] = []
-        refused: list[dict[str, Any]] = []
-        for call in calls:
-            tool = tool_map.get(str(call.get("name") or ""))
-            qualified = _qualified_tool_id(tool, str(call.get("name") or ""))
-            if qualified in allowed_ids:
-                allowed.append(call)
-            else:
-                refused.append(call)
-        return allowed, refused
-
-    async def ainvoke(
-        self,
-        request: RagExecutionRequest,
-        config: dict[str, Any] | None = None,
-        context: Any = None,
-    ) -> RagExecutionResult:
-        initial_messages = [
-            message for message in request.history if isinstance(message, BaseMessage)
-        ]
-        initial_messages.append(HumanMessage(content=request.objective))
-        invocation: dict[str, Any] = {
-            "request": request,
-            "messages": initial_messages,
-            "regeneration_count": 0,
-            "retrieved": False,
-            "tool_rounds": 0,
-            "runtime_context": dict(context) if isinstance(context, Mapping) else {},
-        }
-        run_config = dict(config or {})
-        if self._checkpointer is not None:
-            # This reusable graph is invoked as its own root graph, not as a
-            # compiled child.  Give a standalone invocation an isolated
-            # checkpoint thread rather than requiring callers to know its
-            # private persistence key.
-            configurable = dict(run_config.get("configurable") or {})
-            configurable.setdefault("thread_id", f"rag-execution:{uuid4().hex}")
-            run_config["configurable"] = configurable
-        kwargs: dict[str, Any] = {"config": run_config}
-        if context is not None:
-            kwargs["context"] = context
-        state = await self._compiled.ainvoke(invocation, **kwargs)
-        result = state.get("result")
-        if not isinstance(result, RagExecutionResult):  # pragma: no cover - defensive
-            raise RuntimeError("RAG execution produced no validated result")
-        return result
-
-
-class RagExecutionGraphFactory:
-    """Compatibility adapter for callers not yet wired to the graph directly."""
-
-    def __init__(
-        self,
-        *,
-        runtime: Any,
-        grounded_answer_gate: GroundedAnswerGate,
-        settings: Any,
-        checkpointer: Any | None = None,
-    ) -> None:
-        self._graph = RagExecutionGraph(
-            runtime=runtime,
-            grounded_answer_gate=grounded_answer_gate,
-            settings=settings,
-            checkpointer=checkpointer,
-        )
-        self.build_count = 1
-
-    @property
-    def compile_count(self) -> int:
-        return self._graph.compile_count
-
-    def build(self) -> RagExecutionGraph:
-        """Return the one graph. It never compiles a per-worker topology."""
-        return self._graph
-
+        return "regenerate" if state.get("rag_needs_regeneration") else "result"
 
 class RagAgentExecutionRuntime:
     """Adapt the current RAG capability object to the shared graph contract.
@@ -570,7 +606,7 @@ class RagAgentExecutionRuntime:
         max_rounds = int(
             getattr(getattr(self._rag_agent, "settings", None), "agentic_max_iterations", 4) or 4
         )
-        force_final = int((state or {}).get("tool_rounds") or 0) >= max_rounds
+        force_final = int((state or {}).get("rag_tool_rounds") or 0) >= max_rounds
         return await self._rag_agent.process_message(
             AgentMessage(
                 role=MessageRole.USER,
@@ -587,7 +623,7 @@ class RagAgentExecutionRuntime:
                         for message in messages
                         if isinstance(message, (AIMessage, ToolMessage))
                     ],
-                    "agentic_images": _dict_records((state or {}).get("images")),
+                    "agentic_images": _dict_records((state or {}).get("rag_images")),
                     "rag_force_final_response": force_final,
                     "rag_tool_budget_notice": (
                         "The RAG tool budget is exhausted. Produce the final answer from the "
@@ -606,11 +642,105 @@ class RagAgentExecutionRuntime:
         """Compatibility adapter for runtimes that call the old hook directly."""
         return await self.model(request, [], evidence)
 
+    async def _live_tool_map(self, request: RagExecutionRequest) -> dict[str, Any]:
+        """Resolve the actual tool objects for this authenticated invocation."""
+        from app.ai.tool_execution import ensure_agent_tool_map
+
+        initialize = getattr(self._rag_agent, "_init_tools", None)
+        if callable(initialize):
+            await initialize()
+        tool_map = await ensure_agent_tool_map(
+            self._rag_agent,
+            conversation_id=request.conversation_id,
+            user_id=request.user_id,
+            device_id=request.device_id,
+        )
+        # Search is a server-owned RAG action, but it still has one canonical
+        # identity that scope/approval policy can evaluate.
+        tool_map.setdefault(
+            "search_documents",
+            SimpleNamespace(
+                name="search_documents",
+                metadata={
+                    "qualified_tool_id": "internal::search_documents",
+                    "tool_origin": "internal",
+                },
+            ),
+        )
+        return tool_map
+
+    async def authorize_tool_calls(
+        self, request: RagExecutionRequest, calls: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+        """Authorize each call against a live, qualified identity, fail closed.
+
+        Public RAG may omit a scope allowlist, but it may never omit a resolved
+        server-owned identity.  Workers additionally require every identity to
+        be inside their validated task scope.
+        """
+        tool_map = await self._live_tool_map(request)
+        allowed_ids = set(request.allowed_tool_ids)
+        allowed: list[dict[str, Any]] = []
+        refused: list[dict[str, Any]] = []
+        for call in calls:
+            name = str(call.get("name") or "")
+            identity = _qualified_tool_id(tool_map.get(name), name)
+            is_scoped_worker = request.mode == "worker"
+            if not identity or (is_scoped_worker and identity not in allowed_ids):
+                refused.append(call)
+                continue
+            if allowed_ids and identity not in allowed_ids:
+                refused.append(call)
+                continue
+            allowed.append(call)
+        return allowed, refused, tool_map
+
+    async def execute_authorized_tools(
+        self,
+        request: RagExecutionRequest,
+        tool_calls: list[dict[str, Any]],
+        state: RagExecutionState,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+        """Re-resolve identity immediately before the side-effecting call.
+
+        The second live lookup closes the time-of-check/time-of-use window
+        between approval and execution. A changed or vanished tool receives no
+        execution attempt.
+        """
+        allowed, _refused, tool_map = await self.authorize_tool_calls(request, tool_calls)
+        if len(allowed) != len(tool_calls):
+            return (
+                [
+                    {
+                        "tool_call_id": str(call.get("id") or ""),
+                        "name": str(call.get("name") or "tool"),
+                        "content": "Error: tool identity changed before execution.",
+                        "status": "error",
+                    }
+                    for call in tool_calls
+                    if call not in allowed
+                ],
+                [
+                    {
+                        "tool_call_id": str(call.get("id") or ""),
+                        "tool": str(call.get("name") or "tool"),
+                        "status": "error",
+                        "error_code": "tool_identity_changed",
+                    }
+                    for call in tool_calls
+                    if call not in allowed
+                ],
+                [],
+            )
+        return await self.execute_tools(request, allowed, state, resolved_tool_map=tool_map)
+
     async def execute_tools(
         self,
         request: RagExecutionRequest,
         tool_calls: list[dict[str, Any]],
         state: RagExecutionState,
+        *,
+        resolved_tool_map: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         """Execute this graph turn's authenticated RAG tools.
 
@@ -632,7 +762,7 @@ class RagAgentExecutionRuntime:
         if callable(initialize):
             await initialize()
 
-        runtime_context = dict(state.get("runtime_context") or {})
+        runtime_context = dict(state.get("rag_runtime_context") or {})
         context = dict(runtime_context.get("context") or {})
         before_images = {
             str(image.get("id") or image.get("image_id") or "")
@@ -649,7 +779,7 @@ class RagAgentExecutionRuntime:
         search_calls = [call for call in normalized if call.get("name") == "search_documents"]
         other_calls = [call for call in normalized if call.get("name") != "search_documents"]
         if other_calls:
-            tool_map = await ensure_agent_tool_map(
+            tool_map = resolved_tool_map or await ensure_agent_tool_map(
                 self._rag_agent,
                 conversation_id=request.conversation_id,
                 user_id=request.user_id,
@@ -745,6 +875,14 @@ def _dict_records(value: Any) -> list[dict[str, Any]]:
     return [dict(item) for item in value if isinstance(item, Mapping)]
 
 
+def _request_from_state(state: RagExecutionState) -> RagExecutionRequest:
+    """Rehydrate the request value after checkpoint-safe dict persistence."""
+    value = state.get("rag_request")
+    if isinstance(value, RagExecutionRequest):  # keeps direct unit harnesses ergonomic
+        return value
+    return RagExecutionRequest.model_validate(value or {})
+
+
 def _as_record(record: Any) -> dict[str, Any]:
     if isinstance(record, Mapping):
         return dict(record)
@@ -771,13 +909,13 @@ def _qualified_tool_id(tool: Any, exposed_name: str) -> str:
 def _records_from_payload(payload: Any) -> dict[str, Any]:
     if not isinstance(payload, Mapping):
         return {}
-    update: dict[str, Any] = {"evidence_payloads": [dict(payload)]}
+    update: dict[str, Any] = {"rag_evidence_payloads": [dict(payload)]}
     artifacts = _dict_records(payload.get("artifacts"))
     images = _dict_records(payload.get("images"))
     if artifacts:
-        update["artifacts"] = artifacts
+        update["rag_artifacts"] = artifacts
     if images:
-        update["images"] = images
+        update["rag_images"] = images
     return update
 
 
@@ -932,16 +1070,16 @@ def _finalization(
     regenerated: bool,
     ambiguous_evidence_id_count: int,
     outcome: str,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        answer=answer,
-        validation=validation,
-        regenerated=regenerated,
-        claim_count=len(answer.claims),
-        cited_claim_count=sum(bool(claim.evidence_ids) for claim in answer.claims),
-        ambiguous_evidence_id_count=ambiguous_evidence_id_count,
-        outcome=outcome,
-    )
+) -> dict[str, Any]:
+    """Return checkpoint-safe validation data, never live helper objects."""
+    return {
+        "reason_codes": list(getattr(validation, "reason_codes", ()) or ()),
+        "regenerated": regenerated,
+        "claim_count": len(answer.claims),
+        "cited_claim_count": sum(bool(claim.evidence_ids) for claim in answer.claims),
+        "ambiguous_evidence_id_count": ambiguous_evidence_id_count,
+        "outcome": outcome,
+    }
 
 
 def _outcome_for(
@@ -958,7 +1096,7 @@ def _outcome_for(
         return "abstained"
     if not answer.claims and not evidence.records and (answer.raw_text or "").strip():
         return "clarification"
-    return "regenerated" if getattr(finalization, "regenerated", False) else "accepted"
+    return "regenerated" if (finalization or {}).get("regenerated") else "accepted"
 
 
 def _render(answer: GroundedAnswer, evidence: EvidencePack) -> str:

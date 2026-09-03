@@ -318,6 +318,13 @@ class _ParentGraphWorkflow:
         self._planning_node = _unused
         self._rag_tools_node = _unused
         self._planning_tools_node = _unused
+        self._prepare_rag_execution = _unused
+        self._publish_rag_execution = _unused
+        self._planning_dispatch_node = _unused
+        self._planning_worker_node = _unused
+        self._planning_collect_node = _unused
+        self.rag_execution_graph = SimpleNamespace(compiled=_unused, worker_subgraph=_unused)
+        self._dispatch_planning_workers = lambda _state: []
         self._should_call_tools = lambda _state: "end"
         self._should_call_rag_tools = lambda _state: "end"
         self._should_call_planning_tools = lambda _state: "end"
@@ -393,15 +400,15 @@ async def test_a_gated_specialist_tool_pauses_the_whole_turn():
     assert payload["metadata"]["tool_provenance"]["call-1"]["server_name"] == "files"
 
 
-async def test_resume_is_recognised_as_an_approval_interrupt():
-    """The service refuses to resume a node it does not consider an approval stop."""
-    from app.ai.graph import _has_approval_interrupt
+async def test_resume_is_recognised_from_the_pending_checkpoint_interrupt():
+    """Resume authority is the live interrupt payload, not a node-name list."""
+    from app.ai.graph import _pending_interrupts
 
     executed: list[str] = []
     graph, config, _ = await _run_gated_turn(executed)
     snapshot = await graph.aget_state(config)
 
-    assert _has_approval_interrupt(snapshot.next)
+    assert _pending_interrupts(snapshot)
 
 
 @pytest.mark.parametrize(

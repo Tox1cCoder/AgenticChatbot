@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import json
 import logging
 from typing import TYPE_CHECKING, Any, Optional
 from uuid import UUID
@@ -9,7 +10,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import StateGraph
 from langgraph.graph.message import RemoveMessage
-from langgraph.types import Command
+from langgraph.types import Command, Send
 from langsmith import tracing_context
 from qdrant_client import QdrantClient
 
@@ -103,15 +104,15 @@ from .utils import (
 )
 from .workflow.contracts import OutcomeProvenance, ResponseOutcome, TurnIdentity
 from .workflow.custom_agents import CustomAgentsMixin
-from .workflow.graph_builder import SPECIALIST_NODE_NAMES, build_workflow_graph
+from .workflow.graph_builder import build_workflow_graph
 from .workflow.inventory import CUSTOM_AGENT_NODE
-from .workflow.planning_execution import PlanningWorkerRuntime, WorkerTask
-from .workflow.planning_loop import PlanningLoopMixin
-from .workflow.rag_execution import (
-    RagAgentExecutionRuntime,
-    RagExecutionGraph,
-    RagExecutionRequest,
+from .workflow.planning_execution import (
+    PlanningWorkerRuntime,
+    WorkerTask,
+    collect_worker_results,
 )
+from .workflow.planning_loop import PlanningLoopMixin
+from .workflow.rag_execution import RagAgentExecutionRuntime, RagExecutionGraph, RagExecutionRequest
 from .workflow.rag_loop import RagLoopMixin
 from .workflow.routing import RoutingContextBuilder, RoutingService
 from .workflow.runtime_context import WorkflowRuntimeContext, build_runtime_inventory
@@ -129,13 +130,6 @@ if TYPE_CHECKING:
 
 _apply_decisions = apply_hitl_decisions
 
-# Where a turn can be waiting for a human. A standard specialist gates inside
-# its own subgraph, so LangGraph reports the specialist node itself; Planning
-# and RAG gate inside their tool-loop nodes. Resume validates against this set,
-# so a node missing here is a turn that can pause but never continue.
-_APPROVAL_INTERRUPT_NODES = frozenset({*SPECIALIST_NODE_NAMES, "planning_tools", "rag_tools"})
-
-
 def _pending_interrupts(snapshot: Any) -> list[Any]:
     """Every interrupt this checkpoint is waiting on, across all pending tasks."""
     interrupts = list(getattr(snapshot, "interrupts", None) or ())
@@ -146,11 +140,6 @@ def _pending_interrupts(snapshot: Any) -> list[Any]:
         for task in getattr(snapshot, "tasks", None) or ()
         for item in (getattr(task, "interrupts", None) or ())
     ]
-
-
-def _has_approval_interrupt(next_nodes: Any) -> bool:
-    return bool(set(next_nodes or ()) & _APPROVAL_INTERRUPT_NODES)
-
 
 def apply_accumulated_thinking(response: Any, accumulated_thinking: str) -> None:
     """Carry streamed thought text onto a terminal response as a fallback.
@@ -939,8 +928,8 @@ class MultiAgentWorkflow(
             planning_worker_runtime=self.planning_worker_runtime,
         )
 
-    async def invoke_rag_execution(self, state: GraphState) -> ResponseOutcome:
-        """Map the shared RAG graph's private result onto a public outcome."""
+    async def _prepare_rag_execution(self, state: GraphState) -> dict[str, Any]:
+        """Populate the private channels consumed by the nested RAG child."""
         objective = ""
         for message in reversed(state.get("messages") or []):
             if isinstance(message, HumanMessage):
@@ -964,8 +953,8 @@ class MultiAgentWorkflow(
             if callable(attachments_getter)
             else list(state.get("attachments") or [])
         )
-        result = await self.rag_execution_graph.ainvoke(
-            RagExecutionRequest(
+        return {
+            "rag_request": RagExecutionRequest(
                 objective=objective,
                 conversation_id=conversation_id,
                 user_id=state.get("user_id"),
@@ -975,9 +964,19 @@ class MultiAgentWorkflow(
                 persona=state.get("persona"),
                 attachments=attachments,
                 mode="public",
-            ),
-            context=state,
-        )
+            ).model_dump(mode="python"),
+            "rag_messages": [HumanMessage(content=objective)],
+            "rag_runtime_context": dict(state),
+            "rag_regeneration_count": 0,
+            "rag_retrieved": False,
+            "rag_tool_rounds": 0,
+        }
+
+    async def _publish_rag_execution(self, state: GraphState) -> ResponseOutcome:
+        """Map the nested child's validated result onto the public contract."""
+        result = state.get("rag_result")
+        if result is None:
+            raise RuntimeError("nested RAG execution produced no result")
         metadata = {"grounded_answer": result.grounding.to_metadata()}
         if result.images:
             metadata["images"] = list(result.images)
@@ -997,6 +996,94 @@ class MultiAgentWorkflow(
                 images=tuple(result.images),
             ),
         )
+
+    async def _planning_dispatch_node(self, state: GraphState) -> dict[str, Any]:
+        """Anchor the validated dispatch before LangGraph fans it out."""
+        if state.get("planning_dispatch") is None:
+            raise RuntimeError("planning dispatch node reached without a validated dispatch")
+        return {}
+
+    def _dispatch_planning_workers(self, state: GraphState) -> list[Send]:
+        """Create one framework-managed branch per accepted task, never truncate."""
+        dispatch = state.get("planning_dispatch")
+        if dispatch is None:
+            return []
+        # ``Send.arg`` replaces a branch's state input.  Copy the bounded,
+        # authenticated request scope the worker contract needs; never rely on
+        # the parent graph state being implicitly visible inside a Send branch.
+        worker_scope = {
+            "conversation_id": state.get("conversation_id"),
+            "user_id": state.get("user_id"),
+            "device_id": state.get("device_id"),
+            "persona": state.get("persona"),
+            "attachments": list(state.get("attachments") or []),
+            "context": GraphStateView(state).context_copy(),
+            "custom_agents": dict(state.get("custom_agents") or {}),
+        }
+        return [
+            Send(
+                "planning_rag_worker" if task.agent_id == "rag_agent" else "planning_worker",
+                {"planning_worker_task": task, **worker_scope},
+            )
+            for task in dispatch.tasks
+        ]
+
+    async def _planning_worker_node(self, state: GraphState) -> dict[str, Any]:
+        """Run one server-validated worker in its isolated request scope."""
+        task = state.get("planning_worker_task")
+        if not isinstance(task, WorkerTask):
+            raise RuntimeError("planning worker reached without a canonical WorkerTask")
+        result = await self.planning_worker_runtime.run(task, state)
+        return {"worker_results": [result]}
+
+    async def _planning_collect_node(self, state: GraphState) -> dict[str, Any]:
+        """Return ordered private worker results to Planning as one control reply."""
+        dispatch = state.get("planning_dispatch")
+        if dispatch is None:
+            return {}
+        results = collect_worker_results(dispatch.tasks, state.get("worker_results") or [])
+        payload = {
+            "dispatch_id": dispatch.dispatch_id,
+            "status": "completed",
+            "results": [result.model_dump(mode="json") for result in results],
+        }
+        artifacts = [
+            artifact
+            for result in results
+            for artifact in result.artifacts
+            if isinstance(artifact, dict)
+        ]
+        evidence = [
+            record
+            for result in results
+            for record in result.evidence
+            if isinstance(record, dict)
+        ]
+        context = GraphStateView(state).context_copy()
+        if artifacts or evidence:
+            tool_artifacts = list(context.get("tool_artifacts") or [])
+            tool_artifacts.append(
+                {
+                    "tool_call_id": dispatch.tool_call_id,
+                    "tool": "dispatch_subagents",
+                    "rag_evidence": {"records": evidence},
+                    "worker_artifacts": artifacts,
+                }
+            )
+            context["tool_artifacts"] = tool_artifacts
+        return {
+            "messages": [
+                ToolMessage(
+                    id=f"planning-dispatch:{dispatch.tool_call_id}",
+                    tool_call_id=dispatch.tool_call_id,
+                    name="dispatch_subagents",
+                    content=json.dumps(payload, separators=(",", ":")),
+                )
+            ],
+            "context": context,
+            "planning_dispatch": None,
+            "planning_control_call_id": None,
+        }
 
     def _conversation_has_documents(self, conversation_id: str | None) -> bool:
         if not conversation_id or not self.document_repository:
@@ -1592,14 +1679,9 @@ class MultiAgentWorkflow(
         every turn, so an edited or detached configuration takes effect
         immediately.
         """
-        if node_name == "rag_agent":
-            outcome = await self.invoke_rag_execution(state)
-            self._record_specialist_tool_results(state, outcome.provenance)
-            self._attach_final_agent_metadata(state, outcome.response)
-            return outcome
-
         request = await self._specialist_request_for(node_name, state)
 
+        definition_override = None
         if node_name == CUSTOM_AGENT_NODE:
             custom_agent = self._build_custom_agent(state, request.agent_id)
             if custom_agent is None:
@@ -1607,7 +1689,7 @@ class MultiAgentWorkflow(
                     "custom_agent subgraph reached for unattached id '%s'", request.agent_id
                 )
                 raise ValueError(f"custom agent {request.agent_id} is not attached")
-            self._specialist_factory.register(build_custom_specialist_definition(custom_agent))
+            definition_override = build_custom_specialist_definition(custom_agent)
 
         agent = self._resolve_runtime_agent(state, request.agent_id)
         # Deferred tools loaded on an earlier turn live in the checkpoint, not
@@ -1618,7 +1700,9 @@ class MultiAgentWorkflow(
             use_image_preview_emitter(self._build_image_preview_emitter(state)),
             use_media_delivery_service(self._build_media_delivery_service(state)),
         ):
-            outcome = await self._specialist_factory.invoke(request)
+            outcome = await self._specialist_factory.invoke(
+                request, definition_override=definition_override
+            )
         self._persist_deferred_tool_snapshot_to_state(state, agent=agent)
 
         return self._enrich_specialist_outcome(state, request, outcome)
@@ -2434,9 +2518,26 @@ class MultiAgentWorkflow(
 
         # Get current state to extract tool calls for auto-approval
         state_snapshot = await self.graph.aget_state(config)
+        interrupt_payload = self._interrupt_payload_from_pending_interrupts(state_snapshot)
+        pending_calls = (
+            interrupt_payload.get("action_requests")
+            if isinstance(interrupt_payload, dict)
+            else None
+        )
         messages = state_snapshot.values.get("messages", [])
 
-        if messages and isinstance(messages[-1], AIMessage) and messages[-1].tool_calls:
+        if isinstance(pending_calls, list) and pending_calls:
+            resume_data = [
+                {
+                    "task_id": call.get("id") or call.get("tool_call_id"),
+                    "tool_call_id": call.get("id") or call.get("tool_call_id"),
+                    "type": "approve",
+                    "args": None,
+                }
+                for call in pending_calls
+                if isinstance(call, dict)
+            ]
+        elif messages and isinstance(messages[-1], AIMessage) and messages[-1].tool_calls:
             # Auto-approve all tool calls
             resume_data = [
                 {
@@ -2454,7 +2555,7 @@ class MultiAgentWorkflow(
 
         # Check for further interrupts
         final_snapshot = await self.graph.aget_state(config)
-        if _has_approval_interrupt(final_snapshot.next):
+        if _pending_interrupts(final_snapshot):
             interrupt_response = self._build_interrupt_agent_response(
                 final_snapshot,
                 thread_id,
@@ -2486,10 +2587,8 @@ class MultiAgentWorkflow(
         config = self._build_graph_config(thread_id)
         state_snapshot = await self.graph.aget_state(config)
 
-        if not state_snapshot.next or len(state_snapshot.next) == 0:
+        if not _pending_interrupts(state_snapshot):
             raise ValueError("Workflow is not in interrupted state")
-        if not _has_approval_interrupt(state_snapshot.next):
-            raise ValueError(f"Unexpected interrupt state: next nodes are {state_snapshot.next}")
 
         resume_data = address_decisions_to_interrupts(
             build_interrupt_resume_payload(decisions), _pending_interrupts(state_snapshot)

@@ -72,8 +72,16 @@ class FakeWorkflow:
             "_approval_node",
             "_rag_tools_node",
             "_planning_tools_node",
+            "_prepare_rag_execution",
+            "_publish_rag_execution",
+            "_planning_dispatch_node",
+            "_planning_worker_node",
+            "_planning_collect_node",
         ):
             setattr(self, attribute, _noop)
+
+        self.rag_execution_graph = SimpleNamespace(compiled=_noop, worker_subgraph=_noop)
+        self._dispatch_planning_workers = lambda _state: []
 
         async def _end(state):
             return "end"
@@ -121,7 +129,7 @@ def test_specialist_nodes_have_no_static_outgoing_edges(compiled_graph):
     what would let one node execute two paths.
     """
     graph = compiled_graph.get_graph()
-    for node_name in SPECIALIST_NODE_NAMES:
+    for node_name in SPECIALIST_NODE_NAMES - {"rag_agent"}:
         outgoing = [edge for edge in graph.edges if edge.source == node_name]
         assert outgoing, node_name
         assert all(edge.conditional for edge in outgoing), node_name
@@ -138,8 +146,9 @@ def test_specialist_destinations_are_validation_or_execution_only(compiled_graph
             "resolve_transition",
             "tools",
             "approval",
-            "rag_tools",
-            "planning_tools",
+                "rag_tools",
+                "planning_tools",
+                "rag_execution",
         }, (node_name, targets)
 
 
@@ -162,12 +171,16 @@ def test_graph_registers_validation_and_finalization_nodes(compiled_graph):
     assert nodes >= SPECIALIST_NODE_NAMES
 
 
-def test_rag_uses_its_shared_execution_graph_not_a_parent_tool_stage(compiled_graph):
+def test_rag_uses_its_shared_nested_execution_graph_not_a_parent_tool_stage(compiled_graph):
     graph = compiled_graph.get_graph()
     rag_targets = {edge.target for edge in graph.edges if edge.source == "rag_agent"}
 
     assert "rag_tools" not in graph.nodes
-    assert rag_targets == {"validate_output", "finalize", "resolve_transition"}
+    assert rag_targets == {"rag_execution"}
+    assert "rag_publish" in graph.nodes
+    assert {edge.target for edge in graph.edges if edge.source == "rag_execution"} == {
+        "rag_publish"
+    }
 
 
 def test_transition_resolver_is_the_only_route_between_specialists(compiled_graph):
@@ -177,7 +190,7 @@ def test_transition_resolver_is_the_only_route_between_specialists(compiled_grap
     agents is one component's job.
     """
     graph = compiled_graph.get_graph()
-    for node_name in SPECIALIST_NODE_NAMES:
+    for node_name in SPECIALIST_NODE_NAMES - {"rag_agent"}:
         targets = {edge.target for edge in graph.edges if edge.source == node_name}
         assert not (targets & SPECIALIST_NODE_NAMES), (node_name, targets)
 

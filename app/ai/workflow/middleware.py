@@ -21,6 +21,7 @@ from langchain.agents.middleware import (
     ToolCallLimitMiddleware,
 )
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import interrupt
 
 from app.ai.context_overflow import is_context_overflow_error
@@ -200,6 +201,11 @@ class RuntimeModelMiddleware(AgentMiddleware):
 
         try:
             return await handler(attempt)
+        except GraphBubbleUp:
+            # ``interrupt()`` uses this exception to unwind to LangGraph.  It
+            # is control flow, never a provider failure eligible for retry or
+            # fallback.
+            raise
         except Exception as exc:
             if self._compact_messages is not None and is_context_overflow_error(exc):
                 compacted = attempt.override(messages=self._compact_messages(attempt.messages))

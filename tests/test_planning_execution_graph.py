@@ -429,24 +429,23 @@ async def test_worker_receives_objective_and_authenticated_scope():
     assert request.attachments == parent_state["attachments"]
 
 
-async def test_rag_worker_constructs_the_shared_grounding_graph_once():
-    rag_graph = FakeRagGraph()
-    orchestrator = _orchestrator(rag_graph=rag_graph)
+def test_rag_worker_is_sent_to_the_parent_nested_rag_graph():
+    from app.ai.graph import MultiAgentWorkflow
 
-    first_result = await orchestrator.run_worker(
-        {"task": _task("t1", "rag_agent"), "runtime_request": {"user_id": "user-1"}}
-    )
-    result = await orchestrator.run_worker(
-        {"task": _task("t2", "rag_agent"), "runtime_request": {"user_id": "user-1"}}
-    )
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    state = {
+        "planning_worker_task": _task("t1", "rag_agent"),
+        "conversation_id": "conversation-1",
+        "user_id": "user-1",
+        "context": {},
+    }
 
-    assert orchestrator.planning_worker_runtime.rag_execution_graph is rag_graph
-    assert rag_graph.compile_count == 1
-    assert rag_graph.invocation_count == 2
-    assert first_result["worker_results"][0].status == "completed"
-    worker = result["worker_results"][0]
-    assert worker.status == "completed"
-    assert worker.evidence == ({"evidence_id": "E1"},)
+    dispatch = _dispatch([state["planning_worker_task"]])
+    sends = workflow._dispatch_planning_workers({"planning_dispatch": dispatch})
+
+    assert len(sends) == 1
+    assert sends[0].node == "planning_rag_worker"
+    assert sends[0].arg["planning_worker_task"].task_id == "t1"
 
 
 async def test_recursive_planning_is_rejected():

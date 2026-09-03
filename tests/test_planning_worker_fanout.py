@@ -1,152 +1,114 @@
-"""How Planning workers are dispatched, and what that buys.
-
-The dispatcher used to be an ``asyncio.gather`` over hand-rolled coroutines.
-That made every worker invisible to the framework: nothing bounded how many ran
-at once, nothing bounded how many a single plan could start, and a worker could
-not pause for a human without taking its siblings down with it.
-
-These pin the fan-out contract. The interrupt behaviour those tasks make
-possible lands with the worker loop itself; what is asserted here is that the
-dispatch is framework-managed and bounded, which is its prerequisite.
-"""
+"""Production Planning fan-out is owned by the outer workflow graph."""
 
 from __future__ import annotations
 
-import asyncio
-from typing import Any
+from pathlib import Path
 
 import pytest
+from langgraph.types import Send
 
-from app.ai.planning_subagents import (
-    DispatchSubagentsInput,
-    PlanningSubagentDispatcher,
-    PlanningSubagentTask,
+from app.ai.graph import MultiAgentWorkflow
+from app.ai.workflow.inventory import AgentDescriptor, RoutingInventory
+from app.ai.workflow.planning_execution import (
+    InvalidPlanningDispatch,
+    PlanningDispatch,
+    PlanningLimits,
+    WorkerTask,
+    create_dispatch_subagents_schema_tool,
+    validate_dispatch_call,
 )
-from app.ai.schemas import AgentMessage, AgentResponse, AgentType, MessageRole
-from app.core.config import settings
 
 
-def _ok_response(content: str) -> AgentResponse:
-    return AgentResponse(
-        agent_type=AgentType.CHAT,
+def _task(task_id: str, position: int) -> WorkerTask:
+    return WorkerTask(
+        dispatch_id="dispatch-1",
+        task_id=task_id,
+        position=position,
+        objective=f"do {task_id}",
         agent_id="chat_agent",
-        message=AgentMessage(role=MessageRole.ASSISTANT, content=content),
-        metadata={},
     )
 
 
-class _StubWorkflow:
-    """Minimal MultiAgentWorkflow surface the dispatcher calls into."""
-
-    def __init__(self, runner):
-        self._runner = runner
-
-    async def _run_agent_in_isolated_context(self, **kwargs: Any) -> AgentResponse:
-        return await self._runner(**kwargs)
+def _inventory() -> RoutingInventory:
+    return RoutingInventory.from_descriptors(
+        [AgentDescriptor(agent_id="chat_agent", display_name="Chat", kind="base")]
+    )
 
 
-def _tasks(count: int) -> list[PlanningSubagentTask]:
-    return [
-        PlanningSubagentTask(
-            id=f"w{index}", agent="chat_agent", task=f"do the {index}th piece of work"
+def _limits() -> PlanningLimits:
+    return PlanningLimits(
+        max_tasks=2,
+        max_concurrency=2,
+        max_dispatch_waves=2,
+        objective_max_chars=4000,
+        parent_context_max_chars=12000,
+    )
+
+
+def test_outer_workflow_creates_one_send_per_validated_task_without_truncation():
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    dispatch = PlanningDispatch(
+        dispatch_id="dispatch-1",
+        tool_call_id="control-1",
+        wave=1,
+        tasks=(_task("one", 0), _task("two", 1)),
+    )
+
+    sends = workflow._dispatch_planning_workers(
+        {
+            "planning_dispatch": dispatch,
+            "conversation_id": "conversation-1",
+            "user_id": "user-1",
+            "device_id": "device-1",
+            "persona": "helpful",
+            "attachments": [{"attachment_id": "attachment-1"}],
+            "context": {"hitl_policy": {"master_enabled": True}},
+            "custom_agents": {"custom-1": {"name": "Scoped worker"}},
+        }
+    )
+
+    assert all(isinstance(send, Send) for send in sends)
+    assert [send.node for send in sends] == ["planning_worker", "planning_worker"]
+    assert [send.arg["planning_worker_task"].task_id for send in sends] == ["one", "two"]
+    for send in sends:
+        assert send.arg["conversation_id"] == "conversation-1"
+        assert send.arg["user_id"] == "user-1"
+        assert send.arg["device_id"] == "device-1"
+        assert send.arg["persona"] == "helpful"
+        assert send.arg["attachments"] == [{"attachment_id": "attachment-1"}]
+        assert send.arg["context"] == {"hitl_policy": {"master_enabled": True}}
+        assert send.arg["custom_agents"] == {"custom-1": {"name": "Scoped worker"}}
+
+
+def test_invalid_dispatch_creates_no_outer_worker_sends():
+    with pytest.raises(InvalidPlanningDispatch, match="max_tasks_exceeded"):
+        validate_dispatch_call(
+            tool_call={
+                "id": "control-1",
+                "name": "dispatch_subagents",
+                "args": {
+                    "tasks": [
+                        {"task_id": "one", "objective": "a", "agent_id": "chat_agent"},
+                        {"task_id": "two", "objective": "b", "agent_id": "chat_agent"},
+                        {"task_id": "three", "objective": "c", "agent_id": "chat_agent"},
+                    ]
+                },
+            },
+            state={},
+            inventory=_inventory(),
+            limits=_limits(),
+            resolve_allowed_tools=lambda _agent, _state: (),
         )
-        for index in range(1, count + 1)
-    ]
 
 
-class _ConcurrencyProbe:
-    """Records the high-water mark of overlapping worker executions."""
+def test_dispatch_tool_is_schema_only_and_has_no_executable_compatibility_path():
+    tool = create_dispatch_subagents_schema_tool()
 
-    def __init__(self, hold: float = 0.05):
-        self.running = 0
-        self.peak = 0
-        self.started: list[str] = []
-        self._hold = hold
-
-    async def __call__(self, **kwargs: Any) -> AgentResponse:
-        self.started.append(kwargs["task_id"])
-        self.running += 1
-        self.peak = max(self.peak, self.running)
-        try:
-            await asyncio.sleep(self._hold)
-            return _ok_response("done")
-        finally:
-            self.running -= 1
+    with pytest.raises(RuntimeError, match="graph control"):
+        tool.invoke({"tasks": [{"task_id": "one", "objective": "a", "agent_id": "chat_agent"}]})
 
 
-async def test_worker_fanout_respects_the_configured_concurrency_bound(monkeypatch):
-    """``planning_worker_max_concurrency`` is a validated setting with a
-    default of 4. Nothing was reading it, so a plan with twelve tasks opened
-    twelve provider connections at once."""
-    monkeypatch.setattr(settings, "planning_worker_max_concurrency", 3)
-    monkeypatch.setattr(settings, "planning_worker_max_tasks", 64)
-
-    probe = _ConcurrencyProbe()
-    dispatcher = PlanningSubagentDispatcher(workflow=_StubWorkflow(probe), settings=settings)
-
-    await dispatcher.dispatch(
-        DispatchSubagentsInput(tasks=_tasks(9)), parent_state={}
-    )
-
-    assert probe.peak <= 3, f"{probe.peak} workers ran at once against a bound of 3"
-    assert len(probe.started) == 9, "every dispatched task must still run"
-
-
-async def test_worker_fanout_bounds_how_many_tasks_one_plan_can_start(monkeypatch):
-    """``planning_worker_max_tasks`` bounds one dispatch. Truncating once,
-    visibly, beats each worker discovering its own limit."""
-    monkeypatch.setattr(settings, "planning_worker_max_tasks", 4)
-    monkeypatch.setattr(settings, "planning_worker_max_concurrency", 4)
-
-    probe = _ConcurrencyProbe(hold=0.0)
-    dispatcher = PlanningSubagentDispatcher(workflow=_StubWorkflow(probe), settings=settings)
-
-    result = await dispatcher.dispatch(
-        DispatchSubagentsInput(tasks=_tasks(7)), parent_state={}
-    )
-
-    assert len(probe.started) == 4
-    assert [entry.id for entry in result.results] == ["w1", "w2", "w3", "w4"]
-
-
-async def test_worker_results_keep_their_plan_order(monkeypatch):
-    """Synthesis reads the plan in the order it was written. Completion order
-    is an accident of latency and must not reorder it."""
-    monkeypatch.setattr(settings, "planning_worker_max_tasks", 8)
-    monkeypatch.setattr(settings, "planning_worker_max_concurrency", 8)
-
-    delays = {"w1": 0.06, "w2": 0.01, "w3": 0.03}
-
-    async def runner(**kwargs: Any) -> AgentResponse:
-        await asyncio.sleep(delays[kwargs["task_id"]])
-        return _ok_response(f"answer for {kwargs['task_id']}")
-
-    dispatcher = PlanningSubagentDispatcher(workflow=_StubWorkflow(runner), settings=settings)
-
-    result = await dispatcher.dispatch(
-        DispatchSubagentsInput(tasks=_tasks(3)), parent_state={}
-    )
-
-    assert [entry.id for entry in result.results] == ["w1", "w2", "w3"]
-
-
-async def test_a_paused_worker_does_not_become_a_failed_result(monkeypatch):
-    """A pause is not a failure, and swallowing it loses the turn.
-
-    ``GraphBubbleUp`` is how LangGraph carries an interrupt or a parent
-    command. Catching it as an ordinary exception turns a turn that was
-    waiting for a human into a worker that reports it failed — and the plan
-    then synthesizes an answer from work nobody approved.
-    """
-    from langgraph.errors import GraphBubbleUp
-
-    monkeypatch.setattr(settings, "planning_worker_max_tasks", 8)
-    monkeypatch.setattr(settings, "planning_worker_max_concurrency", 8)
-
-    async def runner(**kwargs: Any) -> AgentResponse:
-        raise GraphBubbleUp("worker is waiting for a human")
-
-    dispatcher = PlanningSubagentDispatcher(workflow=_StubWorkflow(runner), settings=settings)
-
-    with pytest.raises(GraphBubbleUp):
-        await dispatcher.dispatch(DispatchSubagentsInput(tasks=_tasks(1)), parent_state={})
+def test_live_planning_loop_does_not_import_the_legacy_dispatcher():
+    source = Path("app/ai/workflow/planning_loop.py").read_text(encoding="utf-8")
+    assert "PlanningSubagentDispatcher" not in source
+    assert "create_dispatch_subagents_tool" not in source
