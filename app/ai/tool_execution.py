@@ -9,6 +9,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from anyio import ClosedResourceError
 from langgraph.errors import GraphBubbleUp
@@ -34,6 +35,7 @@ from .client_runtime_tools import (
     is_client_tool,
 )
 from .selected_image_sink import selected_image_sink
+from .tool_context import get_tool_context
 from .tool_error_policy import (
     ToolErrorKind,
     ToolErrorSummary,
@@ -725,6 +727,88 @@ def _resolve_offload_service():
     except Exception as exc:
         logger.debug("Tool result offload service unavailable: %s", exc)
         return None
+
+
+def _resolve_tool_execution_receipt_service():
+    """Resolve the process-owned receipt service without exposing it to tools."""
+
+    try:
+        from app.core.container import get_container
+
+        return get_container().tool_execution_receipt_service()
+    except Exception:  # noqa: BLE001 - legacy non-workflow callers have no receipt scope
+        return None
+
+
+def _mutation_execution_scope(
+    *,
+    tool: Any,
+    tool_call_id: Any,
+    policy: ToolExecutionPolicy,
+):
+    """Build a receipt scope only from server runtime context and tool metadata."""
+
+    metadata = getattr(tool, "metadata", None)
+    if not isinstance(metadata, dict) or not metadata.get("mutation"):
+        return None
+
+    context = get_tool_context()
+    if not all(
+        (
+            context.conversation_id,
+            context.user_id,
+            context.thread_id,
+            context.turn_id,
+            context.dispatch_id,
+            context.task_id,
+            tool_call_id,
+        )
+    ):
+        return None
+    try:
+        from app.services.tool_execution_receipt_service import MutationExecutionScope
+
+        return MutationExecutionScope(
+            thread_id=str(context.thread_id),
+            dispatch_id=str(context.dispatch_id),
+            task_id=str(context.task_id),
+            tool_call_id=str(tool_call_id),
+            tool_id=policy.identity.qualified_tool_id,
+            user_id=UUID(str(context.user_id)),
+            conversation_id=UUID(str(context.conversation_id)),
+            turn_id=str(context.turn_id),
+            provider_idempotency=_provider_idempotency_capable(tool, policy),
+        )
+    except (TypeError, ValueError):
+        # A non-workflow caller may not have UUID owner identities.  It is not
+        # safe to manufacture a receipt identity, so it keeps the legacy path.
+        return None
+
+
+def _provider_idempotency_capable(tool: Any, policy: ToolExecutionPolicy) -> bool:
+    """A retry needs both a trusted policy declaration and a key-aware adapter."""
+
+    metadata = getattr(tool, "metadata", None)
+    adapter = metadata.get("provider_idempotency_adapter") if isinstance(metadata, dict) else None
+    return bool(policy.idempotent and callable(adapter))
+
+
+async def _invoke_with_provider_idempotency_adapter(
+    *,
+    tool: Any,
+    execution_key: str,
+    invoke: Any,
+) -> tuple[Any | None, dict[str, Any] | None, str | None, dict[str, Any]]:
+    """Give a provider adapter the key out of band, never in model tool args."""
+
+    metadata = getattr(tool, "metadata", None)
+    adapter = metadata.get("provider_idempotency_adapter") if isinstance(metadata, dict) else None
+    if not callable(adapter):
+        return await invoke()
+    response = adapter(execution_key=execution_key, invoke=invoke)
+    if hasattr(response, "__await__"):
+        response = await response
+    return response
 
 
 def apply_tool_output_offload(
@@ -1546,45 +1630,56 @@ def _structured_tool_error(result: Any) -> str | None:
     return "\n".join(text_parts) or str(safe_result.get("message") or "Tool execution failed")
 
 
+def _receipt_error_code(error_detail: dict[str, Any] | None) -> str | None:
+    """Keep the receipt's failed state to a sanitized server error category."""
+
+    if not isinstance(error_detail, dict):
+        return None
+    value = error_detail.get("error_code") or error_detail.get("error_type")
+    return str(value) if value not in (None, "") else "tool_execution_failed"
+
+
 async def invoke_tool_with_policy(
     tool: Any,
     tool_args: Any,
     *,
     tool_name: str,
     tool_map: dict[str, Any] | None = None,
+    policy: ToolExecutionPolicy | None = None,
 ) -> tuple[Any | None, dict[str, Any] | None, str | None, dict[str, Any]]:
     """Invoke retries and server-MCP reconnects under one resolved policy deadline."""
-    invocation_kind = _tool_invocation_kind(tool)
-    try:
-        policy = resolve_tool_execution_policy(
-            tool,
-            exposed_tool_name=tool_name,
-            invocation_kind=invocation_kind,
-        )
-    except (AmbiguousToolExecutionPolicyError, ToolExecutionPolicyValidationError) as exc:
-        logger.error("Invalid tool execution policy for %s: %s", tool_name, exc)
-        summary = ToolErrorSummary(
-            error_type="configuration",
-            failure_retryable=False,
-            message=("Tool execution is unavailable because its server policy is invalid."),
-            hint="Use another available tool or report the configuration problem.",
-            attempts=0,
-        )
-        model_content, artifact_detail = build_tool_error_payloads(
-            summary,
-            tool_name=tool_name,
-            exception=exc,
-            policy_retry_allowed=False,
-        )
-        return (
-            None,
-            artifact_detail,
-            model_content,
-            {
-                "attempts": 0,
-                "attempt_history": [],
-            },
-        )
+    if policy is None:
+        invocation_kind = _tool_invocation_kind(tool)
+        try:
+            policy = resolve_tool_execution_policy(
+                tool,
+                exposed_tool_name=tool_name,
+                invocation_kind=invocation_kind,
+            )
+        except (AmbiguousToolExecutionPolicyError, ToolExecutionPolicyValidationError) as exc:
+            logger.error("Invalid tool execution policy for %s: %s", tool_name, exc)
+            summary = ToolErrorSummary(
+                error_type="configuration",
+                failure_retryable=False,
+                message=("Tool execution is unavailable because its server policy is invalid."),
+                hint="Use another available tool or report the configuration problem.",
+                attempts=0,
+            )
+            model_content, artifact_detail = build_tool_error_payloads(
+                summary,
+                tool_name=tool_name,
+                exception=exc,
+                policy_retry_allowed=False,
+            )
+            return (
+                None,
+                artifact_detail,
+                model_content,
+                {
+                    "attempts": 0,
+                    "attempt_history": [],
+                },
+            )
     policy_snapshot = _policy_snapshot(policy)
     policy_retry_allowed = (policy.retry_safe or policy.idempotent) or (
         policy.identity.tool_origin,
@@ -2086,17 +2181,125 @@ async def execute_tool_calls(
 
         try:
             with selected_image_sink() as offered_images:
-                (
-                    result,
-                    error_detail,
-                    error_content,
-                    execution_detail,
-                ) = await invoke_tool_with_policy(
-                    tool,
-                    tool_args,
-                    tool_name=tool_name,
-                    tool_map=tool_map,
+                resolved_policy: ToolExecutionPolicy | None = None
+                with suppress(
+                    AmbiguousToolExecutionPolicyError,
+                    ToolExecutionPolicyValidationError,
+                ):
+                    resolved_policy = resolve_tool_execution_policy(
+                        tool,
+                        exposed_tool_name=tool_name,
+                        invocation_kind=_tool_invocation_kind(tool),
+                    )
+
+                receipt_scope = (
+                    _mutation_execution_scope(
+                        tool=tool,
+                        tool_call_id=tool_id,
+                        policy=resolved_policy,
+                    )
+                    if resolved_policy is not None
+                    else None
                 )
+                receipt_service = (
+                    _resolve_tool_execution_receipt_service() if receipt_scope is not None else None
+                )
+
+                if receipt_scope is not None and receipt_service is not None:
+                    from app.services.tool_execution_receipt_service import (
+                        MutationOutcomeUnknown,
+                        NormalizedToolResult,
+                    )
+
+                    async def _invoke_once(
+                        receipt_tool: Any = tool,
+                        receipt_args: Any = tool_args,
+                        receipt_name: str = tool_name,
+                        receipt_policy: ToolExecutionPolicy | None = resolved_policy,
+                    ):
+                        return await invoke_tool_with_policy(
+                            receipt_tool,
+                            receipt_args,
+                            tool_name=receipt_name,
+                            tool_map=tool_map,
+                            policy=receipt_policy,
+                        )
+
+                    async def _invoke_receipted(
+                        execution_key: str,
+                        receipt_tool: Any = tool,
+                        idempotency_enabled: bool = receipt_scope.provider_idempotency,
+                    ) -> NormalizedToolResult:
+                        invoked = (
+                            await _invoke_with_provider_idempotency_adapter(
+                                tool=receipt_tool,
+                                execution_key=execution_key,
+                                invoke=_invoke_once,
+                            )
+                            if idempotency_enabled
+                            else await _invoke_once()
+                        )
+                        result_value, detail, content, diagnostics = invoked
+                        return NormalizedToolResult(
+                            content=result_value,
+                            error_code=_receipt_error_code(detail),
+                            error_detail=detail,
+                            error_content=content,
+                            execution_detail=diagnostics,
+                        )
+
+                    try:
+                        receipt_result = await receipt_service.execute_mutation(
+                            receipt_scope,
+                            _invoke_receipted,
+                        )
+                    except MutationOutcomeUnknown:
+                        _append_tool_error_output(
+                            tool_call_id=tool_id,
+                            tool_name=tool_name,
+                            tool_args=tool_args,
+                            model_content=(
+                                "Error: mutation outcome is unknown. Do not retry this action."
+                            ),
+                            artifact_detail={
+                                "error_type": "mutation_outcome_unknown",
+                                "diagnostic": "mutation outcome is unknown",
+                            },
+                        )
+                        continue
+                    receipt_result = receipt_result.model_safe()
+                    result = receipt_result.content
+                    error_detail = receipt_result.error_detail
+                    error_content = receipt_result.error_content
+                    execution_detail = receipt_result.execution_detail or {}
+                elif receipt_scope is not None:
+                    _append_tool_error_output(
+                        tool_call_id=tool_id,
+                        tool_name=tool_name,
+                        tool_args=tool_args,
+                        model_content=(
+                            "Error: mutation receipt service is unavailable. "
+                            "Do not retry this action."
+                        ),
+                        artifact_detail={
+                            "error_type": "mutation_receipt_unavailable",
+                            "diagnostic": "mutation receipt service is unavailable",
+                        },
+                    )
+                    continue
+                else:
+                    (
+                        result,
+                        error_detail,
+                        error_content,
+                        execution_detail,
+                    ) = await invoke_tool_with_policy(
+                        tool,
+                        tool_args,
+                        tool_name=tool_name,
+                        tool_map=tool_map,
+                        policy=resolved_policy,
+                    )
             if error_detail is not None:
                 _append_tool_error_output(
                     tool_call_id=tool_id,

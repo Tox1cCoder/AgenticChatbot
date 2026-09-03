@@ -74,6 +74,10 @@ class SpecialistToolScope:
         rich_response_capable: bool = True,
         internal_tools: list[Any] | None = None,
         allowed_tool_ids: tuple[str, ...] | None = None,
+        thread_id: str | None = None,
+        turn_id: str | None = None,
+        dispatch_id: str | None = None,
+        task_id: str | None = None,
     ) -> None:
         self.agent = agent
         self.agent_key = agent_key
@@ -82,6 +86,10 @@ class SpecialistToolScope:
         self.device_id = device_id
         self.rich_response_capable = rich_response_capable
         self.internal_tools = internal_tools
+        self.thread_id = thread_id
+        self.turn_id = turn_id
+        self.dispatch_id = dispatch_id
+        self.task_id = task_id
         self.allowed_tool_ids = (
             frozenset(str(tool_id) for tool_id in allowed_tool_ids)
             if allowed_tool_ids is not None
@@ -151,6 +159,10 @@ class SpecialistToolScope:
             self.agent_key,
             self.device_id,
             rich_response_capable=self.rich_response_capable,
+            thread_id=self.thread_id,
+            turn_id=self.turn_id,
+            dispatch_id=self.dispatch_id,
+            task_id=self.task_id,
         )
 
 

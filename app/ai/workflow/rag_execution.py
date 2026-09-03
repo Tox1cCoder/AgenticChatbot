@@ -113,6 +113,9 @@ class RagExecutionRequest(BaseModel):
     allowed_tool_ids: tuple[str, ...] = ()
     mode: RagMode = "public"
     task_id: str | None = None
+    thread_id: str | None = None
+    turn_id: str | None = None
+    dispatch_id: str | None = None
 
 
 class RagGroundingReport(BaseModel):
@@ -197,6 +200,7 @@ class RagWorkerExecutionState(RagExecutionState):
     persona: NotRequired[str | None]
     attachments: NotRequired[list[Any] | None]
     context: NotRequired[dict[str, Any] | None]
+    turn_identity: NotRequired[Any]
 
 
 class RagWorkerExecutionOutput(TypedDict):
@@ -284,6 +288,7 @@ class RagExecutionGraph:
         task = state.get("planning_worker_task")
         if task is None:
             raise RuntimeError("RAG worker wrapper reached without a canonical task")
+        turn_identity = state.get("turn_identity")
         return {
             "rag_request": RagExecutionRequest(
                 objective=str(getattr(task, "objective", "")),
@@ -296,6 +301,9 @@ class RagExecutionGraph:
                 allowed_tool_ids=tuple(getattr(task, "allowed_tool_ids", ()) or ()),
                 mode="worker",
                 task_id=str(getattr(task, "task_id", "")),
+                thread_id=str(getattr(turn_identity, "checkpoint_thread_id", "") or "") or None,
+                turn_id=str(getattr(turn_identity, "turn_id", "") or "") or None,
+                dispatch_id=str(getattr(task, "dispatch_id", "") or "") or None,
             ).model_dump(mode="python"),
             "rag_messages": [HumanMessage(content=str(getattr(task, "objective", "")))],
             "rag_runtime_context": {"context": dict(state.get("context") or {})},
@@ -795,6 +803,10 @@ class RagAgentExecutionRuntime:
                 rich_response_capable=rich_response_capable_from_context(
                     runtime_context.get("context")
                 ),
+                thread_id=request.thread_id,
+                turn_id=request.turn_id,
+                dispatch_id=request.dispatch_id or "top-level",
+                task_id=request.task_id or "rag_agent",
             ):
                 executed, produced_artifacts, produced_images = await execute_tool_calls(
                     tool_calls=other_calls,

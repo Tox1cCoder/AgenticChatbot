@@ -11,6 +11,7 @@ import pytest
 from anyio import BrokenResourceError, ClosedResourceError
 
 from app.ai.client_runtime_errors import ClientRuntimeToolError
+from app.ai.tool_context import tool_execution_context
 from app.ai.tool_execution import (
     execute_tool_calls,
     invoke_tool_attempt,
@@ -1256,3 +1257,107 @@ async def test_execute_tool_calls_offloads_off_the_event_loop_thread(monkeypatch
     assert offload_thread_ids[0] != caller_thread_id, (
         "offload ran on the event loop thread, blocking concurrent requests"
     )
+
+
+@pytest.mark.asyncio
+async def test_mutation_receipt_uses_server_scope_and_keeps_key_out_of_output(monkeypatch):
+    """A resumed mutation must use only server context, never model arguments."""
+
+    captured_scopes = []
+
+    class _ReceiptService:
+        async def execute_mutation(self, scope, invoke):
+            captured_scopes.append(scope)
+            return await invoke("server-only-execution-key")
+
+    monkeypatch.setattr(
+        "app.ai.tool_execution._resolve_tool_execution_receipt_service",
+        lambda: _ReceiptService(),
+        raising=False,
+    )
+
+    class _MutationTool:
+        name = "write_note"
+
+        async def ainvoke(self, args):
+            assert args == {"title": "durable"}
+            return {
+                "content": [{"type": "text", "text": "created"}],
+                "provider_receipt_id": "provider-private",
+            }
+
+        @staticmethod
+        async def _provider_adapter(*, execution_key, invoke):
+            assert execution_key == "server-only-execution-key"
+            return await invoke()
+
+        metadata = {
+            "mutation": True,
+            "application_execution_policy": {"idempotent": True},
+            "provider_idempotency_adapter": _provider_adapter,
+        }
+
+    with tool_execution_context(
+        conversation_id="00000000-0000-0000-0000-000000000010",
+        user_id="00000000-0000-0000-0000-000000000011",
+        agent_key="chat",
+        thread_id="routing-v2:conversation:turn",
+        turn_id="turn",
+        dispatch_id="top-level",
+        task_id="chat_agent",
+    ):
+        outputs, artifacts, _ = await execute_tool_calls(
+            tool_calls=[{"id": "call-1", "name": "write_note", "args": {"title": "durable"}}],
+            tool_map={"write_note": _MutationTool()},
+        )
+
+    assert len(captured_scopes) == 1
+    assert captured_scopes[0].dispatch_id == "top-level"
+    assert captured_scopes[0].task_id == "chat_agent"
+    assert captured_scopes[0].tool_id == "internal::write_note"
+    assert captured_scopes[0].provider_idempotency is True
+    assert outputs[0]["content"] == "created"
+    assert "execution-key" not in str(outputs)
+    assert "provider-private" not in str(outputs)
+    assert "execution-key" not in str(artifacts)
+    assert "provider-private" not in str(artifacts)
+
+
+@pytest.mark.asyncio
+async def test_mutation_receipt_service_unavailable_does_not_invoke(monkeypatch):
+    """A scoped mutation fails closed when its durable receipt store is unavailable."""
+
+    invoked: list[dict] = []
+    monkeypatch.setattr(
+        "app.ai.tool_execution._resolve_tool_execution_receipt_service",
+        lambda: None,
+        raising=False,
+    )
+
+    class _MutationTool:
+        name = "write_note"
+        metadata = {"mutation": True}
+
+        async def ainvoke(self, args):
+            invoked.append(args)
+            return "created"
+
+    with tool_execution_context(
+        conversation_id="00000000-0000-0000-0000-000000000010",
+        user_id="00000000-0000-0000-0000-000000000011",
+        agent_key="chat",
+        thread_id="routing-v2:conversation:turn",
+        turn_id="turn",
+        dispatch_id="top-level",
+        task_id="chat_agent",
+    ):
+        outputs, artifacts, _ = await execute_tool_calls(
+            tool_calls=[{"id": "call-1", "name": "write_note", "args": {"title": "durable"}}],
+            tool_map={"write_note": _MutationTool()},
+    )
+
+    assert invoked == []
+    assert outputs[0]["content"] == (
+        "Error: mutation receipt service is unavailable. Do not retry this action."
+    )
+    assert artifacts[0]["error_type"] == "mutation_receipt_unavailable"

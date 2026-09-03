@@ -52,6 +52,7 @@ from app.repositories.model_usage import ModelUsageRepository
 from app.repositories.task_plan import TaskPlanRepository
 from app.repositories.tool_approval import ToolApprovalRepository
 from app.repositories.tool_approval_setting import ToolApprovalSettingRepository
+from app.repositories.tool_execution_receipt import ToolExecutionReceiptRepository
 from app.repositories.tool_result_blob import ToolResultBlobRepository
 from app.repositories.user import UserRepository
 from app.repositories.user_memory import UserMemoryRepository
@@ -89,6 +90,7 @@ from app.services.rag_reranker import RAGReranker
 from app.services.rag_retrieval import RAGRetriever
 from app.services.semantic_breakpoints import EmbeddingSemanticBoundaryDetector
 from app.services.task_plan_service import TaskPlanService
+from app.services.tool_execution_receipt_service import ToolExecutionReceiptService
 from app.services.tool_result_blob_service import ToolResultBlobService
 from app.services.user_service import UserService
 from app.services.web_image_service import WebImageService
@@ -406,6 +408,16 @@ class Container(containers.DeclarativeContainer):
     tool_approval_repository = providers.Factory(
         ToolApprovalRepository,
         session_factory=db.provided.session,
+    )
+
+    tool_execution_receipt_repository = providers.Factory(
+        ToolExecutionReceiptRepository,
+        session_factory=db.provided.session,
+    )
+
+    tool_execution_receipt_service = providers.Singleton(
+        ToolExecutionReceiptService,
+        repository=tool_execution_receipt_repository,
     )
 
     tool_result_blob_repository = providers.Factory(

@@ -53,6 +53,10 @@ class ToolContext:
     device_id: str | None = None
     tool_scope: str | None = None
     rich_response_capable: bool = True
+    thread_id: str | None = None
+    turn_id: str | None = None
+    dispatch_id: str | None = None
+    task_id: str | None = None
 
     def __bool__(self) -> bool:
         """Return True if any context field is set."""
@@ -62,6 +66,10 @@ class ToolContext:
             or self.agent_key
             or self.device_id
             or self.tool_scope
+            or self.thread_id
+            or self.turn_id
+            or self.dispatch_id
+            or self.task_id
         )
 
 
@@ -118,6 +126,10 @@ def tool_execution_context(
     device_id: str | None = None,
     tool_scope: str | ToolScope | None = None,
     rich_response_capable: bool = True,
+    thread_id: str | None = None,
+    turn_id: str | None = None,
+    dispatch_id: str | None = None,
+    task_id: str | None = None,
 ):
     """
     Context manager that sets tool execution context for the duration of a block.
@@ -145,6 +157,10 @@ def tool_execution_context(
         device_id=device_id,
         tool_scope=resolve_tool_scope(device_id=device_id, tool_scope=tool_scope).value,
         rich_response_capable=bool(rich_response_capable),
+        thread_id=thread_id,
+        turn_id=turn_id,
+        dispatch_id=dispatch_id,
+        task_id=task_id,
     )
 
     # Save previous context (for nested contexts, though unlikely)

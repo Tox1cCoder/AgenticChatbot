@@ -560,6 +560,7 @@ class SpecialistFactory:
             if isinstance(allowed_tool_ids, (list, tuple))
             else None
         )
+        turn_identity = request.state.get("turn_identity")
         scope = SpecialistToolScope(
             agent=definition.agent,
             agent_key=_tool_state_key(definition),
@@ -569,6 +570,20 @@ class SpecialistFactory:
             rich_response_capable=rich_response_capable_from_context(request.state.get("context")),
             internal_tools=request.extras.get("internal_tools"),
             allowed_tool_ids=scoped_ids,
+            thread_id=(
+                str(
+                    request.extras.get("thread_id")
+                    or getattr(turn_identity, "checkpoint_thread_id", "")
+                    or ""
+                )
+                or None
+            ),
+            turn_id=(
+                str(request.extras.get("turn_id") or getattr(turn_identity, "turn_id", "") or "")
+                or None
+            ),
+            dispatch_id=str(request.extras.get("dispatch_id") or "top-level"),
+            task_id=str(request.extras.get("task_id") or request.agent_id),
         )
         # Seed the scope with the tools bound at build time. A resumed run
         # re-enters after the model call, so the refresh in the execution

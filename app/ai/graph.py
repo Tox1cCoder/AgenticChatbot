@@ -937,6 +937,7 @@ class MultiAgentWorkflow(
             if callable(attachments_getter)
             else list(state.get("attachments") or [])
         )
+        turn_identity = state.get("turn_identity")
         return {
             "rag_request": RagExecutionRequest(
                 objective=objective,
@@ -948,6 +949,10 @@ class MultiAgentWorkflow(
                 persona=state.get("persona"),
                 attachments=attachments,
                 mode="public",
+                thread_id=str(getattr(turn_identity, "checkpoint_thread_id", "") or "") or None,
+                turn_id=str(getattr(turn_identity, "turn_id", "") or "") or None,
+                dispatch_id="top-level",
+                task_id="rag_agent",
             ).model_dump(mode="python"),
             "rag_messages": [HumanMessage(content=objective)],
             "rag_runtime_context": dict(state),
@@ -1003,6 +1008,7 @@ class MultiAgentWorkflow(
             "attachments": list(state.get("attachments") or []),
             "context": GraphStateView(state).context_copy(),
             "custom_agents": dict(state.get("custom_agents") or {}),
+            "turn_identity": state.get("turn_identity"),
         }
         return [
             Send(

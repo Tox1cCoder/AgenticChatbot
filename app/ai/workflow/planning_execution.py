@@ -341,6 +341,7 @@ def build_worker_request(task: WorkerTask, state: WorkflowState) -> Any:
     context = state.get("context") or {}
     hitl_policy = context.get("hitl_policy", {}) if isinstance(context, dict) else {}
     attachments = state.get("attachments") or []
+    turn_identity = state.get("turn_identity")
     return SpecialistRequest(
         agent_id=task.agent_id,
         conversation_id=state.get("conversation_id"),
@@ -362,6 +363,8 @@ def build_worker_request(task: WorkerTask, state: WorkflowState) -> Any:
             "allowed_tool_ids": task.allowed_tool_ids,
             "hitl_policy": hitl_policy,
             "custom_agents": state.get("custom_agents") or {},
+            "thread_id": str(getattr(turn_identity, "checkpoint_thread_id", "") or ""),
+            "turn_id": str(getattr(turn_identity, "turn_id", "") or ""),
         },
     )
 
