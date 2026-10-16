@@ -1178,6 +1178,55 @@ async def _recover_raw_server_tool(
     return None
 
 
+def _bindable_client_runtime_tools(
+    *,
+    agent: Any | None,
+    conversation_id: str | None,
+    user_id: str | None,
+    device_id: str,
+) -> list[Any]:
+    """Device tools an agent without a binding helper may run by exact name.
+
+    Raw web providers are never among them, and in deferred mode only tools
+    loaded for this conversation's active session are.
+    """
+    from .deferred_tool_state import get_deferred_tool_state
+    from .tool_selection import ToolLoadingPolicy
+
+    exclusions = ToolLoadingPolicy().exclusions
+    candidates = [
+        tool
+        for tool in get_client_runtime_tools(user_id=user_id, device_id=device_id)
+        if not (
+            {
+                getattr(tool, "name", ""),
+                (getattr(tool, "metadata", None) or {}).get("source_tool_name"),
+            }
+            & exclusions
+        )
+    ]
+    if not settings.mcp_tool_search_enabled:
+        return candidates
+
+    session = get_active_client_runtime_session(user_id=user_id, device_id=device_id)
+    agent_key = (
+        getattr(agent, "tool_state_key", None)
+        or getattr(agent, "agent_config_key", None)
+        or "default"
+    )
+    loaded = {
+        loaded_tool.tool_name
+        for loaded_tool in get_deferred_tool_state().get_loaded_client_tools(
+            conversation_id,
+            agent_key,
+            device_id=device_id,
+            session_id=session.session_id if session is not None else None,
+            user_id=user_id,
+        )
+    }
+    return [tool for tool in candidates if getattr(tool, "name", None) in loaded]
+
+
 def _recover_client_tool(
     *,
     tool_name: str,
@@ -1190,12 +1239,13 @@ def _recover_client_tool(
 ) -> Any | None:
     """Re-bind a device tool by exact name.
 
-    A custom agent recovers only from its own restricted binding: the device
-    catalog holds every tool the sidecar exposes, while the agent may use only
-    the client tools its refs select.
+    Recovery offers nothing binding would not: an agent recovers from its own
+    binding, which in deferred mode holds only the client tools loaded for this
+    session. The device catalog holds every tool the sidecar exposes, including
+    ones the agent may not use or that were never loaded.
     """
     try:
-        if getattr(agent, "spec", None) is not None and hasattr(agent, "_get_tools_for_binding"):
+        if hasattr(agent, "_get_tools_for_binding"):
             candidates = agent._get_tools_for_binding(
                 conversation_id=conversation_id,
                 user_id=user_id,
@@ -1203,7 +1253,12 @@ def _recover_client_tool(
                 tool_scope=tool_scope,
             )
         else:
-            candidates = get_client_runtime_tools(user_id=user_id, device_id=device_id)
+            candidates = _bindable_client_runtime_tools(
+                agent=agent,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                device_id=device_id,
+            )
         for client_tool in candidates:
             if getattr(client_tool, "name", None) != tool_name:
                 continue

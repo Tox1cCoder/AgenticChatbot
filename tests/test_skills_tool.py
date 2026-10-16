@@ -650,3 +650,153 @@ async def test_custom_activation_uses_the_agents_loading_policy(skill_device):
     assert "is loaded" not in result
     assert "not available" in result
     assert _loaded_client_names(skill_device, agent_key=agent.tool_state_key) == []
+
+
+# ---------------------------------------------------------------------------
+# Final review fixes: parallel same-turn calls, and recovery honours loading
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_unloaded_client_tool_cannot_run_by_exact_name(skill_device):
+    from app.ai.tool_execution import execute_tool_calls
+
+    await skill_device.connect(
+        tools=[
+            {
+                "name": "tavily_search",
+                "origin": "mcp",
+                "server_name": "tavily",
+                "qualified_id": "tavily::tavily_search",
+                "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+            }
+        ]
+    )
+
+    with _execution_context(skill_device):
+        _, artifacts, _ = await execute_tool_calls(
+            tool_calls=[{"id": "c9", "name": "client__tavily__tavily_search", "args": {"q": "x"}}],
+            tool_map={},
+            device_id=skill_device.device_id,
+            user_id=skill_device.user_id,
+            conversation_id="conv-1",
+            agent=SimpleNamespace(agent_config_key="chat"),
+        )
+
+    assert artifacts[0]["status"] == "error"
+    assert skill_device.dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_a_loaded_client_tool_is_still_recovered_by_exact_name(skill_device):
+    from app.ai.tool_execution import execute_tool_calls
+
+    await skill_device.connect(tools=[TAKE100_TOOLS[0], {**TAKE100_TOOLS[1], "mutation": False}])
+    await _activate(skill_device)
+
+    with _execution_context(skill_device):
+        _, artifacts, _ = await execute_tool_calls(
+            tool_calls=[{"id": "c2", "name": TAKE100_COMMAND, "args": {"argv": ["ot"]}}],
+            tool_map={},
+            device_id=skill_device.device_id,
+            user_id=skill_device.user_id,
+            conversation_id="conv-1",
+            agent=SimpleNamespace(agent_config_key="chat"),
+        )
+
+    assert artifacts[0]["status"] == "success"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_activation_and_command_succeed_through_the_middleware(
+    skill_device, monkeypatch
+):
+    import asyncio
+
+    from langchain_core.messages import AIMessage
+
+    from app.ai.workflow import middleware as middleware_module
+    from app.ai.workflow.middleware import SpecialistToolScope, ToolExecutionMiddleware
+
+    await skill_device.connect(tools=[TAKE100_TOOLS[0], {**TAKE100_TOOLS[1], "mutation": False}])
+
+    async def slow_dispatch():
+        await asyncio.sleep(0.05)
+
+    skill_device.on_dispatch = slow_dispatch
+
+    async def no_manager():
+        return None
+
+    monkeypatch.setattr(middleware_module, "_mcp_manager", no_manager)
+    agent = _skill_only_custom_agent()
+    agent.tools = []
+    scope = SpecialistToolScope(
+        agent=agent,
+        agent_key=agent.tool_state_key,
+        conversation_id="conv-1",
+        user_id=skill_device.user_id,
+        device_id=skill_device.device_id,
+    )
+    scope.offer(
+        agent._get_tools_for_binding(
+            conversation_id="conv-1",
+            user_id=skill_device.user_id,
+            device_id=skill_device.device_id,
+        )
+    )
+
+    async def tools_now():
+        return []
+
+    middleware = ToolExecutionMiddleware(scope=scope, tool_factory=tools_now)
+    calls = [
+        {
+            "id": "c1",
+            "name": "activate_skill",
+            "args": {"skill_name": "take100"},
+            "type": "tool_call",
+        },
+        {"id": "c2", "name": TAKE100_COMMAND, "args": {"argv": ["ot"]}, "type": "tool_call"},
+    ]
+    state = {"messages": [AIMessage(content="", tool_calls=calls)]}
+
+    async def handler(_request):
+        raise AssertionError("the product pipeline runs these calls")
+
+    results = await asyncio.gather(
+        *(
+            middleware.awrap_tool_call(
+                SimpleNamespace(tool_call=call, tool=None, state=state, runtime=None), handler
+            )
+            for call in calls
+        )
+    )
+
+    assert [message.status for message in results] == ["success", "success"]
+    assert skill_device.dispatched[-1]["qualified_tool_id"] == "skill::take100::run_skill_command"
+
+
+def test_only_unanswered_loading_calls_of_the_same_turn_are_waited_for():
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    from app.ai.workflow.middleware import _pending_loading_call_ids
+
+    calls = [
+        {"id": "a", "name": "activate_skill", "args": {}},
+        {"id": "s", "name": "tool_search", "args": {}},
+        {"id": "x", "name": "other_tool", "args": {}},
+        {"id": "c", "name": TAKE100_COMMAND, "args": {}},
+    ]
+    earlier = AIMessage(content="", tool_calls=[{"id": "old", "name": "tool_search", "args": {}}])
+    state = {
+        "messages": [
+            earlier,
+            AIMessage(content="", tool_calls=calls),
+            ToolMessage(content="refused", tool_call_id="s"),
+        ]
+    }
+
+    assert _pending_loading_call_ids(state, {"id": "c"}) == ["a"]
+    assert _pending_loading_call_ids(state, {"id": "unknown"}) == []
+    assert _pending_loading_call_ids(None, {"id": "c"}) == []

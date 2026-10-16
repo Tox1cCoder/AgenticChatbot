@@ -373,6 +373,25 @@ async def test_execute_tool_calls_recovers_missing_client_tool_from_active_catal
         "app.ai.tool_execution._mark_tool_used_if_deferred",
         lambda _tool_name, **_kwargs: None,
     )
+    # Recovery re-binds only what binding would offer: in deferred mode, a
+    # client tool tool_search loaded for this session.
+    from app.ai.client_tool_catalog import ClientToolReference
+    from app.ai.deferred_tool_state import get_deferred_tool_state, reset_deferred_tool_state
+
+    monkeypatch.setattr(settings, "mcp_tool_search_enabled", True)
+    monkeypatch.setattr(
+        "app.ai.tool_execution.get_active_client_runtime_session",
+        lambda **kwargs: SimpleNamespace(session_id="session-1"),
+    )
+    reset_deferred_tool_state()
+    get_deferred_tool_state().autoload_client_tools(
+        "conversation-1",
+        "chat",
+        [ClientToolReference("client__desktop_commander__start_process", "dc", "device-123")],
+        device_id="device-123",
+        session_id="session-1",
+        user_id="user-123",
+    )
 
     outputs, artifacts, images = await execute_tool_calls(
         tool_calls=[

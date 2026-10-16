@@ -11,6 +11,7 @@ is itself a contract — see :func:`build_specialist_middleware`.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
@@ -34,12 +35,14 @@ from app.ai.hitl_config import (
 )
 from app.ai.tool_context import tool_execution_context
 from app.ai.tool_execution import (
+    TOOL_LOADING_TOOLS,
     build_rejected_tool_artifacts,
     ensure_agent_tool_map,
     execute_tool_calls,
 )
 from app.ai.utils import apply_hitl_decisions, normalize_tool_call
 from app.ai.web_research.model_context import inject_latest_web_evidence
+from app.core.config import settings
 from app.core.runtime_modeling import ResolvedRuntimeModelConfig
 from app.services.tool_execution_receipt_service import (
     MutationExecutionScope,
@@ -144,6 +147,11 @@ class SpecialistToolScope:
         self.web_research_session = web_research_session
         self._tool_map: dict[str, Any] | None = None
         self._bound: dict[str, Any] = {}
+        self._loading_calls: dict[str, asyncio.Event] = {}
+
+    def loading_call_done(self, call_id: str) -> asyncio.Event:
+        """The event a loading tool call sets when it finishes in this invocation."""
+        return self._loading_calls.setdefault(call_id, asyncio.Event())
 
     def worker_event(self, phase: str, tool_call: dict[str, Any], **extra: Any) -> None:
         """Announce one worker tool call on the graph's custom channel.
@@ -462,6 +470,38 @@ class ToolExecutionMiddleware(AgentMiddleware):
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         call = normalize_tool_call(request.tool_call)
+        if call.get("name") in TOOL_LOADING_TOOLS:
+            done = self._scope.loading_call_done(str(call.get("id") or ""))
+            try:
+                return await self._dispatch(request, handler, call)
+            finally:
+                done.set()
+        if call.get("name") not in await self._scope.tool_map():
+            await self._await_same_turn_loads(request, call)
+        return await self._dispatch(request, handler, call)
+
+    async def _await_same_turn_loads(self, request: Any, call: dict[str, Any]) -> None:
+        """Let this turn's loading calls finish before an unknown name is resolved.
+
+        The framework runs one turn's tool calls concurrently, so a command named
+        alongside the ``activate_skill`` or ``tool_search`` call that loads it
+        would otherwise be looked up before it is loaded. Loading calls already
+        answered (refused or rejected) are not waited for, and the wait is bounded.
+        """
+        pending = _pending_loading_call_ids(getattr(request, "state", None), call)
+        if not pending:
+            return
+        waits = [self._scope.loading_call_done(call_id).wait() for call_id in pending]
+        try:
+            await asyncio.wait_for(asyncio.gather(*waits), timeout=_SAME_TURN_LOAD_WAIT_SECONDS)
+        except TimeoutError:
+            logger.warning(
+                "Tool %s ran before same-turn loading calls %s finished",
+                call.get("name"),
+                pending,
+            )
+
+    async def _dispatch(self, request: Any, handler: Any, call: dict[str, Any]) -> Any:
         tool_map = await self._scope.tool_map()
 
         if _returns_control_command(tool_map.get(call.get("name"))):
@@ -563,6 +603,37 @@ class _MutationRejected(RuntimeError):
     Raised so the receipt records a failure -- which a later replay is allowed
     to retry -- while the model still receives the provider's own feedback.
     """
+
+
+#: Upper bound on how long a call waits for same-turn loading calls. A skill
+#: activation is one client dispatch, so the client response timeout bounds it.
+_SAME_TURN_LOAD_WAIT_SECONDS = max(1.0, float(settings.client_runtime_ws_timeout_seconds))
+
+
+def _pending_loading_call_ids(state: Any, call: dict[str, Any]) -> list[str]:
+    """Ids of loading calls in ``call``'s own model turn that have no answer yet."""
+    messages = (state or {}).get("messages") if isinstance(state, dict) else None
+    call_id = str(call.get("id") or "")
+    turn = next(
+        (
+            message
+            for message in reversed(messages or [])
+            if isinstance(message, AIMessage)
+            and any(str(item.get("id") or "") == call_id for item in message.tool_calls)
+        ),
+        None,
+    )
+    if turn is None:
+        return []
+    answered = {
+        str(message.tool_call_id) for message in messages if isinstance(message, ToolMessage)
+    }
+    return [
+        str(item.get("id"))
+        for item in turn.tool_calls
+        if item.get("name") in TOOL_LOADING_TOOLS
+        and str(item.get("id") or "") not in answered | {call_id}
+    ]
 
 
 def offer_tools(request: Any, tools: list[Any]) -> Any:
