@@ -758,7 +758,11 @@ async def ensure_agent_tool_map(
     return tool_map
 
 
-def _mark_tool_used_if_deferred(tool_name: str) -> None:
+def _mark_tool_used_if_deferred(
+    tool_name: str,
+    *,
+    tool_metadata: dict[str, Any] | None = None,
+) -> None:
     """
     Mark a tool as used in the deferred tool state if applicable.
 
@@ -767,6 +771,8 @@ def _mark_tool_used_if_deferred(tool_name: str) -> None:
 
     Args:
         tool_name: The name of the tool that was executed
+        tool_metadata: Metadata of the tool object that actually ran. A client
+            tool only refreshes the loaded entry its bound identity matches.
     """
     if not settings.mcp_tool_search_enabled:
         return
@@ -779,7 +785,25 @@ def _mark_tool_used_if_deferred(tool_name: str) -> None:
         return
 
     state = get_deferred_tool_state()
-    state.mark_tool_used(ctx.conversation_id, ctx.agent_key, tool_name)
+    metadata = tool_metadata or {}
+    if not metadata.get("is_client_tool"):
+        state.mark_tool_used(ctx.conversation_id, ctx.agent_key, tool_name)
+        return
+
+    try:
+        catalog_version = int(metadata.get("catalog_version") or 0)
+    except (TypeError, ValueError):
+        return
+    state.mark_client_tool_used(
+        conversation_id=ctx.conversation_id,
+        agent_key=ctx.agent_key,
+        tool_name=tool_name,
+        device_id=metadata.get("device_id"),
+        session_id=metadata.get("session_id"),
+        user_id=metadata.get("user_id"),
+        catalog_version=catalog_version,
+        tool_instance_id=str(metadata.get("tool_instance_id") or ""),
+    )
 
 
 async def _refresh_tool_map_after_search(
@@ -2168,7 +2192,9 @@ async def execute_tool_calls(
             )
 
             # Update LRU timestamp for deferred tools on successful execution
-            _mark_tool_used_if_deferred(tool_name)
+            _mark_tool_used_if_deferred(
+                tool_name, tool_metadata=getattr(tool, "metadata", None)
+            )
 
             # If this was a tool-loading tool (like tool_search), refresh the
             # tool map to include newly loaded deferred tools. This allows

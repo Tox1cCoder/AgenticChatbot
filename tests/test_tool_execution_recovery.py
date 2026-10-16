@@ -371,7 +371,7 @@ async def test_execute_tool_calls_recovers_missing_client_tool_from_active_catal
     )
     monkeypatch.setattr(
         "app.ai.tool_execution._mark_tool_used_if_deferred",
-        lambda _tool_name: None,
+        lambda _tool_name, **_kwargs: None,
     )
 
     outputs, artifacts, images = await execute_tool_calls(
@@ -1649,3 +1649,86 @@ async def test_execute_tool_calls_offloads_off_the_event_loop_thread(monkeypatch
     assert offload_thread_ids[0] != caller_thread_id, (
         "offload ran on the event loop thread, blocking concurrent requests"
     )
+
+
+_LOADED_CLIENT_NAME = "client__files__read_file"
+
+
+class _IdentifiedClientTool:
+    name = _LOADED_CLIENT_NAME
+
+    def __init__(self, *, session_id="sess-1", instance_id="inst-1", fail=False):
+        self.fail = fail
+        self.metadata = {
+            "is_client_tool": True,
+            "client_runtime": True,
+            "device_id": "device-1",
+            "user_id": "user-1",
+            "session_id": session_id,
+            "catalog_version": 3,
+            "tool_instance_id": instance_id,
+        }
+
+    async def ainvoke(self, args):
+        if self.fail:
+            raise RuntimeError("client tool failed")
+        return "read"
+
+
+async def _run_loaded_client_tool(monkeypatch, tool):
+    from app.ai.client_tool_catalog import ClientToolReference
+    from app.ai.deferred_tool_state import _now, get_deferred_tool_state, reset_deferred_tool_state
+    from app.ai.tool_context import tool_execution_context
+
+    monkeypatch.setattr(settings, "mcp_tool_search_enabled", True)
+    reset_deferred_tool_state()
+    state = get_deferred_tool_state()
+    state.autoload_client_tools(
+        "conv-1",
+        "chat",
+        [ClientToolReference(_LOADED_CLIENT_NAME, "files", "device-1", "sess-1", 3, "inst-1")],
+        device_id="device-1",
+        session_id="sess-1",
+        user_id="user-1",
+    )
+    entry = state._client_tool_scopes[("conv-1", "chat", "device-1", "sess-1")].loaded[
+        _LOADED_CLIENT_NAME
+    ]
+    entry.last_used = _now() - 600.0
+
+    with tool_execution_context(
+        conversation_id="conv-1", user_id="user-1", agent_key="chat", device_id="device-1"
+    ):
+        await execute_tool_calls(
+            tool_calls=[{"id": "tool-1", "name": _LOADED_CLIENT_NAME, "args": {}}],
+            tool_map={_LOADED_CLIENT_NAME: tool},
+            device_id="device-1",
+            user_id="user-1",
+            conversation_id="conv-1",
+            agent=SimpleNamespace(agent_config_key="chat"),
+        )
+    reset_deferred_tool_state()
+    return _now() - entry.last_used
+
+
+@pytest.mark.asyncio
+async def test_a_successful_client_call_refreshes_its_loaded_entry(monkeypatch):
+    idle_seconds = await _run_loaded_client_tool(monkeypatch, _IdentifiedClientTool())
+
+    assert idle_seconds < 60
+
+
+@pytest.mark.asyncio
+async def test_a_failed_client_call_does_not_refresh_its_loaded_entry(monkeypatch):
+    idle_seconds = await _run_loaded_client_tool(monkeypatch, _IdentifiedClientTool(fail=True))
+
+    assert idle_seconds >= 600
+
+
+@pytest.mark.asyncio
+async def test_an_old_session_tool_does_not_refresh_the_new_entry(monkeypatch):
+    old_tool = _IdentifiedClientTool(session_id="sess-1", instance_id="inst-0")
+
+    idle_seconds = await _run_loaded_client_tool(monkeypatch, old_tool)
+
+    assert idle_seconds >= 600

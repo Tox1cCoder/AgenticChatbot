@@ -543,3 +543,167 @@ class TestMissingConversationId:
 
         assert restored == {"server_tools": 0, "client_tools": 0}
         assert state._conversation_tools == {}
+
+
+# ---------------------------------------------------------------------------
+# Client last-use tracking and truthful batch results
+# ---------------------------------------------------------------------------
+
+_CLIENT_SCOPE = (CONV, AGENT, "dev-a", "sess-a")
+
+
+def _load_clients(state, names, max_tools=8):
+    return state.autoload_client_tools(
+        CONV,
+        AGENT,
+        [_client_ref(name) for name in names],
+        device_id="dev-a",
+        session_id="sess-a",
+        user_id="user-a",
+        max_tools=max_tools,
+    )
+
+
+def _mark_client(state, name, **overrides):
+    identity = {
+        "conversation_id": CONV,
+        "agent_key": AGENT,
+        "tool_name": name,
+        "device_id": "dev-a",
+        "session_id": "sess-a",
+        "user_id": "user-a",
+        "catalog_version": 3,
+        "tool_instance_id": f"inst-{name}",
+    }
+    identity.update(overrides)
+    return state.mark_client_tool_used(**identity)
+
+
+def _client_names(state):
+    return sorted(
+        tool.tool_name
+        for tool in state.get_loaded_client_tools(
+            CONV, AGENT, device_id="dev-a", session_id="sess-a"
+        )
+    )
+
+
+class TestClientLastUse:
+    def test_use_at_minute_29_survives_minute_31_then_expires(self, monkeypatch):
+        monkeypatch.setattr(
+            "app.core.config.settings.mcp_tool_search_loaded_tools_ttl_minutes", 30
+        )
+        state = DeferredToolState()
+        _load_clients(state, ["client__a"])
+        _age_tools(state._client_tool_scopes[_CLIENT_SCOPE], minutes=29)
+
+        assert _mark_client(state, "client__a") is True
+
+        _age_tools(state._client_tool_scopes[_CLIENT_SCOPE], minutes=2)
+        assert _client_names(state) == ["client__a"]
+
+        _age_tools(state._client_tool_scopes[_CLIENT_SCOPE], minutes=31)
+        assert _client_names(state) == []
+
+    def test_touching_a_before_loading_c_evicts_b(self):
+        state = DeferredToolState()
+        _load_clients(state, ["client__a", "client__b"], max_tools=2)
+        scope = state._client_tool_scopes[_CLIENT_SCOPE]
+        scope.loaded["client__a"].last_used = _now() - 600.0
+        scope.loaded["client__b"].last_used = _now() - 300.0
+
+        assert _mark_client(state, "client__a") is True
+        _load_clients(state, ["client__c"], max_tools=2)
+
+        assert _client_names(state) == ["client__a", "client__c"]
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"user_id": "user-b"},
+            {"device_id": "dev-b"},
+            {"session_id": "sess-b"},
+            {"tool_instance_id": "inst-other"},
+            {"catalog_version": 4},
+            {"user_id": ""},
+        ],
+    )
+    def test_a_different_identity_cannot_touch_a_same_named_tool(self, monkeypatch, override):
+        monkeypatch.setattr(
+            "app.core.config.settings.mcp_tool_search_loaded_tools_ttl_minutes", 30
+        )
+        state = DeferredToolState()
+        _load_clients(state, ["client__a"])
+        _age_tools(state._client_tool_scopes[_CLIENT_SCOPE], minutes=29)
+
+        assert _mark_client(state, "client__a", **override) is False
+
+        _age_tools(state._client_tool_scopes[_CLIENT_SCOPE], minutes=31)
+        assert _client_names(state) == []
+
+
+class TestTruthfulBatches:
+    def test_autoload_reports_only_retained_references(self):
+        state = DeferredToolState()
+        refs = [ToolReference(name, "files") for name in ("a", "b", "c")]
+        returned = state.autoload("conv", "chat", refs, max_tools=2)
+        retained = state.get_loaded("conv", "chat")
+        assert {r.tool_name for r in returned} == {r.tool_name for r in retained}
+        assert len(returned) == 2
+
+    def test_client_autoload_reports_only_retained_references(self):
+        state = DeferredToolState()
+        returned = _load_clients(state, ["client__a", "client__b", "client__c"], max_tools=2)
+
+        assert sorted(ref.tool_name for ref in returned) == _client_names(state)
+        assert len(returned) == 2
+
+    def test_oversized_load_batch_changes_neither_pool(self):
+        state = DeferredToolState()
+        state.autoload(CONV, AGENT, [_server_ref("x")])
+        _load_clients(state, ["client__y"])
+
+        with pytest.raises(ValueError):
+            state.load_batch(
+                conversation_id=CONV,
+                agent_key=AGENT,
+                server_refs=[_server_ref(name) for name in ("a", "b", "c")],
+                client_refs=[_client_ref("client__q")],
+                device_id="dev-a",
+                session_id="sess-a",
+                user_id="user-a",
+                max_tools=2,
+            )
+        with pytest.raises(ValueError):
+            state.load_batch(
+                conversation_id=CONV,
+                agent_key=AGENT,
+                server_refs=[_server_ref("a")],
+                client_refs=[_client_ref(name) for name in ("client__p", "client__q", "client__r")],
+                device_id="dev-a",
+                session_id="sess-a",
+                user_id="user-a",
+                max_tools=2,
+            )
+
+        assert [ref.call_name for ref in state.get_loaded(CONV, AGENT)] == ["brave__x"]
+        assert _client_names(state) == ["client__y"]
+
+    def test_mixed_batch_fitting_each_origin_loads_both(self):
+        state = DeferredToolState()
+
+        servers, clients = state.load_batch(
+            conversation_id=CONV,
+            agent_key=AGENT,
+            server_refs=[_server_ref("a"), _server_ref("b"), _server_ref("a")],
+            client_refs=[_client_ref("client__p"), _client_ref("client__q")],
+            device_id="dev-a",
+            session_id="sess-a",
+            user_id="user-a",
+            max_tools=2,
+        )
+
+        assert sorted(ref.call_name for ref in servers) == ["brave__a", "brave__b"]
+        assert sorted(ref.tool_name for ref in clients) == ["client__p", "client__q"]
+        assert _client_names(state) == ["client__p", "client__q"]
+        assert _mark_client(state, "client__p") is True

@@ -34,9 +34,10 @@ names against the device's live tools anyway.
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from threading import Lock
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeVar
 from uuid import UUID
 
 from ..core.config import settings
@@ -47,6 +48,8 @@ if TYPE_CHECKING:
     from .client_tool_catalog import ClientToolReference
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 #: Identifies this process. Both the MCP tools generation and the client
 #: catalog version are process-local counters that restart at zero, so a
@@ -77,6 +80,18 @@ def _is_idle(since: float, ttl_minutes: int) -> bool:
     if ttl_minutes <= 0:
         return False
     return _idle_minutes(since) > ttl_minutes
+
+
+def _unique(items: list[_T], key: Callable[[_T], str]) -> list[_T]:
+    """``items`` without repeats of ``key``, keeping first occurrences in order."""
+    seen: set[str] = set()
+    unique: list[_T] = []
+    for item in items:
+        item_key = key(item)
+        if item_key not in seen:
+            seen.add(item_key)
+            unique.append(item)
+    return unique
 
 
 @dataclass
@@ -139,6 +154,8 @@ class LoadedClientTool:
             Session-scoped, so it is only comparable within one scope.
         tool_instance_id: Opaque capability identifier minted by the sidecar;
             rotates whenever the catalog changes.
+        user_id: User the load ran for; a use only refreshes a tool when the
+            executing user, device, session and instance all agree.
         loaded_at: When the tool was first loaded (diagnostics only).
         last_used: Drives LRU eviction and idle expiry, as for server tools.
     """
@@ -148,6 +165,7 @@ class LoadedClientTool:
     device_id: str
     catalog_version: int = 0
     tool_instance_id: str = ""
+    user_id: str = ""
     loaded_at: float = field(default_factory=_now)
     last_used: float = field(default_factory=_now)
 
@@ -208,6 +226,7 @@ class ClientToolScope(_ToolScope):
         catalog_version: int,
         max_tools: int,
         tool_instance_id: str = "",
+        user_id: str = "",
     ) -> LoadedClientTool | None:
         """Add or refresh a client tool, evicting the LRU entry when full."""
         self.touch_scope()
@@ -217,6 +236,7 @@ class ClientToolScope(_ToolScope):
             existing.device_id = device_id
             existing.catalog_version = catalog_version
             existing.tool_instance_id = tool_instance_id
+            existing.user_id = user_id
             existing.touch()
             return existing
 
@@ -237,6 +257,7 @@ class ClientToolScope(_ToolScope):
             device_id=device_id,
             catalog_version=catalog_version,
             tool_instance_id=tool_instance_id,
+            user_id=user_id,
         )
         self.loaded[tool_name] = loaded_tool
         return loaded_tool
@@ -588,27 +609,154 @@ class DeferredToolState:
 
         with self._lock:
             self._maybe_sweep_locked()
-
-            tool_set = self._conversation_tools.get(key)
-            if tool_set is None:
-                tool_set = ConversationToolSet()
-                self._conversation_tools[key] = tool_set
-                self._enforce_scope_cap_locked()
-
-            tool_set.cleanup(settings.mcp_tool_search_loaded_tools_ttl_minutes, generation)
-
-            for ref in references:
-                result = tool_set.add(
-                    tool_name=ref.tool_name,
-                    server_name=ref.server_name,
-                    generation=generation,
-                    max_tools=max_tools,
-                    call_name=getattr(ref, "call_name", None),
-                )
-                if result:
-                    loaded.append(ref)
+            loaded = self._add_server_refs_locked(key, references, max_tools, generation)
 
         return loaded
+
+    def _add_server_refs_locked(
+        self,
+        key: tuple[str, str],
+        references: list[ToolReference],
+        max_tools: int,
+        generation: int,
+    ) -> list[ToolReference]:
+        """Add server refs to their scope; return those still retained. Caller holds the lock.
+
+        A later ref in the same batch can evict an earlier one, so success is read
+        from the final state rather than from each ``add``.
+        """
+        tool_set = self._conversation_tools.get(key)
+        if tool_set is None:
+            tool_set = ConversationToolSet()
+            self._conversation_tools[key] = tool_set
+            self._enforce_scope_cap_locked()
+
+        tool_set.cleanup(settings.mcp_tool_search_loaded_tools_ttl_minutes, generation)
+        for ref in references:
+            tool_set.add(
+                tool_name=ref.tool_name,
+                server_name=ref.server_name,
+                generation=generation,
+                max_tools=max_tools,
+                call_name=getattr(ref, "call_name", None),
+            )
+
+        retained: list[ToolReference] = []
+        for ref in _unique(references, ToolReference.get_call_name):
+            entry = tool_set.loaded.get(ref.get_call_name())
+            if (
+                entry is not None
+                and entry.tool_name == ref.tool_name
+                and entry.server_name == ref.server_name
+            ):
+                retained.append(ref)
+        return retained
+
+    def _add_client_refs_locked(
+        self,
+        client_key: tuple[str, str, str, str],
+        references: list["ClientToolReference"],
+        *,
+        device_id: str,
+        user_id: str | None,
+        catalog_version: int,
+        max_tools: int,
+    ) -> list["ClientToolReference"]:
+        """Client counterpart of :meth:`_add_server_refs_locked`. Caller holds the lock."""
+        scope = self._client_tool_scopes.get(client_key)
+        if scope is None:
+            scope = ClientToolScope()
+            self._client_tool_scopes[client_key] = scope
+            self._enforce_scope_cap_locked()
+
+        scope.cleanup(settings.mcp_tool_search_loaded_tools_ttl_minutes, catalog_version)
+        for ref in references:
+            ref_catalog_version = getattr(ref, "catalog_version", None)
+            scope.add(
+                tool_name=ref.tool_name,
+                server_name=ref.server_name,
+                device_id=getattr(ref, "device_id", None) or device_id,
+                catalog_version=(
+                    int(ref_catalog_version) if ref_catalog_version is not None else catalog_version
+                ),
+                max_tools=max_tools,
+                tool_instance_id=getattr(ref, "tool_instance_id", ""),
+                user_id=user_id or "",
+            )
+
+        retained: list[ClientToolReference] = []
+        for ref in _unique(references, lambda item: item.tool_name):
+            entry = scope.loaded.get(ref.tool_name)
+            if entry is not None and entry.tool_instance_id == getattr(
+                ref, "tool_instance_id", ""
+            ):
+                retained.append(ref)
+        return retained
+
+    def load_batch(
+        self,
+        *,
+        conversation_id: str | None,
+        agent_key: str | None,
+        server_refs: list[ToolReference],
+        client_refs: list["ClientToolReference"],
+        device_id: str | None,
+        session_id: str | None,
+        user_id: str | None,
+        max_tools: int | None = None,
+    ) -> tuple[list[ToolReference], list["ClientToolReference"]]:
+        """Load one selection into both pools; return the refs each pool retained.
+
+        Raises:
+            ValueError: when either origin's distinct refs exceed its capacity.
+                Checked before either pool changes, so a rejected batch evicts
+                nothing.
+        """
+        if max_tools is None:
+            max_tools = settings.mcp_tool_search_max_loaded_tools_per_conversation
+
+        server_refs = _unique(server_refs, ToolReference.get_call_name)
+        client_refs = _unique(client_refs, lambda item: item.tool_name)
+        for origin, refs in (("server", server_refs), ("client", client_refs)):
+            if len(refs) > max_tools:
+                raise ValueError(
+                    f"Cannot load {len(refs)} {origin} tools at once: "
+                    f"the {origin} pool holds at most {max_tools}."
+                )
+
+        key = self._get_key(conversation_id, agent_key)
+        if key is None:
+            return [], []
+        client_key = (
+            self._get_client_key(conversation_id, agent_key, device_id, session_id)
+            if client_refs and device_id and session_id
+            else None
+        )
+        generation = get_mcp_tools_generation()
+        catalog_version = (
+            self._current_catalog_version(device_id, user_id) if client_key is not None else 0
+        )
+
+        with self._lock:
+            self._maybe_sweep_locked()
+            retained_server = (
+                self._add_server_refs_locked(key, server_refs, max_tools, generation)
+                if server_refs
+                else []
+            )
+            retained_client = (
+                self._add_client_refs_locked(
+                    client_key,
+                    client_refs,
+                    device_id=str(device_id),
+                    user_id=user_id,
+                    catalog_version=catalog_version,
+                    max_tools=max_tools,
+                )
+                if client_key is not None
+                else []
+            )
+        return retained_server, retained_client
 
     def autoload_client_tools(
         self,
@@ -653,34 +801,14 @@ class DeferredToolState:
 
         with self._lock:
             self._maybe_sweep_locked()
-
-            scope = self._client_tool_scopes.get(client_key)
-            if scope is None:
-                scope = ClientToolScope()
-                self._client_tool_scopes[client_key] = scope
-                self._enforce_scope_cap_locked()
-
-            scope.cleanup(
-                settings.mcp_tool_search_loaded_tools_ttl_minutes,
-                catalog_version,
+            loaded = self._add_client_refs_locked(
+                client_key,
+                references,
+                device_id=device_id,
+                user_id=user_id,
+                catalog_version=catalog_version,
+                max_tools=max_tools,
             )
-
-            for ref in references:
-                ref_catalog_version = getattr(ref, "catalog_version", None)
-                result = scope.add(
-                    tool_name=ref.tool_name,
-                    server_name=ref.server_name,
-                    device_id=getattr(ref, "device_id", None) or device_id,
-                    catalog_version=(
-                        int(ref_catalog_version)
-                        if ref_catalog_version is not None
-                        else catalog_version
-                    ),
-                    max_tools=max_tools,
-                    tool_instance_id=getattr(ref, "tool_instance_id", ""),
-                )
-                if result:
-                    loaded.append(ref)
 
         return loaded
 
@@ -805,6 +933,44 @@ class DeferredToolState:
             if not tool_set:
                 return False
             return tool_set.get(tool_name) is not None
+
+    def mark_client_tool_used(
+        self,
+        *,
+        conversation_id: str | None,
+        agent_key: str | None,
+        tool_name: str,
+        device_id: str | None,
+        session_id: str | None,
+        user_id: str | None,
+        catalog_version: int,
+        tool_instance_id: str,
+    ) -> bool:
+        """Reset a client tool's idle timer after the bound tool executes.
+
+        Every identity field of the executed tool must agree with the loaded
+        entry, so a tool from another user, device, session or catalog never
+        refreshes a same-named entry. Returns False when nothing was refreshed.
+        """
+        if not (user_id and device_id and session_id and tool_instance_id):
+            return False
+        client_key = self._get_client_key(conversation_id, agent_key, device_id, session_id)
+        if client_key is None:
+            return False
+
+        with self._lock:
+            scope = self._client_tool_scopes.get(client_key)
+            entry = scope.loaded.get(tool_name) if scope else None
+            if entry is None or (
+                entry.user_id,
+                entry.device_id,
+                entry.tool_instance_id,
+                entry.catalog_version,
+            ) != (str(user_id), str(device_id), tool_instance_id, int(catalog_version)):
+                return False
+            entry.touch()
+            scope.touch_scope()
+            return True
 
     def get_server_for_loaded_tool(
         self,

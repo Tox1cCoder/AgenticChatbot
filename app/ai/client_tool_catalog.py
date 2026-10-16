@@ -19,7 +19,11 @@ from typing import Any
 
 from app.services.client_device_service import ClientDeviceService, DeviceSession
 
-from .client_runtime_tools import _parse_tool_specs, exposed_names_by_qualified_id
+from .client_runtime_tools import (
+    _parse_tool_specs,
+    bound_tool_instance_id,
+    exposed_names_by_qualified_id,
+)
 from .mcp_tool_catalog import extract_arg_info
 from .text_normalization import tokenize_text
 from .tool_search_scoring import (
@@ -220,7 +224,12 @@ class ClientToolCatalog:
                 device_id=self._device_id,
                 session_id=self._session_id,
                 catalog_version=self._catalog_version,
-                tool_instance_id=spec.tool_instance_id,
+                tool_instance_id=bound_tool_instance_id(
+                    spec,
+                    device_id=self._device_id,
+                    session_id=session_id,
+                    catalog_version=version,
+                ),
                 args_schema=spec.input_schema,
                 source_tool_name=spec.name,
             )

@@ -185,6 +185,26 @@ def get_exposed_client_tool_name(
     return exposed_names_by_qualified_id(catalog).get(qualified_tool_id)
 
 
+def bound_tool_instance_id(
+    spec: ClientRuntimeToolSpec,
+    *,
+    device_id: str,
+    session_id: str,
+    catalog_version: int,
+) -> str:
+    """The capability id a runtime tool for ``spec`` carries.
+
+    The sidecar's own id when it sent one, otherwise one derived from the binding.
+    """
+    return spec.tool_instance_id or make_tool_instance_id(
+        device_id=device_id,
+        session_id=session_id,
+        qualified_tool_id=spec.qualified_tool_id,
+        catalog_version=catalog_version,
+        source_hash=spec.source_hash,
+    )
+
+
 # Model-facing guard errors. FR-2: mention only this chat session's client,
 # never device identifiers or the existence of other clients.
 _ERR_TOOL_NOT_THIS_SESSION = (
@@ -308,13 +328,11 @@ def _build_tool(
         f"(origin={spec.tool_origin}, qualified_id={spec.qualified_tool_id})"
     )
 
-    # Use pre-computed tool_instance_id from catalog, or compute it here
-    tool_instance_id = spec.tool_instance_id or make_tool_instance_id(
+    tool_instance_id = bound_tool_instance_id(
+        spec,
         device_id=bound_device_id,
         session_id=bound_session_id,
-        qualified_tool_id=spec.qualified_tool_id,
         catalog_version=bound_catalog_version,
-        source_hash=spec.source_hash,
     )
 
     return StructuredTool.from_function(

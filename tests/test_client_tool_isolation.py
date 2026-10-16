@@ -849,6 +849,12 @@ async def test_client_catalog_names_match_runtime_tool_names():
 
         assert catalog_names == runtime_names
         assert len(runtime_names) == 3
+        runtime_instances = {
+            tool.name: tool.metadata["tool_instance_id"] for tool in runtime_tools
+        }
+        assert {
+            tool.tool_name: tool.tool_instance_id for tool in catalog.list_all()
+        } == runtime_instances
         skill = catalog.get_tool("client__skill_take100__run_skill_command_2")
         assert skill is not None
         assert skill.qualified_tool_id == "skill::take100::run_skill_command"
