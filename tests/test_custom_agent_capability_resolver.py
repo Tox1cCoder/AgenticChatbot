@@ -175,3 +175,151 @@ def test_legacy_skill_ref_matches_current_client_ref_but_not_another_name():
 
     assert skill_refs_match(legacy, current) is True
     assert skill_refs_match(legacy, other) is False
+
+
+TAKE100_REF = {"source": "client", "lookup_name": "take100", "name": "take100"}
+TAKE100_COMMAND_ID = "skill::take100::run_skill_command"
+
+
+def _skill_command(**overrides):
+    value = {
+        "tool_origin": "client_skill",
+        "is_client_tool": True,
+        "device_id": "device-b",
+        "session_id": "session-b",
+        "catalog_version": 4,
+        "tool_instance_id": "command-b",
+        "server_name": "skill_take100",
+        "qualified_tool_id": TAKE100_COMMAND_ID,
+        "tool_name": "run_skill_command",
+    }
+    value.update(overrides)
+    return value
+
+
+def _resolve_skills(*, selected_skills, live_tools, live_skills, selected_tools=()):
+    return resolve_custom_agent_capabilities(
+        selected_tool_refs=list(selected_tools),
+        selected_skill_refs=list(selected_skills),
+        live_tool_refs=list(live_tools),
+        live_skill_refs=list(live_skills),
+        request_device_id="device-b",
+        device_available=True,
+    )
+
+
+def test_selected_skill_resolves_its_current_command_instance():
+    result = _resolve_skills(
+        selected_skills=[TAKE100_REF],
+        live_tools=[_skill_command()],
+        live_skills=[TAKE100_REF],
+    )
+
+    assert result.status == "ready"
+    [ref] = result.resolved_client_tool_refs
+    assert ref["type"] == "client"
+    assert ref["qualified_tool_id"] == TAKE100_COMMAND_ID
+    assert (ref["session_id"], ref["tool_instance_id"]) == ("session-b", "command-b")
+
+
+def test_command_ref_follows_session_and_instance_rotation():
+    rotated = _skill_command(session_id="session-c", catalog_version=9, tool_instance_id="cmd-c")
+
+    result = _resolve_skills(
+        selected_skills=[TAKE100_REF], live_tools=[rotated], live_skills=[TAKE100_REF]
+    )
+
+    [ref] = result.resolved_client_tool_refs
+    assert (ref["session_id"], ref["catalog_version"], ref["tool_instance_id"]) == (
+        "session-c",
+        9,
+        "cmd-c",
+    )
+
+
+def test_command_id_derives_from_the_live_skill_name():
+    selected = {"source": "client", "lookup_name": "legacy-lookup", "name": "take100"}
+    live = {"source": "client", "lookup_name": "take100", "name": "take100"}
+
+    result = _resolve_skills(
+        selected_skills=[selected], live_tools=[_skill_command()], live_skills=[live]
+    )
+
+    assert [ref["qualified_tool_id"] for ref in result.resolved_client_tool_refs] == [
+        TAKE100_COMMAND_ID
+    ]
+
+
+def test_a_skill_without_a_command_resolves_no_ref_and_stays_ready():
+    result = _resolve_skills(
+        selected_skills=[TAKE100_REF], live_tools=[], live_skills=[TAKE100_REF]
+    )
+
+    assert result.resolved_client_tool_refs == []
+    assert result.status == "ready"
+    assert result.missing_tools == []
+
+
+def test_a_disabled_or_absent_skill_authorizes_no_command():
+    result = _resolve_skills(
+        selected_skills=[TAKE100_REF], live_tools=[_skill_command()], live_skills=[]
+    )
+
+    assert result.resolved_client_tool_refs == []
+    assert result.missing_skills == [{"lookup_name": "take100", "name": "take100"}]
+
+
+def test_a_same_named_mcp_tool_is_not_taken_for_the_skill_command():
+    collision = _skill_command(
+        tool_origin="client_mcp", qualified_tool_id="mcp::collision", tool_instance_id="mcp-x"
+    )
+    fake_origin = _skill_command(tool_origin="client_mcp", tool_instance_id="mcp-y")
+
+    result = _resolve_skills(
+        selected_skills=[TAKE100_REF],
+        live_tools=[collision, fake_origin, _skill_command()],
+        live_skills=[TAKE100_REF],
+    )
+
+    assert [ref["tool_instance_id"] for ref in result.resolved_client_tool_refs] == ["command-b"]
+
+
+def test_a_command_on_another_device_is_not_authorized():
+    result = _resolve_skills(
+        selected_skills=[TAKE100_REF],
+        live_tools=[_skill_command(device_id="device-c")],
+        live_skills=[TAKE100_REF],
+    )
+
+    assert result.resolved_client_tool_refs == []
+
+
+def test_unselected_skill_commands_are_not_authorized():
+    other = _skill_command(
+        server_name="skill_other",
+        qualified_tool_id="skill::other::run_skill_command",
+        tool_instance_id="other-b",
+    )
+    other_skill = {"source": "client", "lookup_name": "other", "name": "other"}
+
+    result = _resolve_skills(
+        selected_skills=[TAKE100_REF],
+        live_tools=[other, _skill_command()],
+        live_skills=[TAKE100_REF, other_skill],
+    )
+
+    assert [ref["tool_instance_id"] for ref in result.resolved_client_tool_refs] == ["command-b"]
+
+
+def test_repeated_selections_resolve_one_command_ref():
+    legacy = {"source": "server", "lookup_name": "take100", "name": "take100"}
+    explicit = {**_skill_command(session_id="old", tool_instance_id="old"), "type": "client"}
+
+    result = _resolve_skills(
+        selected_skills=[TAKE100_REF, legacy],
+        selected_tools=[explicit],
+        live_tools=[_skill_command()],
+        live_skills=[TAKE100_REF],
+    )
+
+    assert [ref["tool_instance_id"] for ref in result.resolved_client_tool_refs] == ["command-b"]
