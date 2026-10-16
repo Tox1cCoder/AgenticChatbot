@@ -635,6 +635,11 @@ class McpToolCatalog:
     def tool_count(self) -> int:
         return len(self._tools)
 
+    @property
+    def generation(self) -> int:
+        """MCP tools generation the current descriptors were built from."""
+        return self._cached_generation
+
 
 _catalog_instance: McpToolCatalog | None = None
 

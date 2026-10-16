@@ -20,6 +20,11 @@ from ..core.config import settings
 from .deferred_tool_state import get_deferred_tool_state
 from .mcp_integration import MCPManager
 from .tool_search_tool import create_tool_search_tool
+from .tool_selection import (  # noqa: F401 - re-exported for existing importers
+    RAW_WEB_TOOL_NAMES,
+    find_server_runtime_tool,
+    ordinary_excluded_tool_names,
+)
 
 
 def _tool_with_call_name(tool: BaseTool, call_name: str | None) -> BaseTool:
@@ -78,39 +83,6 @@ _WIDGET_PINNED_SPECS = (
 # ``normalize_web_search`` anchors the query in Python, so the round trip only
 # cost a turn.
 _SEARCH_AGENT_PINNED_SPECS: tuple[str, ...] = ()
-
-#: Providers the product web tools own end to end. ``web_search``, ``web_open``
-#: carry the turn budget, date anchoring, evidence bounds, and validated image
-#: preparation;
-#: a model that can reach the raw tool bypasses all of them. Unqualified names on
-#: purpose — ``excluded_tool_names`` compares bare tool names, so a
-#: ``server::tool`` spec here would match nothing.
-RAW_WEB_TOOL_NAMES = frozenset(
-    {
-        "tavily_search",
-        "tavily_extract",
-        "brave_image_search",
-    }
-)
-
-
-def ordinary_excluded_tool_names(
-    excluded_tool_names: set[str] | frozenset[str] | None = None,
-    *,
-    allow_raw_web_tools: bool = False,
-) -> set[str]:
-    """Merge the raw-provider denylist into a caller's exclusions.
-
-    ``allow_raw_web_tools`` is the authorized diagnostic opt-in. It is a
-    server-side keyword rather than a request field on purpose: nothing a model
-    or a client sends can set it.
-    """
-
-    excluded = set(excluded_tool_names or ())
-    if not allow_raw_web_tools:
-        excluded |= RAW_WEB_TOOL_NAMES
-    return excluded
-
 
 def _get_required_pinned_specs(agent_key: str | None) -> list[str]:
     """System-required pins for an agent.
@@ -237,23 +209,7 @@ def get_deferred_tools_for_binding(
     for loaded in loaded_tools:
         tool = None
 
-        # PRIMARY: Use MCP manager's _tool_index which contains ALL tools
-        # This is critical - it gives us access to tools that may have been
-        # filtered out of the agent's initial tool list
-        if hasattr(mcp_manager, "_tool_index"):
-            candidates = mcp_manager._tool_index.get(loaded.tool_name, [])
-            for t in candidates:
-                if mcp_manager.get_server_for_tool(t) == loaded.server_name:
-                    tool = t
-                    break
-
-        # SECONDARY: Check _server_tools directly (another way to access full tool set)
-        if tool is None and hasattr(mcp_manager, "_server_tools"):
-            server_tools = mcp_manager._server_tools.get(loaded.server_name, [])
-            for t in server_tools:
-                if t.name == loaded.tool_name:
-                    tool = t
-                    break
+        tool = find_server_runtime_tool(mcp_manager, loaded.tool_name, loaded.server_name)
 
         # TERTIARY: Fall back to all_tools if above methods fail
         # Note: This may miss tools that were filtered from all_tools
