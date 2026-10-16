@@ -12,6 +12,7 @@ small summary upfront, full content on demand.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 from typing import Any
@@ -19,6 +20,7 @@ from typing import Any
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
+from app.core.config import settings
 from app.services.client_device_service import ClientDeviceService
 
 from .client_runtime_errors import client_runtime_error_from_response
@@ -33,6 +35,13 @@ from .skill_resolver import (
     resolve_skill_reference as resolve_runtime_skill_reference,
 )
 from .tool_context import get_tool_context
+from .tool_selection import (
+    REASON_CLIENT_CHANGED,
+    ToolLoadingPolicy,
+    acquire_tool_catalog_snapshot,
+    load_selection,
+    resolve_selection,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +99,7 @@ def create_activate_skill_tool(
     user_id: str | None,
     device_id: str | None,
     allowed_skill_refs: list[dict[str, Any]] | None = None,
+    loading_policy: ToolLoadingPolicy | None = None,
 ):
     """
     Create the ``activate_skill`` tool that the LLM can call to load
@@ -101,7 +111,11 @@ def create_activate_skill_tool(
 
     When ``allowed_skill_refs`` is provided (custom agents), only skills in
     that allowlist can be resolved and activated; any other name is rejected.
+    A successful activation loads the skill's command tool through the shared
+    deferred loader under ``loading_policy`` — the same policy the agent's
+    ``tool_search`` uses — so the command is callable without a search.
     """
+    policy = loading_policy or ToolLoadingPolicy()
 
     session = get_bound_device_session(user_id=user_id, device_id=device_id)
     bound_user_id = str(session.user_id) if session is not None else str(user_id or "")
@@ -131,6 +145,16 @@ def create_activate_skill_tool(
             return binding
         resolved_skill, session, expected_session_id = binding
 
+        # Captured before dispatch: a reconnect while the skill activates must
+        # not let the old command name be read from the new session.
+        qualified_id = f"skill::{resolved_skill.name}::run_skill_command"
+        command = _CommandBinding(
+            exposed_name=get_exposed_client_tool_name(session.tool_catalog or {}, qualified_id),
+            qualified_id=qualified_id,
+            session_id=session.session_id,
+            catalog_version=getattr(session, "tool_catalog_version", None),
+        )
+
         content = await _dispatch_skill_call(
             user_id=bound_user_id,
             device_id=bound_device_id,
@@ -139,20 +163,15 @@ def create_activate_skill_tool(
             arguments={"skill_name": resolved_skill.name},
             bound_session_id=expected_session_id,
         )
-
-        qualified_id = f"skill::{resolved_skill.name}::run_skill_command"
-        exposed_name = get_exposed_client_tool_name(
-            session.tool_catalog or {},
-            qualified_id,
+        if not command.exposed_name:
+            return content
+        guidance = await _load_command(
+            command,
+            policy=policy,
+            user_id=bound_user_id,
+            device_id=bound_device_id,
         )
-        if exposed_name:
-            content += (
-                "\n\n── Exact command tool binding ──\n"
-                f"The exact model-callable tool is `{exposed_name}`. "
-                "Call this tool with an argv array; do not call the internal "
-                f"qualified id `{qualified_id}` directly."
-            )
-        return content
+        return f"{content}\n\n── Command tool ──\n{guidance}"
 
     activate_skill.metadata = {
         "tool_origin": "client_skill",
@@ -160,6 +179,76 @@ def create_activate_skill_tool(
         "source_tool_name": "activate_skill",
     }
     return activate_skill
+
+
+@dataclasses.dataclass(frozen=True)
+class _CommandBinding:
+    """A skill's command tool as the activation's own session named it."""
+
+    exposed_name: str | None
+    qualified_id: str
+    session_id: str
+    catalog_version: int | None
+
+
+def _argv_guidance(command: _CommandBinding) -> str:
+    return (
+        "Call it with an argv array; do not call the internal qualified id "
+        f"`{command.qualified_id}` directly."
+    )
+
+
+async def _load_command(
+    command: _CommandBinding,
+    *,
+    policy: ToolLoadingPolicy,
+    user_id: str,
+    device_id: str,
+) -> str:
+    """Load the activated skill's command; return what the model may now rely on.
+
+    Claims a load only when the shared loader confirms it. A command that moved
+    to a new session or catalog gets refresh guidance instead of a stale name.
+    """
+    name = command.exposed_name
+    if not settings.mcp_tool_search_enabled:
+        return f"The command tool `{name}` is available. {_argv_guidance(command)}"
+
+    ctx = get_tool_context()
+    ctx = dataclasses.replace(
+        ctx, user_id=ctx.user_id or user_id or None, device_id=ctx.device_id or device_id or None
+    )
+    snapshot = await acquire_tool_catalog_snapshot(ctx=ctx, policy=policy)
+    if (snapshot.client_session_id, snapshot.client_catalog_version) != (
+        command.session_id,
+        command.catalog_version,
+    ):
+        return _REFRESH_GUIDANCE
+
+    selection = resolve_selection([name], snapshot=snapshot, policy=policy)
+    if not selection.results:
+        return (
+            f"The skill's command tool `{name}` is not available in this context, so "
+            "its commands cannot be run here."
+        )
+    try:
+        loaded = await load_selection(selection, snapshot=snapshot, ctx=ctx, policy=policy)
+    except ValueError as exc:
+        return f"The command tool `{name}` could not be loaded: {exc}"
+    if name in loaded:
+        return f"The command tool {name} is loaded for this session. {_argv_guidance(command)}"
+    if selection.results[0].get("unavailable_reason") == REASON_CLIENT_CHANGED:
+        return _REFRESH_GUIDANCE
+    return (
+        f"The command tool `{name}` could not be loaded for this request, so it "
+        "cannot be called in this turn."
+    )
+
+
+_REFRESH_GUIDANCE = (
+    "The device's tools changed while the skill was activating, so its command tool "
+    "needs refreshing. Ask the user to resend the request to use the refreshed tools."
+)
 
 
 def create_read_skill_resource_tool(

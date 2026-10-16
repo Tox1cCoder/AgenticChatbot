@@ -26,6 +26,7 @@ from .client_runtime_tools import (
     get_client_tool_device_id,
     is_client_tool,
 )
+from .mcp_tool_catalog import TOOL_ORIGIN_SERVER_MCP
 from .tool_error_policy import (
     ToolErrorKind,
     ToolErrorSummary,
@@ -53,7 +54,7 @@ logger = logging.getLogger(__name__)
 SERVER_ONLY_WEB_TOOL_NAMES = frozenset({"web_search", "web_open"})
 
 # Tool names that may load additional tools dynamically
-TOOL_LOADING_TOOLS = {"tool_search"}
+TOOL_LOADING_TOOLS = {"tool_search", "activate_skill"}
 _RETRY_COMPATIBILITY_ALLOWLIST = frozenset({("internal", "internal::tool_search")})
 #: Widget tools whose result carries a full widget record, and so can be
 #: offered back to the model as a placeable mount. A read counts: without
@@ -806,6 +807,29 @@ def _mark_tool_used_if_deferred(
     )
 
 
+def _is_server_mcp_tool(tool: Any) -> bool:
+    metadata = getattr(tool, "metadata", None) or {}
+    return metadata.get("tool_origin") == TOOL_ORIGIN_SERVER_MCP
+
+
+def _bind_external_tool(tool_map: dict[str, Any], tool: Any) -> None:
+    """Bind a refreshed external tool, replacing a stale entry of the same name.
+
+    A refresh after a reconnect must offer the current tool object, not the one
+    bound to the old session. An internal tool already in the map belongs to
+    this invocation and is never replaced.
+    """
+    name = getattr(tool, "name", None)
+    if not name:
+        return
+    existing = tool_map.get(name)
+    if existing is not None and not (is_client_tool(existing) or _is_server_mcp_tool(existing)):
+        return
+    if existing is not tool:
+        tool_map[name] = tool
+        logger.debug("Bound refreshed tool '%s' into the execution map", name)
+
+
 async def _refresh_tool_map_after_search(
     tool_map: dict[str, Any],
     agent: Any | None,
@@ -869,9 +893,8 @@ async def _refresh_tool_map_after_search(
                 refreshed_tools = agent._get_tools_for_binding(conversation_id)
 
             for tool in refreshed_tools:
-                tool_name = getattr(tool, "name", None)
-                if tool_name and tool_name not in tool_map:
-                    tool_map[tool_name] = tool
+                if is_client_tool(tool) or _is_server_mcp_tool(tool):
+                    _bind_external_tool(tool_map, tool)
             return
 
         # Get all MCP tools from the manager
@@ -886,15 +909,8 @@ async def _refresh_tool_map_after_search(
                 all_tools=all_mcp_tools,
             )
 
-            # Add any new deferred tools to the map
             for tool in deferred_tools:
-                tool_name = getattr(tool, "name", None)
-                if tool_name and tool_name not in tool_map:
-                    tool_map[tool_name] = tool
-                    logger.debug(
-                        "Added newly loaded deferred tool '%s' to tool map",
-                        tool_name,
-                    )
+                _bind_external_tool(tool_map, tool)
 
         # Also refresh client tools (they may have been loaded via tool_search)
         state = get_deferred_tool_state()
@@ -911,20 +927,10 @@ async def _refresh_tool_map_after_search(
         )
 
         if loaded_client_tools and device_id:
-            # Get fresh client tools and add any that match loaded references
-            client_tools = get_client_runtime_tools(user_id=user_id, device_id=device_id)
-            for client_tool in client_tools:
-                tool_name = getattr(client_tool, "name", None)
-                if tool_name and tool_name not in tool_map:
-                    # Check if this tool was loaded by tool_search
-                    for loaded in loaded_client_tools:
-                        if loaded.tool_name == tool_name:
-                            tool_map[tool_name] = client_tool
-                            logger.debug(
-                                "Added newly loaded client tool '%s' to tool map",
-                                tool_name,
-                            )
-                            break
+            loaded_names = {loaded.tool_name for loaded in loaded_client_tools}
+            for client_tool in get_client_runtime_tools(user_id=user_id, device_id=device_id):
+                if getattr(client_tool, "name", None) in loaded_names:
+                    _bind_external_tool(tool_map, client_tool)
     except Exception as e:
         # Don't fail the entire tool execution if refresh fails
         logger.warning("Failed to refresh tool map after tool_search: %s", e)

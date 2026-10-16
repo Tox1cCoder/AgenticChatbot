@@ -78,6 +78,7 @@ from ..token_instrumentation import (
 from ..tool_execution import _WIDGET_SESSION_BOUND_TOOLS, _bind_widget_session_args
 from ..tool_result_read_tool import create_read_tool_result_tool
 from ..tool_scope import ToolScope, resolve_tool_scope
+from ..tool_selection import loading_policy
 from ..user_memory_tools import create_user_memory_tools
 from ..utils import (
     coerce_response_text,
@@ -546,8 +547,14 @@ class BaseAgent(ABC):
         no way to do so if the reader is absent.
         """
         if get_available_skill_summaries(user_id=user_id, device_id=device_id):
+            # The agent's configured allowlist, with the same meaning tool_search
+            # gives it: an empty configuration is unrestricted.
+            allowlist = self._get_allowlist() or None
+            policy = loading_policy(server_allowlist=allowlist, client_allowlist=allowlist)
             return [
-                create_activate_skill_tool(user_id=user_id, device_id=device_id),
+                create_activate_skill_tool(
+                    user_id=user_id, device_id=device_id, loading_policy=policy
+                ),
                 create_read_skill_resource_tool(user_id=user_id, device_id=device_id),
             ]
         return []

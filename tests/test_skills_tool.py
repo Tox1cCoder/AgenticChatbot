@@ -142,13 +142,17 @@ async def test_activation_appends_exact_model_callable_skill_tool_name(monkeypat
         return {"success": True, "result": "skill body"}
 
     monkeypatch.setattr(skills_tool.ClientDeviceService, "dispatch_tool_call", _dispatch)
+    # Without deferred loading every client tool is already bound, so activation
+    # only names the exact callable command.
+    monkeypatch.setattr(settings, "mcp_tool_search_enabled", False)
     tool = skills_tool.create_activate_skill_tool(user_id="user-1", device_id=device_id)
 
     result = await tool.ainvoke({"skill_name": "client-skill"})
 
     assert "skill body" in result
-    assert "client__skill_client_skill__run_skill_command_2" in result
-    assert "exact model-callable tool" in result.lower()
+    assert "The command tool `client__skill_client_skill__run_skill_command_2` is available" in (
+        result
+    )
     assert dispatches[0]["execution_timeout_seconds"] == settings.client_runtime_ws_timeout_seconds
     assert dispatches[0]["response_timeout_seconds"] == settings.client_runtime_ws_timeout_seconds
 
@@ -282,3 +286,367 @@ async def test_client_skill_activation_dispatch_is_not_rejected_by_mcp_tool_cata
     assert dispatched[0][1].qualified_tool_id == "client_skill::activate"
     assert dispatched[0][1].timeout_seconds == 4.0
     assert dispatched[0][2] == 5.0
+
+
+# ---------------------------------------------------------------------------
+# Activation loads the skill's command through the shared loader
+# ---------------------------------------------------------------------------
+
+TAKE100_COMMAND = "client__skill_take100__run_skill_command_2"
+TAKE100_TOOLS = [
+    {
+        "name": "run_skill_command",
+        "origin": "mcp",
+        "server_name": "skill_take100",
+        "qualified_id": "mcp::collision",
+    },
+    {
+        "name": "run_skill_command",
+        "origin": "skill",
+        "server_name": "skill_take100",
+        "qualified_id": "skill::take100::run_skill_command",
+        "description": "Run a take100 command",
+        "input_schema": {
+            "type": "object",
+            "properties": {"argv": {"type": "array", "items": {"type": "string"}}},
+            "required": ["argv"],
+        },
+        "mutation": True,
+    },
+]
+
+
+@pytest.fixture
+def skill_device(monkeypatch):
+    from app.ai.client_runtime_tools import _CLIENT_TOOL_CACHE
+    from app.ai.client_tool_catalog import reset_all_client_catalogs
+    from app.ai.deferred_tool_state import reset_deferred_tool_state
+
+    def _reset():
+        reset_client_runtime_store()
+        _CLIENT_TOOL_CACHE.clear()
+        reset_all_client_catalogs()
+        reset_deferred_tool_state()
+
+    _reset()
+    store = InMemoryClientRuntimeStore()
+    runtime_store_module._store = store
+    monkeypatch.setattr(settings, "enable_client_runtime_bridge", True)
+    monkeypatch.setattr(settings, "mcp_tool_search_enabled", True)
+    user_id, device_id = uuid4(), uuid4()
+
+    async def connect(session_id="session-1", version=1, tools=None):
+        await store.put_session(
+            DeviceSessionRecord(
+                device_id=device_id,
+                session_id=session_id,
+                user_id=user_id,
+                tool_catalog={"tools": TAKE100_TOOLS if tools is None else tools},
+                skill_catalog={"skills": [{"name": "take100", "description": "d"}]},
+                tool_catalog_version=version,
+                skill_catalog_version=1,
+            )
+        )
+        _CLIENT_TOOL_CACHE.clear()
+
+    dispatched = []
+
+    async def dispatch(**kwargs):
+        dispatched.append(kwargs)
+        return {"success": True, "result": "take100 instructions"}
+
+    monkeypatch.setattr(ClientDeviceService, "dispatch_tool_call", dispatch)
+    world = SimpleNamespace(
+        user_id=str(user_id),
+        device_id=str(device_id),
+        connect=connect,
+        dispatched=dispatched,
+        on_dispatch=None,
+    )
+
+    async def dispatch_with_hook(**kwargs):
+        if world.on_dispatch is not None:
+            await world.on_dispatch()
+        return await dispatch(**kwargs)
+
+    monkeypatch.setattr(ClientDeviceService, "dispatch_tool_call", dispatch_with_hook)
+    yield world
+    _reset()
+
+
+def _execution_context(world, *, conversation_id="conv-1", agent_key="chat"):
+    from app.ai.tool_context import tool_execution_context
+
+    return tool_execution_context(
+        conversation_id=conversation_id,
+        user_id=world.user_id,
+        agent_key=agent_key,
+        device_id=world.device_id,
+    )
+
+
+async def _activate(world, *, policy=None, **context):
+    tool = skills_tool.create_activate_skill_tool(
+        user_id=world.user_id, device_id=world.device_id, loading_policy=policy
+    )
+    with _execution_context(world, **context):
+        return await tool.ainvoke({"skill_name": "take100"})
+
+
+def _loaded_client_names(world, agent_key="chat", session_id="session-1"):
+    from app.ai.deferred_tool_state import get_deferred_tool_state
+
+    return [
+        tool.tool_name
+        for tool in get_deferred_tool_state().get_loaded_client_tools(
+            "conv-1", agent_key, device_id=world.device_id, session_id=session_id
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_activation_loads_the_collision_suffixed_command(skill_device):
+    await skill_device.connect()
+
+    result = await _activate(skill_device)
+
+    assert result.startswith("take100 instructions")
+    assert f"The command tool {TAKE100_COMMAND} is loaded for this session." in result
+    assert "argv" in result
+    assert _loaded_client_names(skill_device) == [TAKE100_COMMAND]
+
+
+@pytest.mark.asyncio
+async def test_activation_and_command_in_one_batch_run_without_search(skill_device):
+    from app.ai.tool_execution import execute_tool_calls
+
+    await skill_device.connect()
+    activate = skills_tool.create_activate_skill_tool(
+        user_id=skill_device.user_id, device_id=skill_device.device_id
+    )
+    with _execution_context(skill_device):
+        outputs, artifacts, _ = await execute_tool_calls(
+            tool_calls=[
+                {"id": "call-1", "name": "activate_skill", "args": {"skill_name": "take100"}},
+                {"id": "call-2", "name": TAKE100_COMMAND, "args": {"argv": ["ot", "--month"]}},
+            ],
+            tool_map={"activate_skill": activate},
+            device_id=skill_device.device_id,
+            user_id=skill_device.user_id,
+            conversation_id="conv-1",
+            agent=SimpleNamespace(agent_config_key="chat"),
+        )
+
+    assert [artifact["status"] for artifact in artifacts] == ["success", "success"]
+    assert skill_device.dispatched[-1]["qualified_tool_id"] == "skill::take100::run_skill_command"
+
+
+@pytest.mark.asyncio
+async def test_a_reconnect_during_activation_asks_for_a_refresh(skill_device):
+    await skill_device.connect()
+    skill_device.on_dispatch = lambda: skill_device.connect(session_id="session-2")
+
+    result = await _activate(skill_device)
+
+    assert "is loaded" not in result
+    assert "refresh" in result.lower()
+    assert "tool_search(select" not in result
+    assert _loaded_client_names(skill_device, session_id="session-2") == []
+
+
+@pytest.mark.asyncio
+async def test_a_catalog_republish_during_activation_asks_for_a_refresh(skill_device):
+    await skill_device.connect()
+    skill_device.on_dispatch = lambda: skill_device.connect(version=2)
+
+    result = await _activate(skill_device)
+
+    assert "is loaded" not in result
+    assert "refresh" in result.lower()
+    assert _loaded_client_names(skill_device) == []
+
+
+@pytest.mark.asyncio
+async def test_activation_without_a_conversation_does_not_claim_a_load(skill_device):
+    await skill_device.connect()
+
+    result = await _activate(skill_device, conversation_id=None)
+
+    assert "is loaded" not in result
+    assert TAKE100_COMMAND in result
+    assert _loaded_client_names(skill_device) == []
+
+
+@pytest.mark.asyncio
+async def test_a_skill_without_a_command_gets_no_command_paragraph(skill_device):
+    await skill_device.connect(tools=[TAKE100_TOOLS[0]])
+
+    result = await _activate(skill_device)
+
+    assert result == "take100 instructions"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_activation_loads_nothing(skill_device, monkeypatch):
+    from app.ai.client_runtime_errors import ClientRuntimeToolError
+
+    await skill_device.connect()
+
+    async def _fail(**_kwargs):
+        return {"success": False, "error": "skill crashed"}
+
+    monkeypatch.setattr(ClientDeviceService, "dispatch_tool_call", _fail)
+
+    with pytest.raises(ClientRuntimeToolError):
+        await _activate(skill_device)
+    assert _loaded_client_names(skill_device) == []
+
+
+@pytest.mark.asyncio
+async def test_a_command_outside_the_policy_is_reported_unavailable(skill_device):
+    from app.ai.tool_selection import ToolLoadingPolicy
+
+    await skill_device.connect()
+
+    result = await _activate(skill_device, policy=ToolLoadingPolicy(client_allowlist=()))
+
+    assert "is loaded" not in result
+    assert "not available" in result
+    assert "tool_search(select" not in result
+    assert _loaded_client_names(skill_device) == []
+
+
+@pytest.mark.asyncio
+async def test_a_loaded_mutating_command_still_requires_approval(skill_device):
+    from app.ai.hitl_config import any_call_requires_approval
+    from app.ai.tool_execution import _refresh_tool_map_after_search
+
+    await skill_device.connect()
+    await _activate(skill_device)
+    tool_map: dict = {}
+    await _refresh_tool_map_after_search(
+        tool_map=tool_map,
+        agent=SimpleNamespace(agent_config_key="chat"),
+        conversation_id="conv-1",
+        user_id=skill_device.user_id,
+        device_id=skill_device.device_id,
+    )
+    policy = {
+        "master_enabled": True,
+        "client_rules": {
+            "client_mcp": {"servers": {}, "tools": {}},
+            "client_skill": {"servers": {}, "tools": {}},
+        },
+        "global_tools": [],
+    }
+    calls = [{"name": TAKE100_COMMAND, "args": {"argv": ["ot"]}, "id": "call-1"}]
+
+    assert TAKE100_COMMAND in tool_map
+    assert any_call_requires_approval(calls, policy=policy, tool_map=tool_map)
+
+
+@pytest.mark.asyncio
+async def test_refresh_replaces_a_stale_entry_for_the_same_name(skill_device):
+    from app.ai.tool_execution import _refresh_tool_map_after_search
+
+    await skill_device.connect()
+    await _activate(skill_device)
+    stale = SimpleNamespace(
+        name=TAKE100_COMMAND,
+        metadata={"is_client_tool": True, "session_id": "session-0", "tool_instance_id": "old"},
+    )
+    tool_map = {TAKE100_COMMAND: stale}
+
+    await _refresh_tool_map_after_search(
+        tool_map=tool_map,
+        agent=SimpleNamespace(agent_config_key="chat"),
+        conversation_id="conv-1",
+        user_id=skill_device.user_id,
+        device_id=skill_device.device_id,
+    )
+
+    assert tool_map[TAKE100_COMMAND] is not stale
+    assert tool_map[TAKE100_COMMAND].metadata["session_id"] == "session-1"
+
+
+def _skill_only_custom_agent():
+    from app.ai.agents.custom_agent import CustomAgent
+    from app.ai.custom_agent_runtime import build_custom_agent_runtime_spec
+
+    cid = uuid4()
+    spec = build_custom_agent_runtime_spec(
+        {
+            "id": str(cid),
+            "runtime_agent_id": f"custom_agent:{cid}",
+            "name": "Timesheet",
+            "skill_refs": [{"source": "client", "lookup_name": "take100", "name": "take100"}],
+        },
+        allowed_handoff_targets=["chat"],
+    )
+    return CustomAgent(spec)
+
+
+@pytest.mark.asyncio
+async def test_a_skill_only_custom_agent_binds_the_command_it_activated(skill_device):
+    await skill_device.connect()
+    agent = _skill_only_custom_agent()
+    agent.tools = []
+    activate = next(
+        tool
+        for tool in agent._get_tools_for_binding(
+            conversation_id="conv-1", user_id=skill_device.user_id, device_id=skill_device.device_id
+        )
+        if tool.name == "activate_skill"
+    )
+
+    with _execution_context(skill_device, agent_key=agent.tool_state_key):
+        result = await activate.ainvoke({"skill_name": "take100"})
+    bound = agent._get_tools_for_binding(
+        conversation_id="conv-1", user_id=skill_device.user_id, device_id=skill_device.device_id
+    )
+
+    assert f"The command tool {TAKE100_COMMAND} is loaded for this session." in result
+    assert TAKE100_COMMAND in {tool.name for tool in bound}
+    assert "client__skill_take100__run_skill_command" not in {tool.name for tool in bound}
+
+
+@pytest.mark.asyncio
+async def test_custom_agent_refresh_keeps_invocation_exclusions(skill_device):
+    from app.ai.tool_execution import _refresh_tool_map_after_search
+
+    await skill_device.connect()
+    agent = _skill_only_custom_agent()
+    agent.tools = []
+    tool_map: dict = {}
+
+    await _refresh_tool_map_after_search(
+        tool_map=tool_map,
+        agent=agent,
+        conversation_id="conv-1",
+        user_id=skill_device.user_id,
+        device_id=skill_device.device_id,
+    )
+
+    assert "hand_off" not in tool_map
+
+
+@pytest.mark.asyncio
+async def test_custom_activation_uses_the_agents_loading_policy(skill_device):
+    await skill_device.connect()
+    agent = _skill_only_custom_agent()
+    # The persisted spec has no resolved client refs, so its policy admits no
+    # client tool: activation must not load the command under it.
+    activate = next(
+        tool
+        for tool in agent.restricted_internal_tools(
+            user_id=skill_device.user_id, device_id=skill_device.device_id, spec=agent.spec
+        )
+        if tool.name == "activate_skill"
+    )
+
+    with _execution_context(skill_device, agent_key=agent.tool_state_key):
+        result = await activate.ainvoke({"skill_name": "take100"})
+
+    assert "is loaded" not in result
+    assert "not available" in result
+    assert _loaded_client_names(skill_device, agent_key=agent.tool_state_key) == []

@@ -34,6 +34,7 @@ from ..skill_resolver import list_resolved_skills
 from ..skills_tool import create_activate_skill_tool, create_read_skill_resource_tool
 from ..tool_scope import is_client_only_scope
 from ..tool_search_tool import create_tool_search_tool_for_custom_agent
+from ..tool_selection import ToolLoadingPolicy, loading_policy
 from .base_agent import BaseAgent, has_tool_context
 
 if TYPE_CHECKING:
@@ -339,6 +340,7 @@ class CustomAgent(BaseAgent):
                 user_id=user_id,
                 device_id=device_id,
                 allowed_skill_refs=spec.allowed_skill_refs,
+                loading_policy=custom_agent_loading_policy(spec),
             ),
             # Same allowlist as activation: reading a skill's files must not be a
             # way around a restriction that applies to loading the skill itself.
@@ -359,6 +361,14 @@ class CustomAgent(BaseAgent):
                 )
             )
         return tools
+
+
+def custom_agent_loading_policy(spec: AgentRuntimeSpec) -> ToolLoadingPolicy:
+    """The loading policy of one request's resolved spec, shared with its tool_search."""
+    return loading_policy(
+        server_allowlist=spec.server_tool_search_allowlist(),
+        client_allowlist=spec.client_tool_search_allowlist(),
+    )
 
 
 def build_custom_specialist_definition(agent: CustomAgent) -> SpecialistDefinition:
