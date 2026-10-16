@@ -21,11 +21,12 @@ from langchain.agents.middleware import (
     ModelCallLimitMiddleware,
     ToolCallLimitMiddleware,
 )
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from app.ai.context_overflow import is_context_overflow_error
+from app.ai.deferred_tool_inventory import strip_deferred_tool_inventory
 from app.ai.hitl_config import (
     build_tool_interrupt_payload,
     calls_requiring_approval,
@@ -457,7 +458,7 @@ class ToolExecutionMiddleware(AgentMiddleware):
         """Bind the tool set as it stands now, not as it stood at compile time."""
         tools = list(await self._tool_factory() or [])
         self._scope.offer(tools)
-        return await handler(request.override(tools=tools))
+        return await handler(offer_tools(request, tools))
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         call = normalize_tool_call(request.tool_call)
@@ -564,6 +565,25 @@ class _MutationRejected(RuntimeError):
     """
 
 
+def offer_tools(request: Any, tools: list[Any]) -> Any:
+    """``request`` offering ``tools``, without a deferred-tool list it cannot act on.
+
+    The system prompt was built when ``tool_search`` was offered. Once a forced
+    final answer or a worker restriction removes it, a listed tool can no longer
+    be loaded, so the list is dropped rather than left to mislead the model.
+    """
+    overrides: dict[str, Any] = {"tools": tools}
+    message = getattr(request, "system_message", None)
+    content = getattr(message, "content", None)
+    if isinstance(content, str) and not any(
+        getattr(tool, "name", None) == "tool_search" for tool in tools
+    ):
+        stripped = strip_deferred_tool_inventory(content)
+        if stripped != content:
+            overrides["system_message"] = SystemMessage(content=stripped)
+    return request.override(**overrides)
+
+
 def _returns_control_command(tool: Any) -> bool:
     """Whether this tool's result is a control decision rather than a value."""
     metadata = getattr(tool, "metadata", None)
@@ -627,7 +647,7 @@ class WorkerToolScopeMiddleware(AgentMiddleware):
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         allowed = self.filter_tools(list(getattr(request, "tools", None) or []))
-        return await handler(request.override(tools=allowed))
+        return await handler(offer_tools(request, allowed))
 
     async def aafter_model(self, state: Any, runtime: Any = None) -> dict[str, Any] | None:
         messages = state.get("messages") or []

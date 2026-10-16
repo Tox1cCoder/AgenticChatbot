@@ -1775,6 +1775,13 @@ class Settings(BaseSettings):
             "0 disables explicit selection."
         ),
     )
+    mcp_tool_search_prompt_inventory_max_tools: int = Field(
+        default=20,
+        description=(
+            "Deferred tools listed by exact name in the system prompt when tool_search is "
+            "offered, within a fixed 4,000-character block. 0 disables the list."
+        ),
+    )
     mcp_tool_search_inventory_default_top_k: int = Field(
         default=20,
         description=(
@@ -2136,6 +2143,7 @@ class Settings(BaseSettings):
         "mcp_tool_search_match_reasons_max",
         "mcp_tool_search_autoload_top_k",
         "mcp_tool_search_max_select",
+        "mcp_tool_search_prompt_inventory_max_tools",
         "mcp_tool_search_inventory_default_top_k",
         "mcp_tool_search_inventory_max_top_k",
         "mcp_tool_search_max_pinned_tools",

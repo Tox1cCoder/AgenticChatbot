@@ -45,6 +45,7 @@ from ..deferred_tool_binding import (
     ordinary_excluded_tool_names,
     should_use_deferred_loading,
 )
+from ..deferred_tool_inventory import build_deferred_tool_inventory
 from ..image_context import build_multimodal_content, has_image_parts
 from ..mcp_registry import get_global_mcp_manager, get_mcp_tools_generation
 from ..model_context import build_context_window_usage, resolve_model_context_window
@@ -75,10 +76,15 @@ from ..token_instrumentation import (
     estimate_output_tokens,
     extract_actual_usage,
 )
+from ..tool_context import ToolContext
 from ..tool_execution import _WIDGET_SESSION_BOUND_TOOLS, _bind_widget_session_args
 from ..tool_result_read_tool import create_read_tool_result_tool
 from ..tool_scope import ToolScope, resolve_tool_scope
-from ..tool_selection import loading_policy
+from ..tool_selection import (
+    ToolLoadingPolicy,
+    acquire_tool_catalog_snapshot,
+    loading_policy,
+)
 from ..user_memory_tools import create_user_memory_tools
 from ..utils import (
     coerce_response_text,
@@ -547,10 +553,7 @@ class BaseAgent(ABC):
         no way to do so if the reader is absent.
         """
         if get_available_skill_summaries(user_id=user_id, device_id=device_id):
-            # The agent's configured allowlist, with the same meaning tool_search
-            # gives it: an empty configuration is unrestricted.
-            allowlist = self._get_allowlist() or None
-            policy = loading_policy(server_allowlist=allowlist, client_allowlist=allowlist)
+            policy = self.deferred_loading_policy(user_id=user_id, device_id=device_id)
             return [
                 create_activate_skill_tool(
                     user_id=user_id, device_id=device_id, loading_policy=policy
@@ -566,6 +569,68 @@ class BaseAgent(ABC):
         device_id: str | None,
     ) -> list[BaseTool]:
         return get_client_runtime_tools(user_id=user_id, device_id=device_id)
+
+    def deferred_loading_policy(
+        self,
+        *,
+        user_id: str | None,
+        device_id: str | None,
+        excluded_tool_names: set[str] | frozenset[str] | None = None,
+    ) -> ToolLoadingPolicy:
+        """This request's deferred-tool policy, as this agent's tool_search applies it.
+
+        The configured allowlist keeps its meaning there: empty is unrestricted.
+        """
+        del user_id, device_id  # A base agent's policy does not depend on the device.
+        allowlist = self._get_allowlist() or None
+        return loading_policy(
+            server_allowlist=allowlist,
+            client_allowlist=allowlist,
+            excluded_tool_names=excluded_tool_names,
+        )
+
+    async def prepare_deferred_tool_inventory(
+        self,
+        *,
+        offered_tools: list[Any],
+        conversation_id: str | None,
+        user_id: str | None,
+        device_id: str | None,
+        tool_scope: str | None = None,
+        excluded_tool_names: set[str] | frozenset[str] | None = None,
+    ) -> str:
+        """The prompt's deferred-tool list for one request, or an empty string.
+
+        Only a request that offers ``tool_search`` gets one: without it the model
+        cannot load a listed tool. Catalog data is acquired here, before the
+        synchronous prompt formatter runs, and nothing is cached on the agent.
+        """
+        offered = frozenset(getattr(tool, "name", "") for tool in offered_tools)
+        max_tools = settings.mcp_tool_search_prompt_inventory_max_tools
+        if (
+            "tool_search" not in offered
+            or max_tools <= 0
+            or not should_use_deferred_loading(self.agent_config_key)
+        ):
+            return ""
+        policy = self.deferred_loading_policy(
+            user_id=user_id, device_id=device_id, excluded_tool_names=excluded_tool_names
+        )
+        ctx = ToolContext(
+            conversation_id=conversation_id,
+            user_id=user_id,
+            agent_key=getattr(self, "tool_state_key", None) or self.agent_config_key,
+            device_id=device_id,
+            tool_scope=tool_scope,
+        )
+        try:
+            snapshot = await acquire_tool_catalog_snapshot(ctx=ctx, policy=policy)
+        except Exception as exc:
+            logger.warning("Deferred tool inventory unavailable: %s", exc)
+            return ""
+        return build_deferred_tool_inventory(
+            snapshot=snapshot, policy=policy, offered_names=offered, max_tools=max_tools
+        )
 
     def _get_tools_for_binding(
         self,
@@ -1608,6 +1673,15 @@ class BaseAgent(ABC):
                 include_hand_off is not False
                 and any(getattr(tool, "name", None) == "hand_off" for tool in bound_tools)
             )
+            system_prompt_kwargs["deferred_tool_inventory"] = (
+                await self.prepare_deferred_tool_inventory(
+                    offered_tools=bound_tools,
+                    conversation_id=conversation_id,
+                    user_id=user_id,
+                    device_id=device_id,
+                    excluded_tool_names=excluded_tool_names,
+                )
+            )
 
             system_prompt = self._build_system_prompt(
                 persona,
@@ -2233,6 +2307,9 @@ class BaseAgent(ABC):
 
         # Append shared tool-usage guidance.
         system_prompt = f"{system_prompt}{TOOL_EXPLORATION_SUFFIX}"
+        deferred_tool_inventory = _.get("deferred_tool_inventory")
+        if deferred_tool_inventory:
+            system_prompt = f"{system_prompt}\n\n{deferred_tool_inventory}"
 
         # Only describe memory when the tools are actually bound; otherwise the
         # model is told about capabilities it cannot reach.

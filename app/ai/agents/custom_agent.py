@@ -9,6 +9,7 @@ model resolution. The per-agent provider/model/temperature come from the spec's
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import BaseTool
@@ -316,6 +317,26 @@ class CustomAgent(BaseAgent):
             update={"allowed_client_tool_refs": resolution.resolved_client_tool_refs}
         )
         return spec, resolution.warnings
+
+    def deferred_loading_policy(
+        self,
+        *,
+        user_id: str | None,
+        device_id: str | None,
+        excluded_tool_names: set[str] | frozenset[str] | None = None,
+    ) -> ToolLoadingPolicy:
+        """The policy of this request's resolved spec, without touching ``self._spec``."""
+        spec, _ = self._request_spec(
+            user_id=user_id,
+            device_id=device_id,
+            live_tools=self._get_client_runtime_tools(user_id=user_id, device_id=device_id),
+        )
+        policy = custom_agent_loading_policy(spec)
+        if not excluded_tool_names:
+            return policy
+        return dataclasses.replace(
+            policy, excluded_tool_names=policy.excluded_tool_names | frozenset(excluded_tool_names)
+        )
 
     def restricted_internal_tools(
         self,

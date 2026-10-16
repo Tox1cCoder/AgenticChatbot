@@ -1343,6 +1343,15 @@ class RAGAgent(BaseAgent):
         tools_to_bind = _within_dispatch_scope(
             tools_to_bind, message.metadata.get("allowed_tool_ids")
         )
+        if not rag_force_final_response:
+            deferred_tool_inventory = await self.prepare_deferred_tool_inventory(
+                offered_tools=tools_to_bind,
+                conversation_id=conversation_id,
+                user_id=request_user_id,
+                device_id=request_device_id,
+            )
+            if deferred_tool_inventory:
+                system_prompt = f"{system_prompt}\n\n{deferred_tool_inventory}"
 
         # Build messages list with conversation history
         messages = [SystemMessage(content=system_prompt)]

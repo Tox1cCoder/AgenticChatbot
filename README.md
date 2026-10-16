@@ -493,7 +493,7 @@ Deployment, migration, rollback, backfill, monitoring, and credential-rotation p
 
 ### MCP tool search
 
-`MCP_TOOL_SEARCH_ENABLED`, `MCP_TOOL_SEARCH_DEFAULT_TOP_K`, `MCP_TOOL_SEARCH_AUTOLOAD_TOP_K` (default 3), `MCP_TOOL_SEARCH_MAX_SELECT` (default 8; 0 disables `select`), `MCP_TOOL_SEARCH_PINNED_TOOLS`, `MCP_TOOL_SEARCH_MAX_LOADED_TOOLS_PER_CONVERSATION`, `MCP_TOOL_SEARCH_LOADED_TOOLS_TTL_MINUTES`, `MCP_TOOL_SEARCH_MIN_RELEVANCE_SCORE`, `MCP_TOOL_SEARCH_MAX_TRACKED_SCOPES`.
+`MCP_TOOL_SEARCH_ENABLED`, `MCP_TOOL_SEARCH_DEFAULT_TOP_K`, `MCP_TOOL_SEARCH_AUTOLOAD_TOP_K` (default 3), `MCP_TOOL_SEARCH_MAX_SELECT` (default 8; 0 disables `select`), `MCP_TOOL_SEARCH_PROMPT_INVENTORY_MAX_TOOLS` (default 20; 0 disables the prompt list), `MCP_TOOL_SEARCH_PINNED_TOOLS`, `MCP_TOOL_SEARCH_MAX_LOADED_TOOLS_PER_CONVERSATION`, `MCP_TOOL_SEARCH_LOADED_TOOLS_TTL_MINUTES`, `MCP_TOOL_SEARCH_MIN_RELEVANCE_SCORE`, `MCP_TOOL_SEARCH_MAX_TRACKED_SCOPES`.
 
 `MCP_TOOL_SEARCH_AUTOLOAD_MIN_RELEVANCE_SCORE` was removed: `MIN_RELEVANCE_SCORE` is the only score floor, and it decides which results are returned, not which load. An existing deployment value is ignored.
 
@@ -740,6 +740,8 @@ When `MCP_TOOL_SEARCH_ENABLED=true`, only lightweight discovery, pinned tools, a
 - **Browsing** (`tool_search()` or `tool_search(server_name=...)`) lists servers or one server's tools without loading anything.
 - **Selection** (`tool_search(select=[...])`) loads exact tool names regardless of ranking, under the same authorization; names outside the agent's scope are reported as `not_found`.
 - **Skill activation** loads the activated skill's command tool through the same loader, so the command is callable without a search.
+
+When `tool_search` is offered, the system prompt also lists up to `PROMPT_INVENTORY_MAX_TOOLS` deferred tools by exact name and purpose, in a block capped at 4,000 characters, so a known tool can be selected without a search. The list is built per request from the same authorized catalog, never lists a tool that is already offered, and adds that much context to every eligible prompt.
 
 All four share one authorization and loading path in [`tool_selection.py`](app/ai/tool_selection.py). A result reports `is_loaded: true` only when the tool is still loaded and bindable in the current session.
 
