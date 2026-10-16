@@ -166,15 +166,23 @@ def _parse_tool_specs(catalog: dict[str, Any]) -> list[ClientRuntimeToolSpec]:
     return parsed
 
 
+def exposed_names_by_qualified_id(catalog: dict[str, Any]) -> dict[str, str]:
+    """Model-callable names keyed by qualified id, exactly as runtime tools get them.
+
+    Entries the runtime parser rejects are absent; nothing guesses a fallback name.
+    """
+    names: dict[str, str] = {}
+    for spec in _parse_tool_specs(catalog):
+        names.setdefault(spec.qualified_tool_id, spec.exposed_name)
+    return names
+
+
 def get_exposed_client_tool_name(
     catalog: dict[str, Any],
     qualified_tool_id: str,
 ) -> str | None:
     """Resolve the exact model-callable name for one current catalog entry."""
-    for spec in _parse_tool_specs(catalog):
-        if spec.qualified_tool_id == qualified_tool_id:
-            return spec.exposed_name
-    return None
+    return exposed_names_by_qualified_id(catalog).get(qualified_tool_id)
 
 
 # Model-facing guard errors. FR-2: mention only this chat session's client,

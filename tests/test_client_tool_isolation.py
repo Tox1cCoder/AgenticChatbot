@@ -773,3 +773,90 @@ async def test_refresh_tool_map_uses_tool_state_key_for_custom_agent(monkeypatch
         assert "search" not in tool_map
     finally:
         reset_deferred_tool_state()
+
+
+def test_client_name_map_uses_runtime_collision_suffix():
+    from app.ai.client_runtime_tools import exposed_names_by_qualified_id
+
+    catalog = {"tools": [
+        {"name": "run_skill_command", "origin": "mcp",
+         "server_name": "skill_take100", "qualified_id": "mcp::collision"},
+        {"name": "run_skill_command", "origin": "skill",
+         "server_name": "skill_take100",
+         "qualified_id": "skill::take100::run_skill_command"},
+    ]}
+    names = exposed_names_by_qualified_id(catalog)
+    assert names["skill::take100::run_skill_command"] == (
+        "client__skill_take100__run_skill_command_2"
+    )
+    assert len(set(names.values())) == 2
+
+
+_COLLISION_CATALOG = {
+    "tools": [
+        {
+            "name": "run_skill_command",
+            "origin": "mcp",
+            "server_name": "skill_take100",
+            "qualified_id": "mcp::collision",
+        },
+        {
+            "name": "run_skill_command",
+            "origin": "skill",
+            "server_name": "skill_take100",
+            "qualified_id": "skill::take100::run_skill_command",
+        },
+        {
+            "name": "ReadFile",
+            "origin": "mcp",
+            "server_name": "Files",
+            "qualified_id": "files::ReadFile",
+        },
+        {
+            "name": "filesystem_read_text",
+            "origin": "native",
+            "server_name": "native",
+            "qualified_id": "native::filesystem_read_text",
+        },
+        {"name": "orphan", "origin": "mcp", "qualified_id": "mcp::orphan"},
+    ]
+}
+
+
+@pytest.mark.asyncio
+async def test_client_catalog_names_match_runtime_tool_names():
+    reset_client_runtime_store()
+    _CLIENT_TOOL_CACHE.clear()
+    reset_all_client_catalogs()
+    store = InMemoryClientRuntimeStore()
+    runtime_store_module._store = store
+    user_id = uuid4()
+    device_id = uuid4()
+    await store.put_session(
+        DeviceSessionRecord(
+            device_id=device_id,
+            session_id="session-collide",
+            user_id=user_id,
+            tool_catalog=_COLLISION_CATALOG,
+            tool_catalog_version=1,
+        )
+    )
+    try:
+        runtime_tools = get_client_runtime_tools(user_id=str(user_id), device_id=str(device_id))
+        catalog = get_client_tool_catalog(str(device_id), str(user_id))
+        runtime_names = {tool.name for tool in runtime_tools}
+        catalog_names = {tool.tool_name for tool in catalog.list_all()}
+
+        assert catalog_names == runtime_names
+        assert len(runtime_names) == 3
+        skill = catalog.get_tool("client__skill_take100__run_skill_command_2")
+        assert skill is not None
+        assert skill.qualified_tool_id == "skill::take100::run_skill_command"
+        assert skill.source_tool_name == "run_skill_command"
+        read_file = next(t for t in catalog.list_all() if t.qualified_tool_id == "files::ReadFile")
+        assert read_file.source_tool_name == "ReadFile"
+        assert not any("orphan" in name or "native" in name for name in catalog_names)
+    finally:
+        _CLIENT_TOOL_CACHE.clear()
+        reset_all_client_catalogs()
+        reset_client_runtime_store()

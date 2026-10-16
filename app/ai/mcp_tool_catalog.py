@@ -171,6 +171,34 @@ def extract_arg_info(args_schema: dict[str, Any]) -> tuple[list[str], list[str]]
     return all_args, required_args
 
 
+#: Longest call name a provider accepts for a function tool.
+MAX_CALL_NAME_LENGTH = 64
+_MIN_DIGEST_LENGTH = 8
+
+
+def _qualified_id(descriptor: ToolDescriptor) -> str:
+    return f"{descriptor.server_name}::{descriptor.tool_name}"
+
+
+def _allocate_alias(descriptor: ToolDescriptor, taken: set[str]) -> str | None:
+    """A readable ``server__tool`` alias, or its digest form when that is not unique.
+
+    The digest suffix carries the identity, so only the readable prefix is ever
+    truncated to fit the provider's name limit.
+    """
+    readable = f"{sanitize_identifier(descriptor.server_name)}__{descriptor.tool_name}"
+    if len(readable) <= MAX_CALL_NAME_LENGTH and readable not in taken:
+        return readable
+
+    digest = hashlib.sha256(_qualified_id(descriptor).encode("utf-8")).hexdigest()
+    for length in range(_MIN_DIGEST_LENGTH, MAX_CALL_NAME_LENGTH - 1):
+        suffix = f"__{digest[:length]}"
+        candidate = readable[: MAX_CALL_NAME_LENGTH - len(suffix)] + suffix
+        if candidate not in taken:
+            return candidate
+    return None
+
+
 class McpToolCatalog:
     """
     Searchable catalog of MCP tools with generation-based caching.
@@ -189,6 +217,9 @@ class McpToolCatalog:
         # Case-insensitive server name lookup: {lower_name: canonical_name}
         self._server_name_lower_map: dict[str, str] = {}
         self._server_descriptions: dict[str, str] = {}
+        self._tools_by_call_name: dict[str, ToolDescriptor] = {}
+        # Identity problems found by the last rebuild, for diagnostics.
+        self.catalog_errors: list[str] = []
 
     async def refresh_if_needed(self) -> bool:
         """Rebuild when the MCP tools generation changed; True if it rebuilt."""
@@ -227,8 +258,12 @@ class McpToolCatalog:
         self._server_name_lower_map.clear()
         self._server_descriptions.clear()
 
+        self._tools_by_call_name.clear()
+        self.catalog_errors.clear()
+
         # Track filtered tools for logging
         filtered_count = 0
+        built: list[ToolDescriptor] = []
 
         # Build descriptors (only for server-side tools)
         for tool_info in tools_info:
@@ -261,10 +296,12 @@ class McpToolCatalog:
                 args_schema=args_schema,
                 origin=TOOL_ORIGIN_SERVER_MCP,
             )
+            built.append(descriptor)
 
+        for descriptor in self._without_duplicate_identities(built):
             self._tools.append(descriptor)
-            self._tools_by_name.setdefault(tool_name, []).append(descriptor)
-            self._tools_by_server.setdefault(server_name, []).append(descriptor)
+            self._tools_by_name.setdefault(descriptor.tool_name, []).append(descriptor)
+            self._tools_by_server.setdefault(descriptor.server_name, []).append(descriptor)
 
         # Build case-insensitive server name lookup
         for sname in self._tools_by_server:
@@ -278,22 +315,7 @@ class McpToolCatalog:
             if description:
                 self._server_descriptions[sname] = description
 
-        # Detect collisions (tool names exposed by multiple servers)
-        for tool_name, descriptors in self._tools_by_name.items():
-            if len(descriptors) > 1:
-                servers = {d.server_name for d in descriptors}
-                if len(servers) > 1:
-                    self._colliding_names.add(tool_name)
-                    # Assign deterministic aliases to all descriptors with this name
-                    for descriptor in descriptors:
-                        sanitized = sanitize_identifier(descriptor.server_name)
-                        descriptor.call_name = f"{sanitized}__{descriptor.tool_name}"
-                        logger.debug(
-                            "Ambiguous tool '%s' from server '%s' aliased to '%s'",
-                            tool_name,
-                            descriptor.server_name,
-                            descriptor.call_name,
-                        )
+        self._assign_call_names()
 
         elapsed = time.time() - start_time
         log_msg = (
@@ -314,6 +336,61 @@ class McpToolCatalog:
                 "Tool name collisions detected across servers: %s",
                 sorted(self._colliding_names),
             )
+
+    def _without_duplicate_identities(
+        self, descriptors: list[ToolDescriptor]
+    ) -> list[ToolDescriptor]:
+        """Drop every descriptor whose qualified id is not unique.
+
+        Picking one of two tools that claim the same identity would bind an
+        arbitrary implementation under that name.
+        """
+        counts = Counter(_qualified_id(descriptor) for descriptor in descriptors)
+        duplicates = sorted(qid for qid, count in counts.items() if count > 1)
+        for qid in duplicates:
+            message = f"Duplicate server tool identity {qid!r}; every copy was excluded."
+            self.catalog_errors.append(message)
+            logger.error("MCP tool catalog: %s", message)
+        return [d for d in descriptors if counts[_qualified_id(d)] == 1]
+
+    def _assign_call_names(self) -> None:
+        """Give every descriptor a unique public call name.
+
+        Raw names are reserved first, so an alias never shadows another server's
+        raw tool. Colliding names are aliased in sorted qualified-id order, so the
+        result does not depend on the order servers reported their tools.
+        """
+        taken = set(self._tools_by_name)
+        colliding: list[ToolDescriptor] = []
+        for tool_name, descriptors in self._tools_by_name.items():
+            if len({d.server_name for d in descriptors}) > 1:
+                self._colliding_names.add(tool_name)
+                colliding.extend(descriptors)
+
+        for descriptor in sorted(colliding, key=_qualified_id):
+            alias = _allocate_alias(descriptor, taken)
+            if alias is None:
+                message = f"No unique call name for {_qualified_id(descriptor)!r}."
+                self.catalog_errors.append(message)
+                logger.error("MCP tool catalog: %s", message)
+                continue
+            taken.add(alias)
+            descriptor.call_name = alias
+            logger.debug(
+                "Ambiguous tool '%s' from server '%s' aliased to '%s'",
+                descriptor.tool_name,
+                descriptor.server_name,
+                alias,
+            )
+
+        for descriptor in self._tools:
+            if descriptor.tool_name in self._colliding_names and descriptor.call_name is None:
+                continue
+            self._tools_by_call_name[descriptor.get_call_name()] = descriptor
+
+    def get_by_call_name(self, name: str) -> ToolDescriptor | None:
+        """The descriptor whose exact public call name is ``name``."""
+        return self._tools_by_call_name.get(name)
 
     def is_ambiguous(self, tool_name: str) -> bool:
         """Check if a tool name is ambiguous (exposed by multiple servers)."""

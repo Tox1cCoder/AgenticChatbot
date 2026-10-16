@@ -19,13 +19,9 @@ from typing import Any
 
 from app.services.client_device_service import ClientDeviceService, DeviceSession
 
-from .client_runtime_tools import (
-    CLIENT_TOOL_PREFIX,
-    TOOL_ORIGIN_CLIENT_MCP,
-    TOOL_ORIGIN_CLIENT_SKILL,
-)
+from .client_runtime_tools import _parse_tool_specs, exposed_names_by_qualified_id
 from .mcp_tool_catalog import extract_arg_info
-from .text_normalization import sanitize_identifier, tokenize_text
+from .text_normalization import tokenize_text
 from .tool_search_scoring import (
     ToolSearchScore,
     build_query_tokens,
@@ -56,6 +52,7 @@ class ClientToolDescriptor:
     catalog_version: int = 0
     tool_instance_id: str = ""
     args_schema: dict[str, Any] = field(default_factory=dict)
+    source_tool_name: str = ""  # The runtime entry's raw name, before prefixing
 
     @property
     def arg_hints(self) -> str:
@@ -203,53 +200,33 @@ class ClientToolCatalog:
         self._session_id = session_id
         self._catalog_version = version
 
-        raw_tools = catalog.get("tools", []) if isinstance(catalog, dict) else []
-        if not isinstance(raw_tools, list):
-            return
-
-        for raw_entry in raw_tools:
-            if not isinstance(raw_entry, dict):
+        # The runtime parser is the only source of client names: a catalog entry it
+        # rejects has no runtime tool, and a collision suffix it assigns is the name
+        # the model must call.
+        exposed_names = exposed_names_by_qualified_id(catalog)
+        for spec in _parse_tool_specs(catalog):
+            if exposed_names.get(spec.qualified_tool_id) != spec.exposed_name:
                 continue
-
-            # Extract tool info
-            name = str(raw_entry.get("name") or "").strip()
-            qualified_id = str(raw_entry.get("qualified_id") or "").strip()
-            if not name or not qualified_id:
-                continue
-
-            origin = str(raw_entry.get("origin") or "").strip().lower()
-            server_name = str(raw_entry.get("server_name") or "").strip()
-            description = str(raw_entry.get("description") or "").strip()
-            input_schema = raw_entry.get("input_schema", {}) or {}
-            if origin not in ("mcp", "skill") or not server_name:
-                continue
-
-            # Build the exposed name (with client__ prefix)
-            exposed_name = f"{CLIENT_TOOL_PREFIX}{server_name}__{name}".lower()
-            tool_origin = TOOL_ORIGIN_CLIENT_SKILL if origin == "skill" else TOOL_ORIGIN_CLIENT_MCP
-
-            # Sanitize exposed name
-            exposed_name = sanitize_identifier(exposed_name)
-
-            arg_names, required_args = extract_arg_info(input_schema)
-
+            server_name = spec.server_name or ""
+            arg_names, required_args = extract_arg_info(spec.input_schema)
             descriptor = ClientToolDescriptor(
-                tool_name=exposed_name,
+                tool_name=spec.exposed_name,
                 server_name=server_name,
-                description=description,
+                description=spec.description,
                 arg_names=arg_names,
                 required_arg_names=required_args,
-                qualified_tool_id=qualified_id,
-                origin=tool_origin,
+                qualified_tool_id=spec.qualified_tool_id,
+                origin=spec.tool_origin,
                 device_id=self._device_id,
                 session_id=self._session_id,
                 catalog_version=self._catalog_version,
-                tool_instance_id=str(raw_entry.get("tool_instance_id") or ""),
-                args_schema=input_schema,
+                tool_instance_id=spec.tool_instance_id,
+                args_schema=spec.input_schema,
+                source_tool_name=spec.name,
             )
 
             self._tools.append(descriptor)
-            self._tools_by_name[exposed_name] = descriptor
+            self._tools_by_name[spec.exposed_name] = descriptor
             self._tools_by_server.setdefault(server_name, []).append(descriptor)
 
         # Build case-insensitive server name lookup
