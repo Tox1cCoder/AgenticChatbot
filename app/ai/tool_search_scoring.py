@@ -11,9 +11,11 @@ Scoring model:
 - IDF-weighted token overlap with name/description/args: variable (never 0 unless no overlap)
 - Description presence bonus: REMOVED (was unconditional +0.1; irrelevant to relevance)
 
-Thresholds (configured via Settings):
-- min_relevance_score: floor for including a result (tools below this are excluded)
-- autoload_min_relevance_score: floor for autoloading a result
+Thresholds:
+- min_relevance_score (Settings): floor for including a result in discovery
+- SERVER_NAME_MIN_SCORE: floor for fuzzily resolving a server identifier
+
+Scores rank results and feed the confidence diagnostic; neither decides loading.
 """
 
 from __future__ import annotations
@@ -30,6 +32,9 @@ from .tool_search_profiles import (
     infer_query_intent,
     infer_tool_profile,
 )
+
+#: Minimum score for a fuzzy server-identifier match (catalog resolve_server_name).
+SERVER_NAME_MIN_SCORE = 2.0
 
 _QUERY_STOPWORDS = {
     "a",
@@ -139,7 +144,7 @@ def rank_and_filter(
 #
 # This is the new ranking API. It replaces raw token overlap with capability
 # intent matching plus field-weighted lexical overlap (name/required-args/args/
-# description). Callers receive confidence and autoload eligibility directly.
+# description). Callers receive a confidence band as a ranking diagnostic.
 # The legacy score_tool()/rank_and_filter() above remain as a compatibility
 # shim until all catalogs/tests migrate to rank_tool_candidates().
 # ---------------------------------------------------------------------------
@@ -152,7 +157,10 @@ class ToolSearchScore:
     confidence: str
     match_reasons: list[str]
     profile: ToolCapabilityProfile
-    autoload_eligible: bool
+
+
+#: Floor used when a caller does not pass one.
+DEFAULT_MIN_RELEVANCE_SCORE = 1.0
 
 
 def rank_tool_candidates(
@@ -160,11 +168,12 @@ def rank_tool_candidates(
     query: str,
     candidates: Iterable[Any],
     min_relevance_score: float | None = None,
-    high_confidence_margin: float = 8.0,
 ) -> list[ToolSearchScore]:
+    """Score, filter and sort candidates; the top result's confidence uses its margin."""
+    floor = DEFAULT_MIN_RELEVANCE_SCORE if min_relevance_score is None else min_relevance_score
     intent = infer_query_intent(query)
     scored = [_score_candidate(intent, tool) for tool in candidates]
-    scored = [item for item in scored if item.score >= (min_relevance_score or 1.0)]
+    scored = [item for item in scored if item.score >= floor]
     scored.sort(key=lambda item: (-item.score, getattr(item.tool, "tool_name", "")))
 
     if not scored:
@@ -183,9 +192,6 @@ def rank_tool_candidates(
                 confidence=confidence,
                 match_reasons=item.match_reasons[:2],
                 profile=item.profile,
-                autoload_eligible=(
-                    index == 0 and confidence == "high" and margin >= high_confidence_margin
-                ),
             )
         )
     return result
@@ -216,21 +222,17 @@ def _score_candidate(intent: QueryIntent, tool: Any) -> ToolSearchScore:
 
     # Strong signal: the query names the tool. When the query covers EVERY token
     # of the tool's name (e.g. "tavily_search" -> tavily_search), the model is
-    # effectively asking for that exact tool. Deferred discovery can only bind a
-    # tool after tool_search autoloads it, and autoload fires only for the
-    # high-confidence top result — so without this signal a by-name search of a
-    # multi-token tool stalls at medium and never loads. The +40 boost lifts a
-    # specific (multi-token) name match to "high" while a single generic name
-    # token (14 + 40 = 54) stays below the 60 "high" bar, so generic words like
-    # "search" do not auto-bind on their own.
+    # effectively asking for that exact tool, so it should rank first. The +40
+    # boost lifts a specific (multi-token) name match to "high" while a single
+    # generic name token (14 + 40 = 54) stays below the 60 "high" bar.
     if profile.name_tokens and profile.name_tokens <= intent.tokens:
         score += 40.0
         reasons.insert(0, f"exact name match: {profile.tool_name}")
         # A query that is literally the tool's full name (the binding activate_skill
         # hands the model) names one tool only, so the capability bonus another tool
-        # earns from the same words must not reach it: every skill command tool ends
-        # in "run_skill_command", which reads as a shell intent and lifts the shell
-        # tool to within the autoload margin. One generic token stays excluded.
+        # earns from the same words must not outrank it: every skill command tool
+        # ends in "run_skill_command", which reads as a shell intent and lifts the
+        # shell tool close behind. One generic token stays excluded.
         if len(profile.name_tokens) > 1 and _is_full_name_query(intent.raw_query, tool_name):
             score += 100.0
 
@@ -260,7 +262,6 @@ def _score_candidate(intent: QueryIntent, tool: Any) -> ToolSearchScore:
         confidence=_confidence_for(score, 0.0),
         match_reasons=unique_reasons or ["weak lexical match"],
         profile=profile,
-        autoload_eligible=False,
     )
 
 

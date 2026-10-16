@@ -1762,9 +1762,10 @@ class Settings(BaseSettings):
         description="Include explicit tool_search score diagnostics in discovery output.",
     )
     mcp_tool_search_autoload_top_k: int = Field(
-        default=1,
+        default=3,
         description=(
-            "Maximum high-confidence recommended tools to automatically load after tool_search."
+            "How many of a discovery search's first eligible results tool_search loads. "
+            "0 makes discovery browse-only; tool_search(select=[...]) still loads."
         ),
     )
     mcp_tool_search_max_select: int = Field(
@@ -1798,7 +1799,10 @@ class Settings(BaseSettings):
     )
     mcp_tool_search_max_loaded_tools_per_conversation: int = Field(
         default=8,
-        description="Maximum deferred tools that can be loaded per conversation.",
+        description=(
+            "Maximum deferred tools loaded per conversation, applied separately to the "
+            "server pool and to each client device session's pool."
+        ),
     )
     mcp_tool_search_loaded_tools_ttl_minutes: int = Field(
         default=30,
@@ -1823,14 +1827,6 @@ class Settings(BaseSettings):
         description=(
             "Minimum relevance score for a tool to appear in search results. Tools "
             "below this threshold are excluded entirely."
-        ),
-    )
-    mcp_tool_search_autoload_min_relevance_score: float = Field(
-        default=2.0,
-        ge=0.0,
-        description=(
-            "Minimum relevance score for a tool to be autoloaded. Stricter than "
-            "min_relevance_score to prevent arbitrary autoloading."
         ),
     )
     mcp_tool_search_log_queries: bool = Field(

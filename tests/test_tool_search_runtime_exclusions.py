@@ -17,8 +17,8 @@ import pytest
 
 from app.ai.deferred_tool_binding import RAW_WEB_TOOL_NAMES
 from app.ai.mcp_tool_catalog import ToolDescriptor
-from app.ai.tool_context import ToolContext
 from app.ai.tool_search_tool import _execute_tool_search
+from tests.tool_search_fakes import FakeServerCatalog, install_search_world, loaded_names
 
 _CATALOG = [
     ToolDescriptor(
@@ -41,34 +41,9 @@ _CATALOG = [
 ]
 
 
-class _FakeServerCatalog:
-    def search(self, query=None, top_k=5, server_name=None, allowlist=None):
-        return list(_CATALOG)
-
-    def search_scored(self, query=None, top_k=5, server_name=None, allowlist=None):
-        return list(_CATALOG)
-
-    def is_ambiguous(self, tool_name):
-        return False
-
-    def get_server_inventory(self, allowlist=None):
-        return [
-            {"server_name": "tavily", "tool_count": 3},
-            {"server_name": "brave", "tool_count": 1},
-        ]
-
-
 @pytest.fixture(autouse=True)
-def _catalog(monkeypatch):
-    async def _manager():
-        return object()
-
-    async def _tool_catalog(_manager):
-        return _FakeServerCatalog()
-
-    monkeypatch.setattr("app.ai.tool_search_tool.get_global_mcp_manager", _manager)
-    monkeypatch.setattr("app.ai.tool_search_tool.get_tool_catalog", _tool_catalog)
-    monkeypatch.setattr("app.ai.tool_search_tool.get_tool_context", lambda: ToolContext())
+def world(monkeypatch):
+    return install_search_world(monkeypatch, server=FakeServerCatalog(_CATALOG))
 
 
 def test_the_policy_set_uses_unqualified_names():
@@ -106,15 +81,24 @@ async def test_the_qualified_catalog_ids_are_absent_from_the_result_too():
 
 
 @pytest.mark.asyncio
-async def test_a_raw_web_tool_is_never_autoloaded_by_an_excluded_search():
-    result = await _execute_tool_search(
+async def test_a_raw_web_tool_is_never_autoloaded_by_an_excluded_search(world):
+    await _execute_tool_search(
         query="search the web for images of a subject",
         excluded_tool_names=RAW_WEB_TOOL_NAMES,
     )
 
-    recommended = result.get("recommended_tool") or {}
-    assert recommended.get("tool_name") not in RAW_WEB_TOOL_NAMES
-    assert result.get("loaded_count", 0) == 0
+    assert set(loaded_names(world)).isdisjoint(RAW_WEB_TOOL_NAMES)
+
+
+@pytest.mark.asyncio
+async def test_a_search_without_exclusions_still_hides_raw_web_tools(world):
+    """The loading policy adds the raw-provider denylist itself, so a caller
+    that forgets to pass exclusions does not expose the raw tools."""
+    result = await _execute_tool_search(query="search the web for current news")
+
+    returned = {item["tool_name"] for item in result.get("results", [])}
+    assert returned.isdisjoint(RAW_WEB_TOOL_NAMES)
+    assert set(loaded_names(world)).isdisjoint(RAW_WEB_TOOL_NAMES)
 
 
 @pytest.mark.asyncio
@@ -144,9 +128,11 @@ async def test_unexcluded_web_tools_still_reach_discovery():
 
 @pytest.mark.asyncio
 async def test_an_authorized_diagnostic_scope_can_still_reach_the_raw_tools():
-    """Operators debugging a provider need the real thing. Passing no exclusion
-    set is the explicit opt-in, and only server code can do it."""
-    result = await _execute_tool_search(query="search the web for current news")
+    """Operators debugging a provider need the real thing. ``allow_raw_web_tools``
+    is the explicit opt-in, and only server code can set it."""
+    result = await _execute_tool_search(
+        query="search the web for current news", allow_raw_web_tools=True
+    )
 
     returned = {item["tool_name"] for item in result.get("results", [])}
     assert "tavily_search" in returned

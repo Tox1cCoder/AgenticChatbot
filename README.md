@@ -493,11 +493,13 @@ Deployment, migration, rollback, backfill, monitoring, and credential-rotation p
 
 ### MCP tool search
 
-`MCP_TOOL_SEARCH_ENABLED`, `MCP_TOOL_SEARCH_DEFAULT_TOP_K`, `MCP_TOOL_SEARCH_AUTOLOAD_TOP_K`, `MCP_TOOL_SEARCH_PINNED_TOOLS`, `MCP_TOOL_SEARCH_MAX_LOADED_TOOLS_PER_CONVERSATION`, `MCP_TOOL_SEARCH_LOADED_TOOLS_TTL_MINUTES`, `MCP_TOOL_SEARCH_MIN_RELEVANCE_SCORE`, `MCP_TOOL_SEARCH_AUTOLOAD_MIN_RELEVANCE_SCORE`, `MCP_TOOL_SEARCH_MAX_TRACKED_SCOPES`.
+`MCP_TOOL_SEARCH_ENABLED`, `MCP_TOOL_SEARCH_DEFAULT_TOP_K`, `MCP_TOOL_SEARCH_AUTOLOAD_TOP_K` (default 3), `MCP_TOOL_SEARCH_MAX_SELECT` (default 8; 0 disables `select`), `MCP_TOOL_SEARCH_PINNED_TOOLS`, `MCP_TOOL_SEARCH_MAX_LOADED_TOOLS_PER_CONVERSATION`, `MCP_TOOL_SEARCH_LOADED_TOOLS_TTL_MINUTES`, `MCP_TOOL_SEARCH_MIN_RELEVANCE_SCORE`, `MCP_TOOL_SEARCH_MAX_TRACKED_SCOPES`.
+
+`MCP_TOOL_SEARCH_AUTOLOAD_MIN_RELEVANCE_SCORE` was removed: `MIN_RELEVANCE_SCORE` is the only score floor, and it decides which results are returned, not which load. An existing deployment value is ignored.
 
 Loaded tools live in process memory, keyed by `(conversation, agent)` for server MCP
 tools and by `(conversation, agent, device, session)` for client device tools. Three
-bounds apply: per-scope LRU eviction at `MAX_LOADED_TOOLS_PER_CONVERSATION`, an *idle*
+bounds apply: per-scope LRU eviction at `MAX_LOADED_TOOLS_PER_CONVERSATION` (8 by default, applied separately to the server pool and to each client session's pool, not combined), an *idle*
 TTL measured from a tool's last use, and a ceiling of `MAX_TRACKED_SCOPES` scopes past
 which the least recently active scope is dropped. Abandoned scopes are swept on the
 write path, and a conversation's scopes are cleared when the conversation is deleted.
@@ -732,7 +734,14 @@ wall-clock limits remain independent safeguards.
 
 ### Deferred tool search
 
-When `MCP_TOOL_SEARCH_ENABLED=true`, only lightweight discovery, pinned tools, already-loaded deferred tools, internal tools, and device-scoped loaded client tools are bound at start. Agents should use a clearly matching bound tool directly and use [`tool_search`](app/ai/tool_search_tool.py) when capability is missing, ambiguous, or tied to an unknown integration/server identifier — with intent-aware scoring in [`tool_search_scoring.py`](app/ai/tool_search_scoring.py), conservative autoload of the single high-confidence recommended tool, TTL eviction, and a per-conversation loaded-tools cap.
+When `MCP_TOOL_SEARCH_ENABLED=true`, only lightweight discovery, pinned tools, already-loaded deferred tools, internal tools, and device-scoped loaded client tools are bound at start. Agents should use a clearly matching bound tool directly and use [`tool_search`](app/ai/tool_search_tool.py) when capability is missing, ambiguous, or tied to an unknown integration/server identifier — with intent-aware scoring in [`tool_search_scoring.py`](app/ai/tool_search_scoring.py), TTL eviction, and a per-conversation loaded-tools cap.
+
+- **Discovery** (`tool_search(query=...)`) returns ranked results and loads the first `AUTOLOAD_TOP_K` eligible ones; confidence and match reasons are ranking diagnostics and never withhold a returned result. For a query that asks to open something, server-hosted openers and shells are returned but not loaded, because they would run on the server host rather than the user's device.
+- **Browsing** (`tool_search()` or `tool_search(server_name=...)`) lists servers or one server's tools without loading anything.
+- **Selection** (`tool_search(select=[...])`) loads exact tool names regardless of ranking, under the same authorization; names outside the agent's scope are reported as `not_found`.
+- **Skill activation** loads the activated skill's command tool through the same loader, so the command is callable without a search.
+
+All four share one authorization and loading path in [`tool_selection.py`](app/ai/tool_selection.py). A result reports `is_loaded: true` only when the tool is still loaded and bindable in the current session.
 
 Run the deterministic tool-search accuracy checks before changing ranking:
 

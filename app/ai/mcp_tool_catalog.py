@@ -3,9 +3,10 @@ MCP Tool Catalog - Tool discovery and search for deferred loading.
 
 This module provides a searchable catalog of SERVER-SIDE MCP tools that supports:
 - Caching keyed by MCP tools generation (invalidated on config changes)
-- Lightweight search ranking (name match + description token overlap)
-- Per-agent allowlist filtering
-- Tool name collision detection across servers
+- Unique public call names for same-name tools across servers
+- Fuzzy server-name resolution for named integrations
+
+Ranking and authorization live in tool_search_scoring.py and tool_selection.py.
 
 Client device tools are indexed separately in client_tool_catalog.py and are
 merged with server tool results in tool_search_tool.py for unified search.
@@ -25,9 +26,8 @@ from typing import Any
 from .mcp_registry import get_mcp_tools_generation
 from .text_normalization import sanitize_identifier, tokenize_text
 from .tool_search_scoring import (
-    ToolSearchScore,
+    SERVER_NAME_MIN_SCORE,
     build_query_tokens,
-    rank_tool_candidates,
     score_tool,
 )
 
@@ -392,10 +392,6 @@ class McpToolCatalog:
         """The descriptor whose exact public call name is ``name``."""
         return self._tools_by_call_name.get(name)
 
-    def is_ambiguous(self, tool_name: str) -> bool:
-        """Check if a tool name is ambiguous (exposed by multiple servers)."""
-        return tool_name in self._colliding_names
-
     def resolve_server_name(self, server_name: str) -> str | None:
         """Resolve a server name case-insensitively to its canonical form.
 
@@ -457,7 +453,7 @@ class McpToolCatalog:
         top_name, top_score = scored[0]
         second_score = scored[1][1] if len(scored) > 1 else 0.0
 
-        if top_score < _settings.mcp_tool_search_autoload_min_relevance_score:
+        if top_score < SERVER_NAME_MIN_SCORE:
             return None
         if (
             second_score
@@ -474,166 +470,21 @@ class McpToolCatalog:
         )
         return top_name
 
-    def get_server_inventory(self, allowlist: list[str] | None = None) -> list[dict]:
-        """Return server-level inventory summaries (name + tool count).
+    def list_all(self) -> list[ToolDescriptor]:
+        """Every indexed server tool, in catalog order.
 
-        Used by inventory mode (tool_search with no query and no server_name).
-        Returns a token-cheap summary: server_name, short description, and
-        tool_count per server.
+        Authorization is applied by ``tool_selection``, whose allowlists keep an
+        exact meaning that an optional parameter here could not.
         """
-        summaries = []
-        for sname, descriptors in self._tools_by_server.items():
-            if allowlist:
-                allowlist_set = set(allowlist)
-                visible = [
-                    d for d in descriptors if self._descriptor_matches_allowlist(d, allowlist_set)
-                ]
-                if not visible:
-                    continue
-                tool_count = len(visible)
-            else:
-                tool_count = len(descriptors)
-            description = self._server_descriptions.get(sname, "").strip()
-            if not description and descriptors:
-                example_tools = ", ".join(descriptor.tool_name for descriptor in descriptors[:3])
-                description = f"Tools: {example_tools}"
-            summaries.append(
-                {
-                    "server_name": sname,
-                    "description": description,
-                    "tool_count": tool_count,
-                }
-            )
-        return summaries
-
-    @staticmethod
-    def _descriptor_matches_allowlist(
-        descriptor: ToolDescriptor,
-        allowlist_set: set[str],
-    ) -> bool:
-        qualified_id = f"{descriptor.server_name}::{descriptor.tool_name}"
-        return (
-            descriptor.tool_name in allowlist_set
-            or descriptor.server_name in allowlist_set
-            or qualified_id in allowlist_set
-            or descriptor.get_call_name() in allowlist_set
-        )
-
-    def search(
-        self,
-        query: str | None = None,
-        top_k: int = 5,
-        server_name: str | None = None,
-        allowlist: list[str] | None = None,
-    ) -> list[ToolDescriptor]:
-        """Rank tools by relevance; an empty ``query`` lists in stable order.
-
-        ``allowlist`` entries may be tool names, server names, qualified ids,
-        or call names.
-        """
-        # Canonicalize server_name case-insensitively
-        canonical_server = None
-        if server_name:
-            canonical_server = self.resolve_server_name(server_name)
-            if canonical_server is None:
-                logger.debug(
-                    "tool_search: server_name=%r not found in catalog "
-                    "(case-insensitive lookup failed)",
-                    server_name,
-                )
-                return []
-            if canonical_server != server_name:
-                logger.debug(
-                    "tool_search: server_name=%r canonicalized to %r",
-                    server_name,
-                    canonical_server,
-                )
-
-        # Start with all tools or server-filtered tools
-        candidates = (
-            self._tools_by_server.get(canonical_server, []) if canonical_server else self._tools
-        )
-
-        # Apply allowlist filtering
-        if allowlist:
-            allowlist_set = set(allowlist)
-            candidates = [
-                t for t in candidates if self._descriptor_matches_allowlist(t, allowlist_set)
-            ]
-
-        if not candidates:
-            return []
-
-        # If no query, return first top_k (stable order)
-        if not query or not query.strip():
-            return candidates[:top_k]
-
-        # Score and rank candidates via the intent-aware scorer, unwrapping tools.
-        return [item.tool for item in self.search_scored(query, top_k, server_name, allowlist)]
-
-    def search_scored(
-        self,
-        query: str,
-        top_k: int = 5,
-        server_name: str | None = None,
-        allowlist: list[str] | None = None,
-    ) -> list[ToolSearchScore]:
-        """Like search(), but returns ToolSearchScore objects.
-
-        Each result carries the descriptor (``.tool``), the numeric score,
-        confidence band, match reasons, capability profile, and autoload
-        eligibility, so tool_search can build compact model-facing results and
-        gate autoloading on a single high-confidence recommendation.
-        """
-        # Canonicalize server_name case-insensitively
-        canonical_server = self.resolve_server_name(server_name) if server_name else None
-        if server_name and canonical_server is None:
-            return []
-
-        candidates = (
-            self._tools_by_server.get(canonical_server, []) if canonical_server else self._tools
-        )
-
-        if allowlist:
-            allowlist_set = set(allowlist)
-            candidates = [
-                tool
-                for tool in candidates
-                if self._descriptor_matches_allowlist(tool, allowlist_set)
-            ]
-
-        if not query or not query.strip():
-            return []
-
-        return rank_tool_candidates(query=query, candidates=candidates)[:top_k]
-
-    def filter_by_allowlist(
-        self,
-        tools: list[ToolDescriptor],
-        allowlist: list[str],
-    ) -> list[ToolDescriptor]:
-        """
-        Filter tools by an allowlist.
-
-        Allowlist can contain:
-        - Tool names (e.g., "tavily_search")
-        - Server names (e.g., "tavily") - matches all tools from that server
-        """
-        if not allowlist:
-            return tools
-
-        allowlist_set = set(allowlist)
-
-        return [t for t in tools if self._descriptor_matches_allowlist(t, allowlist_set)]
-
-    def list_all(self, allowlist: list[str] | None = None) -> list[ToolDescriptor]:
-        if allowlist:
-            return self.filter_by_allowlist(self._tools, allowlist)
         return list(self._tools)
 
     @property
     def tool_count(self) -> int:
         return len(self._tools)
+
+    def server_description(self, server_name: str) -> str:
+        """The configured description of one server, or an empty string."""
+        return self._server_descriptions.get(server_name, "").strip()
 
     @property
     def generation(self) -> int:

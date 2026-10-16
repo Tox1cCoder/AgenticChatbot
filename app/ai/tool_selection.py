@@ -199,39 +199,64 @@ def visible_client_tools(
 # ---------------------------------------------------------------------------
 
 
-async def _server_snapshot(policy: ToolLoadingPolicy) -> tuple[tuple[ToolDescriptor, ...], int]:
+async def load_server_catalog() -> Any | None:
+    """The live server catalog, or None when it cannot be read."""
     try:
-        catalog = await get_tool_catalog(await get_global_mcp_manager())
-        descriptors = catalog.list_all()
-        generation = catalog.generation
+        return await get_tool_catalog(await get_global_mcp_manager())
     except Exception as exc:
         logger.error("Server tool catalog unavailable for this request: %s", exc)
-        return (), get_mcp_tools_generation()
-    authorized = tuple(
-        dataclasses.replace(tool) for tool in descriptors if server_tool_allowed(tool, policy)
-    )
-    return authorized, generation
+        return None
 
 
-def _client_snapshot(
-    ctx: ToolContext, policy: ToolLoadingPolicy
-) -> tuple[tuple[ClientToolDescriptor, ...], str | None, int | None]:
+def load_client_catalog(ctx: ToolContext) -> Any | None:
+    """The requesting device's client catalog, or None without a usable session."""
     if not (ctx.device_id and ctx.user_id):
-        return (), None, None
+        return None
     try:
-        catalog = get_client_tool_catalog(str(ctx.device_id), str(ctx.user_id))
-        descriptors = catalog.list_all()
-        session_id = catalog.session_id or None
-        version = catalog.catalog_version
+        return get_client_tool_catalog(str(ctx.device_id), str(ctx.user_id))
     except Exception as exc:
         logger.warning("Client tool catalog unavailable for this request: %s", exc)
-        return (), None, None
-    if session_id is None:
-        return (), None, None
-    authorized = tuple(
-        dataclasses.replace(tool) for tool in descriptors if client_tool_allowed(tool, policy)
+        return None
+
+
+def snapshot_from_catalogs(
+    *,
+    server_catalog: Any | None,
+    client_catalog: Any | None,
+    policy: ToolLoadingPolicy,
+) -> ToolCatalogSnapshot:
+    """Copy the authorized descriptors of already-read catalogs.
+
+    A missing catalog yields an empty origin. Allowlists are applied here with
+    their exact meaning, rather than through the catalogs' own allowlist
+    parameters, which treat an empty list as unrestricted.
+    """
+    server_tools: tuple[ToolDescriptor, ...] = ()
+    generation = get_mcp_tools_generation()
+    if server_catalog is not None:
+        generation = server_catalog.generation
+        server_tools = tuple(
+            dataclasses.replace(tool)
+            for tool in server_catalog.list_all()
+            if server_tool_allowed(tool, policy)
+        )
+
+    client_tools: tuple[ClientToolDescriptor, ...] = ()
+    session_id = getattr(client_catalog, "session_id", None) or None
+    version = getattr(client_catalog, "catalog_version", None) if session_id else None
+    if session_id:
+        client_tools = tuple(
+            dataclasses.replace(tool)
+            for tool in client_catalog.list_all()
+            if client_tool_allowed(tool, policy)
+        )
+    return ToolCatalogSnapshot(
+        server_tools=server_tools,
+        client_tools=client_tools,
+        server_generation=generation,
+        client_session_id=session_id,
+        client_catalog_version=version,
     )
-    return authorized, session_id, version
 
 
 async def acquire_tool_catalog_snapshot(
@@ -246,17 +271,11 @@ async def acquire_tool_catalog_snapshot(
     policy or falls back to another device.
     """
     client_only = is_client_only_scope(device_id=ctx.device_id, tool_scope=ctx.tool_scope)
-    if client_only:
-        server_tools, generation = (), get_mcp_tools_generation()
-    else:
-        server_tools, generation = await _server_snapshot(policy)
-    client_tools, session_id, version = _client_snapshot(ctx, policy)
-    return ToolCatalogSnapshot(
-        server_tools=server_tools,
-        client_tools=client_tools,
-        server_generation=generation,
-        client_session_id=session_id,
-        client_catalog_version=version,
+    server_catalog = None if client_only else await load_server_catalog()
+    return snapshot_from_catalogs(
+        server_catalog=server_catalog,
+        client_catalog=load_client_catalog(ctx),
+        policy=policy,
     )
 
 

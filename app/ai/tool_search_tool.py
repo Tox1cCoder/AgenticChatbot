@@ -5,43 +5,49 @@ This module provides unified tool search across BOTH server-side MCP tools
 AND client device tools. The search behavior is consistent regardless of
 tool origin - the only difference is the tool list available on each device.
 
-Key features:
-- Searches server MCP tools (from McpToolCatalog)
-- Searches client device tools (from ClientToolCatalog) when a device is connected
-- Results include origin information (server_mcp, client_mcp)
-- Autoloading works for both server and client tools
+Modes:
+- inventory: no query and no server — server summaries, nothing loaded
+- per_server_inventory: one server's tools, nothing loaded
+- discovery: ranked results; the first eligible ones load through the shared
+  loader in ``tool_selection``
+- select: exact names load through the same loader, independent of ranking
 """
 
 import json
 import logging
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 
 from ..core.config import settings
-from .client_tool_catalog import ClientToolReference, get_client_tool_catalog
+from .client_tool_catalog import get_client_tool_catalog
 from .deferred_tool_state import get_deferred_tool_state
 from .mcp_registry import get_global_mcp_manager
-from .mcp_tool_catalog import (
-    ToolReference,
-    get_tool_catalog,
-)
-from .tool_context import get_tool_context
+from .mcp_tool_catalog import get_tool_catalog
+from .tool_context import ToolContext, get_tool_context
 from .tool_scope import is_client_only_scope
-from .tool_search_profiles import infer_query_intent, infer_tool_profile
-from .tool_search_scoring import build_query_tokens
+from .tool_search_profiles import infer_query_intent
+from .tool_search_scoring import ToolSearchScore, build_query_tokens, rank_tool_candidates
 from .tool_selection import (
+    RAW_WEB_TOOL_NAMES,
     REASON_CLIENT_CHANGED,
     REASON_NO_CLIENT_SESSION,
     REASON_SERVER_CHANGED,
     Selection,
+    ToolCatalogSnapshot,
     ToolLoadingPolicy,
     acquire_tool_catalog_snapshot,
     load_selection,
     loading_policy,
     resolve_selection,
+    server_tool_allowed,
+    server_tool_excluded,
+    snapshot_from_catalogs,
+    visible_client_tools,
+    visible_server_tools,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,17 +65,13 @@ def _compact_arg_hints(value: Any) -> str:
 
 def _serialize_tool_search_output(result: dict[str, Any]) -> str:
     payload = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
-    recommended = result.get("recommended_tool")
-    recommended_name = recommended.get("tool_name") if isinstance(recommended, dict) else None
     logger.debug(
-        "tool_search output: mode=%s response_bytes=%d results=%d "
-        "recommended=%s next_action=%s requires_refinement=%s",
+        "tool_search output: mode=%s response_bytes=%d results=%d loaded=%s next_action=%s",
         result.get("mode"),
         len(payload.encode("utf-8")),
         len(result.get("results") or []),
-        recommended_name,
+        result.get("loaded_count"),
         result.get("next_action"),
-        result.get("requires_refinement"),
     )
     return payload
 
@@ -92,13 +94,11 @@ def _search_results_refer_to_same_capability(
     MCP capability even though the client version has a `client__...` prefix.
     In that case we detect duplicates via the shared qualified tool id.
     """
-    # Use call_name for dedup — aliases differ for ambiguous same-name tools
     call_name_a = internal_a.get("call_name") or public_a.get("tool_name")
     call_name_b = internal_b.get("call_name") or public_b.get("tool_name")
     if call_name_a == call_name_b:
         return True
 
-    # Cross-origin dedup: server tool vs client tool with same underlying capability
     if bool(internal_a.get("is_client_tool")) == bool(internal_b.get("is_client_tool")):
         return False
 
@@ -163,484 +163,62 @@ class ToolSearchInput(BaseModel):
 
 
 class ToolSearchResult(BaseModel):
-    """Individual tool result from search."""
+    """Individual tool result from search or selection."""
 
     tool_name: str = Field(description="The exact name to use when calling this tool")
     description: str = Field(description="Compact purpose of the tool")
     arg_hints: str = Field(description="Summary of arguments (* = required)")
     is_loaded: bool = Field(
-        default=False, description="True if this tool was autoloaded and is ready for immediate use"
+        default=False, description="True when this tool is loaded and callable in this session"
     )
-    confidence: str = Field(
-        default="low", description="Match confidence band: high, medium, or low"
+    confidence: str | None = Field(
+        default=None, description="Discovery ranking diagnostic: high, medium, or low"
     )
     match_reasons: list[str] = Field(
-        default_factory=list, description="At most two short reasons this tool matched"
+        default_factory=list, description="Discovery diagnostic: why this tool matched"
     )
-
-
-class RecommendedTool(BaseModel):
-    """Response-level recommendation pointing at the single best loaded tool."""
-
-    tool_name: str = Field(description="The exact name to call")
-    confidence: str = Field(description="Match confidence band: high, medium, or low")
-    is_loaded: bool = Field(description="True when the recommended tool is callable this turn")
+    unavailable_reason: str | None = Field(
+        default=None, description="Why a selected tool could not be loaded"
+    )
 
 
 class ToolSearchOutput(BaseModel):
     """Output schema for the tool_search tool."""
 
-    query: str | None = Field(description="The search query used")
-    mode: str = Field(description="Search mode: discovery, inventory, or per_server_inventory")
+    query: str | None = Field(default=None, description="The search query used")
+    mode: str = Field(
+        description="discovery, inventory, per_server_inventory, or select"
+    )
     resolved_server_name: str | None = Field(
         default=None,
-        description=(
-            "Canonical server name chosen by tool_search when it can resolve a "
-            "named integration or fuzzy server identifier."
-        ),
+        description="Canonical server name tool_search resolved for a named integration.",
     )
     inventory: list[dict[str, Any]] = Field(
         default_factory=list,
-        description=(
-            "Server inventory summaries returned in inventory mode. Each item includes "
-            "server_name, description, and tool_count."
-        ),
+        description="Server summaries in inventory mode: server_name, description, tool_count.",
     )
-    recommended_tool: RecommendedTool | None = Field(
-        default=None,
-        description=(
-            "The single high-confidence loaded tool to call next, or null when the "
-            "search should be refined."
-        ),
+    results: list[ToolSearchResult] = Field(description="Matching or selected tools")
+    not_found: list[str] = Field(
+        default_factory=list, description="Select mode: names not available in this scope"
     )
-    results: list[ToolSearchResult] = Field(description="List of matching tools")
-    requires_refinement: bool = Field(
-        description="True when no loaded high-confidence recommendation is available"
+    ambiguous: dict[str, list[str]] = Field(
+        default_factory=dict, description="Select mode: raw names matching several tools"
     )
-    next_action: str = Field(
-        description="call_recommended_tool, refine_search, or inspect_inventory"
+    excluded: list[str] = Field(
+        default_factory=list, description="Select mode: names intentionally not offered here"
     )
-    loaded_count: int = Field(
-        description="Number of tools that were autoloaded and ready for immediate use"
+    next_action: str = Field(description="call_a_loaded_tool, refine_search, or inspect_inventory")
+    loaded_count: int = Field(description="Distinct returned results that are loaded now")
+    more_available: bool = Field(
+        default=False, description="True if more results exist beyond the returned list"
     )
-    more_available: bool = Field(description="True if more results exist beyond the returned list")
-    guidance: str | None = Field(
-        default=None, description="Recovery guidance when provider tools are intentionally hidden"
-    )
+    error: str | None = Field(default=None, description="Why a request was rejected")
+    guidance: str | None = Field(default=None, description="What to do next")
 
 
-async def _execute_tool_search(
-    query: str | None = None,
-    top_k: int | None = None,
-    server_name: str | None = None,
-    allowlist: list[str] | None = None,
-    server_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
-    client_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
-    excluded_tool_names: set[str] | frozenset[str] | None = None,
-    select: list[str] | None = None,
-    allow_raw_web_tools: bool = False,
-) -> dict[str, Any]:
-    """
-    Core implementation of tool search logic.
-
-    Searches BOTH server MCP tools AND client device tools (if a device is connected).
-    Results are merged and ranked by relevance.
-
-    Args:
-        query: Search query (None for list all)
-        top_k: Max results to return
-        server_name: Optional server filter
-        allowlist: Optional per-agent allowlist filter applied to both origins
-        server_allowlist: Optional server-only allowlist; ``None`` allows all
-        client_allowlist: Optional client-only allowlist; ``None`` allows all
-
-    Returns:
-        Dict with search results and metadata
-    """
-    if select is not None:
-        policy = _factory_policy(
-            allowlist=allowlist,
-            server_allowlist=server_allowlist,
-            client_allowlist=client_allowlist,
-            excluded_tool_names=excluded_tool_names,
-            allow_raw_web_tools=allow_raw_web_tools,
-        )
-        return await _execute_selection(select, server_name=server_name, policy=policy)
-
-    start_time = time.time()
-    effective_server_allowlist = (
-        allowlist if server_allowlist is _ALLOWLIST_UNSET else server_allowlist
-    )
-    effective_client_allowlist = (
-        allowlist if client_allowlist is _ALLOWLIST_UNSET else client_allowlist
-    )
-    excluded = set(excluded_tool_names or ())
-    # Catalogs treat an empty allowlist as "no filter". For explicit per-origin
-    # scoping an empty list must mean "no tools from this origin".
-    if server_allowlist is not _ALLOWLIST_UNSET and effective_server_allowlist == []:
-        effective_server_allowlist = ["__custom_agent_no_server_tools__"]
-    if client_allowlist is not _ALLOWLIST_UNSET and effective_client_allowlist == []:
-        effective_client_allowlist = ["__custom_agent_no_client_tools__"]
-    # Get tool context for conversation-scoped loading
-    ctx = get_tool_context()
-    conversation_id = ctx.conversation_id
-    agent_key = ctx.agent_key
-    device_id = ctx.device_id
-    user_id = ctx.user_id
-    client_only_scope = is_client_only_scope(
-        device_id=device_id,
-        tool_scope=getattr(ctx, "tool_scope", None),
-    )
-    resolved_server_name: str | None = None
-
-    # Get the MCP manager and catalog for SERVER tools
-    unavailable_servers: list[str] = []
-    server_results = []
-    catalog = None
-    is_inventory_mode = not query or not str(query).strip()
-    is_per_server_inventory = is_inventory_mode and bool(server_name)
-    if is_inventory_mode:
-        default_top_k = settings.mcp_tool_search_inventory_default_top_k
-        max_top_k = settings.mcp_tool_search_inventory_max_top_k
-    else:
-        default_top_k = settings.mcp_tool_search_default_top_k
-        max_top_k = settings.mcp_tool_search_max_top_k
-    autoload_top_k = settings.mcp_tool_search_autoload_top_k
-    effective_top_k = top_k if top_k is not None else default_top_k
-    effective_top_k = max(1, min(effective_top_k, max_top_k))
-
-    if not client_only_scope:
-        try:
-            mcp_manager = await get_global_mcp_manager()
-            catalog = await get_tool_catalog(mcp_manager)
-
-            # Resolve server identifiers before deciding between discovery and
-            # inventory modes so broad integration queries like "Canva" or
-            # plausible variants like "excel-server" can use the correct server
-            # scope without hard-coded aliases.
-            if server_name and hasattr(catalog, "resolve_server_name"):
-                resolved_server_name = catalog.resolve_server_name(server_name)
-                if resolved_server_name:
-                    server_name = resolved_server_name
-            elif query and hasattr(catalog, "resolve_server_name"):
-                resolved_server_name = catalog.resolve_server_name(query)
-                if resolved_server_name:
-                    query_tokens = build_query_tokens(query)[1]
-                    server_name = resolved_server_name
-                    if len(query_tokens) <= 1:
-                        query = None
-                        is_inventory_mode = True
-                        is_per_server_inventory = True
-                        default_top_k = settings.mcp_tool_search_inventory_default_top_k
-                        max_top_k = settings.mcp_tool_search_inventory_max_top_k
-                        effective_top_k = top_k if top_k is not None else default_top_k
-                        effective_top_k = max(1, min(effective_top_k, max_top_k))
-
-            # Log query if enabled (gated on mcp_tool_search_log_queries)
-            if settings.mcp_tool_search_log_queries:
-                mode_label = (
-                    "inventory"
-                    if is_inventory_mode and not is_per_server_inventory
-                    else "per_server_inventory"
-                    if is_per_server_inventory
-                    else "discovery"
-                )
-                logger.info(
-                    "tool_search: mode=%s query=%r top_k=%d server=%s "
-                    "resolved_server=%s conversation=%s agent=%s device=%s",
-                    mode_label,
-                    query,
-                    effective_top_k,
-                    server_name,
-                    resolved_server_name,
-                    conversation_id,
-                    agent_key,
-                    device_id[:8] if device_id else None,
-                )
-
-            # Global inventory mode: return server summaries without searching tools
-            if is_inventory_mode and not is_per_server_inventory:
-                inventory = catalog.get_server_inventory(allowlist=effective_server_allowlist)
-                latency_ms = (time.time() - start_time) * 1000
-                if settings.mcp_tool_search_log_queries:
-                    logger.info(
-                        "tool_search inventory mode: latency=%.1fms servers=%d",
-                        latency_ms,
-                        len(inventory),
-                    )
-                return {
-                    "query": None,
-                    "mode": "inventory",
-                    "resolved_server_name": resolved_server_name,
-                    "inventory": inventory,
-                    "recommended_tool": None,
-                    "results": [],
-                    "requires_refinement": False,
-                    "next_action": "inspect_inventory",
-                    "loaded_count": 0,
-                    "more_available": False,
-                }
-
-            # Search server tools (discovery or per-server inventory mode)
-            # Use search_scored() when available so we have real scores for autoload gating
-            if query and hasattr(catalog, "search_scored"):
-                server_results = catalog.search_scored(
-                    query=query,
-                    top_k=effective_top_k * 2,
-                    server_name=server_name,
-                    allowlist=effective_server_allowlist,
-                )
-            else:
-                server_results = catalog.search(
-                    query=query,
-                    top_k=effective_top_k * 2,
-                    server_name=server_name,
-                    allowlist=effective_server_allowlist,
-                )
-        except Exception as e:
-            logger.error("Failed to get server tool catalog: %s", e)
-            unavailable_servers.append("all_server")
-
-    # Get CLIENT tools if device is connected
-    client_results = []
-    client_catalog = None
-
-    if device_id and user_id:
-        try:
-            client_catalog = get_client_tool_catalog(device_id, user_id)
-            if client_only_scope and server_name and hasattr(client_catalog, "resolve_server_name"):
-                resolved_client_server_name = client_catalog.resolve_server_name(server_name)
-                if resolved_client_server_name:
-                    server_name = resolved_client_server_name
-            if client_catalog.tool_count > 0:
-                if client_only_scope and is_inventory_mode and not is_per_server_inventory:
-                    inventory = client_catalog.get_server_inventory(
-                        allowlist=effective_client_allowlist
-                    )
-                    return {
-                        "query": None,
-                        "mode": "inventory",
-                        "resolved_server_name": resolved_server_name,
-                        "inventory": inventory,
-                        "recommended_tool": None,
-                        "results": [],
-                        "requires_refinement": False,
-                        "next_action": "inspect_inventory",
-                        "loaded_count": 0,
-                        "more_available": False,
-                    }
-                if query and hasattr(client_catalog, "search_scored"):
-                    client_results = client_catalog.search_scored(
-                        query=query,
-                        top_k=effective_top_k * 2,  # Request extra for merging
-                        server_name=server_name,
-                        allowlist=effective_client_allowlist,
-                    )
-                else:
-                    client_results = client_catalog.search(
-                        query=query,
-                        top_k=effective_top_k * 2,  # Request extra for merging
-                        server_name=server_name,
-                        allowlist=effective_client_allowlist,
-                    )
-                logger.debug(
-                    "tool_search: found %d client tools from device %s",
-                    len(client_results),
-                    device_id[:8],
-                )
-        except Exception as e:
-            logger.warning("Failed to search client tool catalog: %s", e)
-
-    # Merge and rank results from both sources
-    # Returns both public (for model) and internal (for autoloading) versions
-    public_results, internal_results = _merge_search_results(
-        server_results=[] if client_only_scope else server_results,
-        client_results=client_results,
-        query=query,
-        top_k=effective_top_k + 1,  # Request one extra to detect truncation
-    )
-
-    filtered_web_tools = False
-    if excluded:
-        from .deferred_tool_binding import RAW_WEB_TOOL_NAMES
-
-        filtered_web_tools = any(
-            internal.get("tool_name") in (excluded & RAW_WEB_TOOL_NAMES)
-            for internal in internal_results
-        )
-        kept_pairs = [
-            (public, internal)
-            for public, internal in zip(public_results, internal_results, strict=True)
-            if public.get("tool_name") not in excluded
-            and public.get("call_name") not in excluded
-            and internal.get("tool_name") not in excluded
-            and internal.get("call_name") not in excluded
-        ]
-        public_results = [public for public, _ in kept_pairs]
-        internal_results = [internal for _, internal in kept_pairs]
-
-    # Check if truncated
-    truncated = len(public_results) > effective_top_k
-    if truncated:
-        public_results = public_results[:effective_top_k]
-        internal_results = internal_results[:effective_top_k]
-
-    # Determine which tools to autoload (gated on autoload relevance threshold)
-    autoload_min_score = settings.mcp_tool_search_autoload_min_relevance_score
-    autoload_server_refs: list[ToolReference] = []
-    autoload_client_refs: list[ClientToolReference] = []
-
-    for internal in internal_results[:autoload_top_k]:
-        is_client = internal.get("is_client_tool", False)
-        tool_name = internal.get("tool_name", "")
-        srv_name = internal.get("server_name", "")
-        tool_score = float(internal.get("_score", 0.0))
-
-        # Gate autoloading on the stricter autoload threshold (secondary safety
-        # floor for backward compatibility with unscored/legacy results).
-        if tool_score < autoload_min_score:
-            if settings.mcp_tool_search_log_queries:
-                logger.debug(
-                    "tool_search: skipping autoload for '%s' (score=%.2f < threshold=%.2f)",
-                    tool_name,
-                    tool_score,
-                    autoload_min_score,
-                )
-            continue
-
-        # Scored results carry explicit eligibility: only the single
-        # high-confidence recommended candidate is eligible, so we no longer
-        # broadly autoload the first N candidates. Legacy/plain results have no
-        # eligibility flag (None) and fall back to the score floor above.
-        if internal.get("_autoload_eligible") is False:
-            continue
-
-        if is_client:
-            # Client tool
-            autoload_client_refs.append(
-                ClientToolReference(
-                    tool_name=tool_name,
-                    server_name=srv_name,
-                    device_id=internal.get("device_id", device_id or ""),
-                    session_id=internal.get("session_id", ""),
-                    catalog_version=int(internal.get("catalog_version") or 0),
-                    tool_instance_id=internal.get("tool_instance_id", ""),
-                )
-            )
-        else:
-            # Server tool - skip autoloading ambiguous tools without an alias
-            # (they can still be autoloaded once they have a call_name alias)
-            call_name = internal.get("call_name") or tool_name
-            if (
-                catalog
-                and catalog.is_ambiguous(tool_name)
-                and call_name == tool_name
-                and not server_name
-            ):
-                logger.debug(
-                    "Skipping autoload for ambiguous tool '%s' (multiple servers, no alias)",
-                    tool_name,
-                )
-                continue
-            autoload_server_refs.append(
-                ToolReference(tool_name=tool_name, server_name=srv_name, call_name=call_name)
-            )
-
-    # Autoload tools into deferred state
-    # is_loaded is derived from ACTUAL successful loads, not preselected candidates
-    actually_loaded_names: set[str] = set()
-    loaded_count = 0
-    if conversation_id and (autoload_server_refs or autoload_client_refs):
-        state = get_deferred_tool_state()
-
-        # Autoload server tools
-        if autoload_server_refs:
-            loaded_refs = state.autoload(
-                conversation_id=conversation_id,
-                agent_key=agent_key,
-                references=autoload_server_refs,
-            )
-            loaded_count += len(loaded_refs)
-            for ref in loaded_refs:
-                # Track by call_name (the invokable alias, or tool_name if unambiguous)
-                actually_loaded_names.add(getattr(ref, "call_name", None) or ref.tool_name)
-
-        # Autoload client tools
-        if autoload_client_refs:
-            loaded_client_refs = state.autoload_client_tools(
-                conversation_id=conversation_id,
-                agent_key=agent_key,
-                references=autoload_client_refs,
-                device_id=device_id,
-                session_id=client_catalog.session_id if client_catalog is not None else None,
-                user_id=user_id,
-            )
-            loaded_count += len(loaded_client_refs)
-            for ref in loaded_client_refs:
-                actually_loaded_names.add(ref.tool_name)
-
-    # Mark which tools in the public results are loaded (truthful: from actual loads)
-    # Public tool_name is the call_name (alias for ambiguous tools, raw name otherwise)
-    for result in public_results:
-        if (
-            result["tool_name"] in actually_loaded_names
-            or result.get("call_name") in actually_loaded_names
-        ):
-            result["is_loaded"] = True
-
-    latency_ms = (time.time() - start_time) * 1000
-
-    # Log search completion with metrics (internal logging only)
-    logger.debug(
-        "tool_search completed: latency=%.1fms results=%d (server=%d, client=%d) "
-        "loaded=%d truncated=%s conversation=%s agent=%s",
-        latency_ms,
-        len(public_results),
-        len(server_results),
-        len(client_results),
-        loaded_count,
-        truncated,
-        conversation_id,
-        agent_key,
-    )
-
-    # Return clean results for model consumption
-    # NO internal metadata like server_name, origin, generation, etc.
-    mode = "per_server_inventory" if is_per_server_inventory else "discovery"
-    recommended_tool, requires_refinement, next_action = _build_recommendation(
-        public_results,
-        internal_results,
-    )
-    result = {
-        "query": query,
-        "mode": mode,
-        "recommended_tool": recommended_tool,
-        "results": public_results,
-        "requires_refinement": requires_refinement,
-        "next_action": next_action,
-        "loaded_count": loaded_count,
-        "more_available": truncated,
-    }
-    if resolved_server_name:
-        result["resolved_server_name"] = resolved_server_name
-    if filtered_web_tools:
-        result["guidance"] = (
-            "Raw web providers are intentionally hidden from discovery; refining this query "
-            "will not expose them. Use web_search directly for web and image search and "
-            "web_open for page content if those tools are bound. Otherwise, hand off to a "
-            "web-capable agent."
-        )
-    if settings.mcp_tool_search_debug_scores:
-        result["debug_scores"] = [
-            {
-                "tool_name": public.get("tool_name"),
-                "score": internal.get("_score"),
-                "confidence": internal.get("_confidence"),
-                "reasons": internal.get("_match_reasons", []),
-            }
-            for public, internal in zip(public_results, internal_results, strict=False)
-        ]
-    return result
+# ---------------------------------------------------------------------------
+# Request policy
+# ---------------------------------------------------------------------------
 
 
 def _factory_policy(
@@ -664,6 +242,11 @@ def _factory_policy(
         excluded_tool_names=excluded_tool_names,
         allow_raw_web_tools=allow_raw_web_tools,
     )
+
+
+# ---------------------------------------------------------------------------
+# Select mode
+# ---------------------------------------------------------------------------
 
 
 def _normalize_select(select: list[str], server_name: str | None) -> tuple[list[str], str | None]:
@@ -716,6 +299,12 @@ def _selection_guidance(selection: Selection) -> str | None:
     return " ".join(parts) or None
 
 
+def _next_action(results: list[dict[str, Any]]) -> tuple[int, str]:
+    """``(loaded_count, next_action)`` for discovery and select responses."""
+    loaded_count = len({result["tool_name"] for result in results if result.get("is_loaded")})
+    return loaded_count, "call_a_loaded_tool" if loaded_count else "refine_search"
+
+
 def _selection_response(
     selection: Selection | None = None,
     *,
@@ -723,7 +312,7 @@ def _selection_response(
 ) -> dict[str, Any]:
     selection = selection or Selection()
     results = [] if error else selection.results
-    loaded_count = len({result["tool_name"] for result in results if result.get("is_loaded")})
+    loaded_count, next_action = _next_action(results)
     response: dict[str, Any] = {
         "mode": "select",
         "results": results,
@@ -731,7 +320,7 @@ def _selection_response(
         "ambiguous": selection.ambiguous,
         "excluded": selection.excluded,
         "loaded_count": loaded_count,
-        "next_action": "call_a_loaded_tool" if loaded_count else "refine_search",
+        "next_action": next_action,
     }
     if error:
         response["error"] = error
@@ -768,120 +357,246 @@ async def _execute_selection(
     return _selection_response(selection)
 
 
-def _public_result_from_scored(item: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+# ---------------------------------------------------------------------------
+# Search request: catalogs, server scope and mode
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _SearchCatalogs:
+    server: Any | None
+    client: Any | None
+    snapshot: ToolCatalogSnapshot
+
+
+@dataclass
+class _SearchRequest:
+    query: str | None
+    top_k: int
+    mode: str
+    scoped: bool = False
+    server_scope: str | None = None
+    client_scope: str | None = None
+
+    @property
+    def resolved_server_name(self) -> str | None:
+        return self.server_scope or self.client_scope
+
+
+async def _read_catalogs(ctx: ToolContext, policy: ToolLoadingPolicy) -> _SearchCatalogs:
+    """The live catalogs this request may read, and their authorized snapshot."""
+    server_catalog = None
+    if not is_client_only_scope(device_id=ctx.device_id, tool_scope=ctx.tool_scope):
+        try:
+            server_catalog = await get_tool_catalog(await get_global_mcp_manager())
+        except Exception as exc:
+            logger.error("Failed to get server tool catalog: %s", exc)
+    client_catalog = None
+    if ctx.device_id and ctx.user_id:
+        try:
+            client_catalog = get_client_tool_catalog(str(ctx.device_id), str(ctx.user_id))
+        except Exception as exc:
+            logger.warning("Failed to read client tool catalog: %s", exc)
+    snapshot = snapshot_from_catalogs(
+        server_catalog=server_catalog, client_catalog=client_catalog, policy=policy
+    )
+    return _SearchCatalogs(server=server_catalog, client=client_catalog, snapshot=snapshot)
+
+
+def _bounded_top_k(top_k: int | None, *, inventory: bool) -> int:
+    if inventory:
+        default, maximum = (
+            settings.mcp_tool_search_inventory_default_top_k,
+            settings.mcp_tool_search_inventory_max_top_k,
+        )
+    else:
+        default, maximum = (
+            settings.mcp_tool_search_default_top_k,
+            settings.mcp_tool_search_max_top_k,
+        )
+    return max(1, min(top_k if top_k is not None else default, maximum))
+
+
+def _visible_server_scope(catalog: Any | None, name: str, visible: set[str]) -> str | None:
+    """A catalog's resolution of ``name``, kept only when it names a visible server.
+
+    Resolution runs on the live catalog; checking the answer against visible
+    servers keeps a forbidden server's name out of the response.
+    """
+    resolve = getattr(catalog, "resolve_server_name", None)
+    if resolve is None:
+        return None
+    try:
+        resolved = resolve(name)
+    except Exception as exc:
+        logger.debug("Server name resolution failed for %r: %s", name, exc)
+        return None
+    return resolved if resolved in visible else None
+
+
+def _plan_request(
+    *,
+    query: str | None,
+    top_k: int | None,
+    server_name: str | None,
+    catalogs: _SearchCatalogs,
+    policy: ToolLoadingPolicy,
+) -> _SearchRequest:
+    """Normalize the query, resolve any server scope, and choose the mode."""
+    query = query.strip() if query and query.strip() else None
+    server_name = server_name.strip() if server_name and server_name.strip() else None
+    servers = {tool.server_name for tool in visible_server_tools(catalogs.snapshot, policy)}
+    clients = {tool.server_name for tool in visible_client_tools(catalogs.snapshot, policy)}
+
+    request = _SearchRequest(query=query, top_k=0, mode="discovery")
+    if server_name:
+        request.scoped = True
+        request.server_scope = _visible_server_scope(catalogs.server, server_name, servers)
+        request.client_scope = _visible_server_scope(catalogs.client, server_name, clients)
+    elif query:
+        inferred = _visible_server_scope(catalogs.server, query, servers)
+        if inferred:
+            request.scoped = True
+            request.server_scope = inferred
+            request.client_scope = _visible_server_scope(catalogs.client, inferred, clients)
+            if len(build_query_tokens(query)[1]) <= 1:
+                request.query = None
+
+    if request.query is None:
+        request.mode = "per_server_inventory" if request.scoped else "inventory"
+    request.top_k = _bounded_top_k(top_k, inventory=request.query is None)
+    return request
+
+
+def _scoped_tools(
+    request: _SearchRequest, snapshot: ToolCatalogSnapshot, policy: ToolLoadingPolicy
+) -> tuple[list[Any], list[Any]]:
+    servers = visible_server_tools(snapshot, policy)
+    clients = visible_client_tools(snapshot, policy)
+    if request.scoped:
+        servers = [tool for tool in servers if tool.server_name == request.server_scope]
+        clients = [tool for tool in clients if tool.server_name == request.client_scope]
+    return servers, clients
+
+
+def _currently_loaded(ctx: ToolContext, snapshot: ToolCatalogSnapshot) -> set[str]:
+    """Public names already loaded in this conversation's current scope."""
+    if not ctx.conversation_id:
+        return set()
+    return set(
+        get_deferred_tool_state().get_all_loaded_tool_names(
+            ctx.conversation_id,
+            ctx.agent_key,
+            device_id=ctx.device_id,
+            session_id=snapshot.client_session_id,
+            user_id=ctx.user_id,
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# Inventory modes: never load
+# ---------------------------------------------------------------------------
+
+
+def _inventory_response(
+    request: _SearchRequest,
+    catalogs: _SearchCatalogs,
+    policy: ToolLoadingPolicy,
+    ctx: ToolContext,
+) -> dict[str, Any]:
+    """Server summaries counted from visible tools only."""
+    client_only = is_client_only_scope(device_id=ctx.device_id, tool_scope=ctx.tool_scope)
+    tools = (
+        visible_client_tools(catalogs.snapshot, policy)
+        if client_only
+        else visible_server_tools(catalogs.snapshot, policy)
+    )
+    by_server: dict[str, list[Any]] = {}
+    for descriptor in tools:
+        by_server.setdefault(descriptor.server_name, []).append(descriptor)
+
+    describe = getattr(catalogs.server, "server_description", None)
+    inventory = []
+    for server_name in sorted(by_server):
+        description = ""
+        if not client_only:
+            description = (describe(server_name) if describe else "") or "Tools: " + ", ".join(
+                descriptor.tool_name for descriptor in by_server[server_name][:3]
+            )
+        inventory.append(
+            {
+                "server_name": server_name,
+                "description": description,
+                "tool_count": len(by_server[server_name]),
+            }
+        )
+    return {
+        "query": None,
+        "mode": "inventory",
+        "resolved_server_name": request.resolved_server_name,
+        "inventory": inventory,
+        "results": [],
+        "next_action": "inspect_inventory",
+        "loaded_count": 0,
+        "more_available": False,
+    }
+
+
+def _per_server_inventory_response(
+    request: _SearchRequest,
+    catalogs: _SearchCatalogs,
+    policy: ToolLoadingPolicy,
+    ctx: ToolContext,
+) -> dict[str, Any]:
+    """One server's tools in catalog order, marking those already loaded."""
+    servers, clients = _scoped_tools(request, catalogs.snapshot, policy)
+    descriptors = [*servers, *clients]
+    loaded = _currently_loaded(ctx, catalogs.snapshot)
+    results = []
+    for descriptor in descriptors[: request.top_k]:
+        public = descriptor.to_search_result()
+        public["arg_hints"] = _compact_arg_hints(public.get("arg_hints"))
+        public["is_loaded"] = public["tool_name"] in loaded
+        results.append(public)
+    response = {
+        "query": None,
+        "mode": "per_server_inventory",
+        "results": results,
+        "next_action": "inspect_inventory",
+        "loaded_count": _next_action(results)[0],
+        "more_available": len(descriptors) > request.top_k,
+    }
+    if request.resolved_server_name:
+        response["resolved_server_name"] = request.resolved_server_name
+    return response
+
+
+# ---------------------------------------------------------------------------
+# Discovery: rank visible tools, load the first eligible ones
+# ---------------------------------------------------------------------------
+
+
+def _public_result_from_scored(item: ToolSearchScore) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build (public, internal) dicts from a ToolSearchScore.
 
     The public dict uses the compact capability purpose (not a truncated raw MCP
-    prompt) and carries confidence + match reasons. The internal dict carries the
-    numeric score and autoload eligibility for the autoload pass and debug output.
+    prompt) and carries confidence + match reasons as ranking diagnostics. The
+    internal dict carries the numeric score for debug output and the capability
+    profile for discovery routing.
     """
-    score_meta = item if hasattr(item, "tool") else None
-    tool = score_meta.tool if score_meta is not None else item
+    public = item.tool.to_search_result()
+    public["description"] = item.profile.purpose[: settings.mcp_tool_search_description_max_chars]
+    public["confidence"] = item.confidence
+    public["match_reasons"] = item.match_reasons[: settings.mcp_tool_search_match_reasons_max]
+    public["arg_hints"] = _compact_arg_hints(public.get("arg_hints"))
 
-    public = tool.to_search_result()
-    if score_meta is not None:
-        public["description"] = score_meta.profile.purpose[
-            : settings.mcp_tool_search_description_max_chars
-        ]
-        public["confidence"] = score_meta.confidence
-        public["match_reasons"] = score_meta.match_reasons[
-            : settings.mcp_tool_search_match_reasons_max
-        ]
-
-    internal = tool._to_internal_result()
-    if score_meta is not None:
-        internal["_score"] = score_meta.score
-        internal["_confidence"] = score_meta.confidence
-        internal["_autoload_eligible"] = score_meta.autoload_eligible
-        internal["_match_reasons"] = list(score_meta.match_reasons)
-        internal["_capabilities"] = sorted(score_meta.profile.capabilities)
-        if settings.mcp_tool_search_debug_scores:
-            internal["_debug_score"] = {
-                "score": score_meta.score,
-                "capabilities": sorted(score_meta.profile.capabilities),
-            }
+    internal = item.tool._to_internal_result()
+    internal["_score"] = float(item.score)
+    internal["_confidence"] = item.confidence
+    internal["_match_reasons"] = list(item.match_reasons)
+    internal["_capabilities"] = sorted(item.profile.capabilities)
     return public, internal
-
-
-def _search_item_to_dicts(item: Any, idx: int) -> tuple[float, dict[str, Any], dict[str, Any]]:
-    """Normalize a merge input into (score, public_dict, internal_dict).
-
-    Accepts scored objects (``.tool``), legacy ``(descriptor, score)`` tuples, and
-    plain descriptors. Tuple/plain paths are temporary compatibility for older
-    fakes and external callers during the scored-contract migration.
-    """
-    if hasattr(item, "tool"):
-        public_dict, internal_dict = _public_result_from_scored(item)
-        real_score = float(item.score)
-    elif isinstance(item, tuple) and len(item) == 2:
-        desc, real_score = item
-        real_score = float(real_score)
-        public_dict = desc.to_search_result()
-        internal_dict = desc._to_internal_result()
-    else:
-        desc = item
-        real_score = float(1000 - idx)
-        public_dict = desc.to_search_result()
-        internal_dict = desc._to_internal_result()
-    if "_capabilities" not in internal_dict:
-        if hasattr(item, "tool"):
-            descriptor = item.tool
-        elif isinstance(item, tuple):
-            descriptor = item[0]
-        else:
-            descriptor = item
-        profile = infer_tool_profile(
-            tool_name=str(getattr(descriptor, "tool_name", getattr(descriptor, "name", "")) or ""),
-            server_name=str(getattr(descriptor, "server_name", "") or ""),
-            description=str(getattr(descriptor, "description", "") or ""),
-            arg_names=list(getattr(descriptor, "arg_names", []) or []),
-            required_arg_names=list(getattr(descriptor, "required_arg_names", []) or []),
-        )
-        internal_dict["_capabilities"] = sorted(profile.capabilities)
-    public_dict["arg_hints"] = _compact_arg_hints(public_dict.get("arg_hints"))
-    internal_dict["_score"] = real_score
-    return real_score, public_dict, internal_dict
-
-
-def _build_recommendation(
-    public_results: list[dict[str, Any]],
-    internal_results: list[dict[str, Any]],
-) -> tuple[dict[str, Any] | None, bool, str]:
-    """Decide the single recommended tool and the response-level next action.
-
-    A recommendation is only emitted when the top public result is loaded
-    (callable this turn) and high confidence, or medium confidence as the lone
-    result. Otherwise the model is told to refine the search.
-    """
-    if not public_results or not internal_results:
-        return None, True, "refine_search"
-
-    top_public = public_results[0]
-    top_internal = internal_results[0]
-    confidence = str(top_public.get("confidence") or top_internal.get("_confidence") or "low")
-    is_loaded = bool(top_public.get("is_loaded"))
-
-    if confidence == "high" and is_loaded:
-        return (
-            {
-                "tool_name": top_public["tool_name"],
-                "confidence": confidence,
-                "is_loaded": is_loaded,
-            },
-            False,
-            "call_recommended_tool",
-        )
-    if confidence == "medium" and is_loaded and len(public_results) == 1:
-        return (
-            {
-                "tool_name": top_public["tool_name"],
-                "confidence": confidence,
-                "is_loaded": is_loaded,
-            },
-            False,
-            "call_recommended_tool",
-        )
-    return None, True, "refine_search"
 
 
 _EXTERNAL_ACTION_TOOL_CAPABILITIES = {"external_open", "shell_exec"}
@@ -892,100 +607,273 @@ def _prioritize_external_action_results(
     *,
     query: str | None,
 ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """For an external-open query, rank client actions first and hold server ones back.
+
+    A server opener or shell would act on the server host rather than the
+    user's machine, so discovery does not load it; deliberate selection still
+    can. This is a routing preference, not an authorization boundary.
+    """
     intent = infer_query_intent(query)
     if "external_open" not in intent.capabilities:
         return chosen_results
 
     client_actions: list[tuple[dict[str, Any], dict[str, Any]]] = []
     remaining: list[tuple[dict[str, Any], dict[str, Any]]] = []
-
     for public, internal in chosen_results:
-        capabilities = set(internal.get("_capabilities") or [])
-        is_action_tool = bool(capabilities & _EXTERNAL_ACTION_TOOL_CAPABILITIES)
-        is_client_action = bool(internal.get("is_client_tool")) and is_action_tool
-
-        if is_action_tool and not internal.get("is_client_tool"):
-            internal["_autoload_eligible"] = False
-
-        if is_client_action:
+        is_action_tool = bool(
+            set(internal.get("_capabilities") or []) & _EXTERNAL_ACTION_TOOL_CAPABILITIES
+        )
+        if is_action_tool and internal.get("is_client_tool"):
             client_actions.append((public, internal))
-        else:
-            remaining.append((public, internal))
-
+            continue
+        if is_action_tool:
+            internal["_discovery_blocked"] = True
+        remaining.append((public, internal))
     return [*client_actions, *remaining]
 
 
 def _merge_search_results(
-    server_results: list,
-    client_results: list,
+    server_results: list[ToolSearchScore],
+    client_results: list[ToolSearchScore],
     query: str | None,
     top_k: int,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
-    Merge search results from server and client catalogs.
+    Merge ranked server and client results.
 
-    Accepts either plain descriptor lists (from search()) or scored tuples
-    (descriptor, score) from search_scored(). Results are interleaved by
-    relevance score, duplicate capabilities are collapsed, and the final list
-    is truncated to top_k.
-
-    Args:
-        server_results: Results from McpToolCatalog.search() or search_scored()
-        client_results: Results from ClientToolCatalog.search() or search_scored()
-        query: The original search query
-        top_k: Maximum results to return
-
-    Returns:
-        Tuple of (public_results, internal_results):
-        - public_results: Clean results for model consumption (no internal metadata)
-        - internal_results: Full results with server_name, score, etc. for autoloading
+    Results are interleaved by score (server first on a tie), duplicate
+    capabilities collapse onto the client variant, and the list is truncated to
+    ``top_k``. Returns ``(public_results, internal_results)``.
     """
-    # Convert to internal result dicts with scoring
-    merged: list[tuple[float, int, dict, dict]] = []  # (score, source, public, internal)
+    merged = [
+        (float(item.score), source, *_public_result_from_scored(item))
+        for source, results in ((0, server_results), (1, client_results))
+        for item in results
+    ]
+    merged.sort(key=lambda entry: (-entry[0], entry[1]))
 
-    # Process server results (already sorted by relevance)
-    for idx, item in enumerate(server_results):
-        real_score, public_dict, internal_dict = _search_item_to_dicts(item, idx)
-        merged.append((real_score, 0, public_dict, internal_dict))  # 0 = server (prefer on tie)
-
-    # Process client results
-    for idx, item in enumerate(client_results):
-        real_score, public_dict, internal_dict = _search_item_to_dicts(item, idx)
-        merged.append((real_score, 1, public_dict, internal_dict))  # 1 = client
-
-    # Sort by score descending, then by source (server first on tie)
-    merged.sort(key=lambda x: (-x[0], x[1]))
-
-    chosen_results: list[tuple[dict[str, Any], dict[str, Any]]] = []
-
+    chosen: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for _, _, public, internal in merged:
-        duplicate_index = None
-        for idx, (existing_public, existing_internal) in enumerate(chosen_results):
-            if _search_results_refer_to_same_capability(
-                public,
-                internal,
-                existing_public,
-                existing_internal,
-            ):
-                duplicate_index = idx
-                break
+        duplicate = next(
+            (
+                index
+                for index, (existing_public, existing_internal) in enumerate(chosen)
+                if _search_results_refer_to_same_capability(
+                    public, internal, existing_public, existing_internal
+                )
+            ),
+            None,
+        )
+        if duplicate is None:
+            chosen.append((public, internal))
+        elif _prefer_search_result_candidate(internal, chosen[duplicate][1]):
+            chosen[duplicate] = (public, internal)
 
-        if duplicate_index is None:
-            chosen_results.append((public, internal))
+    chosen = _prioritize_external_action_results(chosen, query=query)[:top_k]
+    return [public for public, _ in chosen], [internal for _, internal in chosen]
+
+
+def _autoload_names(
+    public_results: list[dict[str, Any]], internal_results: list[dict[str, Any]]
+) -> list[str]:
+    """The first eligible returned results, within the autoload count and each pool."""
+    limit = settings.mcp_tool_search_autoload_top_k
+    capacity = settings.mcp_tool_search_max_loaded_tools_per_conversation
+    per_origin = {True: 0, False: 0}
+    names: list[str] = []
+    for public, internal in zip(public_results, internal_results, strict=True):
+        if len(names) >= limit:
+            break
+        is_client = bool(internal.get("is_client_tool"))
+        if internal.get("_discovery_blocked") or per_origin[is_client] >= capacity:
             continue
+        per_origin[is_client] += 1
+        names.append(public["tool_name"])
+    return names
 
-        existing_public, existing_internal = chosen_results[duplicate_index]
-        if _prefer_search_result_candidate(internal, existing_internal):
-            chosen_results[duplicate_index] = (public, internal)
 
-    chosen_results = _prioritize_external_action_results(
-        chosen_results,
-        query=query,
+async def _load_discovered(
+    names: list[str],
+    *,
+    snapshot: ToolCatalogSnapshot,
+    policy: ToolLoadingPolicy,
+    ctx: ToolContext,
+) -> set[str]:
+    if not names:
+        return set()
+    selection = resolve_selection(names, snapshot=snapshot, policy=policy)
+    try:
+        return await load_selection(selection, snapshot=snapshot, ctx=ctx, policy=policy)
+    except ValueError as exc:
+        logger.warning("tool_search could not load discovered tools: %s", exc)
+        return set()
+
+
+def _hides_raw_web_match(
+    request: _SearchRequest, snapshot: ToolCatalogSnapshot, policy: ToolLoadingPolicy
+) -> bool:
+    """Whether an excluded raw web provider would have matched this query."""
+    if policy.allow_raw_web_tools or not request.query:
+        return False
+    hidden = [
+        tool
+        for tool in snapshot.server_tools
+        if tool.tool_name in RAW_WEB_TOOL_NAMES
+        and server_tool_allowed(tool, policy)
+        and server_tool_excluded(tool, policy)
+        and (not request.scoped or tool.server_name == request.server_scope)
+    ]
+    return bool(
+        rank_tool_candidates(
+            query=request.query,
+            candidates=hidden,
+            min_relevance_score=settings.mcp_tool_search_min_relevance_score,
+        )
     )
-    chosen_results = chosen_results[:top_k]
-    public_results = [public for public, _ in chosen_results]
-    internal_results = [internal for _, internal in chosen_results]
-    return public_results, internal_results
+
+
+_RAW_WEB_GUIDANCE = (
+    "Raw web providers are intentionally hidden from discovery; refining this query "
+    "will not expose them. Use web_search directly for web and image search and "
+    "web_open for page content if those tools are bound. Otherwise, hand off to a "
+    "web-capable agent."
+)
+_SERVER_HOST_GUIDANCE = (
+    "Results not loaded here would run on the server host, not on the user's device. "
+    "Select one with tool_search(select=[...]) only when running it on the server is "
+    "what the user wants."
+)
+
+
+def _discovery_guidance(
+    internal_results: list[dict[str, Any]],
+    *,
+    hides_raw_web: bool,
+) -> str | None:
+    parts = []
+    if hides_raw_web:
+        parts.append(_RAW_WEB_GUIDANCE)
+    if any(internal.get("_discovery_blocked") for internal in internal_results):
+        parts.append(_SERVER_HOST_GUIDANCE)
+    return " ".join(parts) or None
+
+
+async def _discovery_response(
+    request: _SearchRequest,
+    catalogs: _SearchCatalogs,
+    policy: ToolLoadingPolicy,
+    ctx: ToolContext,
+) -> dict[str, Any]:
+    """Rank visible tools, then load the first eligible results in one batch."""
+    servers, clients = _scoped_tools(request, catalogs.snapshot, policy)
+    floor = settings.mcp_tool_search_min_relevance_score
+    public, internal = _merge_search_results(
+        server_results=rank_tool_candidates(
+            query=request.query, candidates=servers, min_relevance_score=floor
+        ),
+        client_results=rank_tool_candidates(
+            query=request.query, candidates=clients, min_relevance_score=floor
+        ),
+        query=request.query,
+        top_k=request.top_k + 1,
+    )
+    truncated = len(public) > request.top_k
+    public, internal = public[: request.top_k], internal[: request.top_k]
+
+    loaded = await _load_discovered(
+        _autoload_names(public, internal), snapshot=catalogs.snapshot, policy=policy, ctx=ctx
+    )
+    loaded |= _currently_loaded(ctx, catalogs.snapshot)
+    for result in public:
+        result["is_loaded"] = result["tool_name"] in loaded
+
+    loaded_count, next_action = _next_action(public)
+    response: dict[str, Any] = {
+        "query": request.query,
+        "mode": "discovery",
+        "results": public,
+        "next_action": next_action,
+        "loaded_count": loaded_count,
+        "more_available": truncated,
+    }
+    if request.resolved_server_name:
+        response["resolved_server_name"] = request.resolved_server_name
+    guidance = _discovery_guidance(
+        internal, hides_raw_web=_hides_raw_web_match(request, catalogs.snapshot, policy)
+    )
+    if guidance:
+        response["guidance"] = guidance
+    if settings.mcp_tool_search_debug_scores:
+        response["debug_scores"] = [
+            {
+                "tool_name": item_public["tool_name"],
+                "score": item_internal["_score"],
+                "confidence": item_internal["_confidence"],
+                "reasons": item_internal["_match_reasons"],
+            }
+            for item_public, item_internal in zip(public, internal, strict=True)
+        ]
+    return response
+
+
+async def _execute_tool_search(
+    *,
+    query: str | None = None,
+    top_k: int | None = None,
+    server_name: str | None = None,
+    select: list[str] | None = None,
+    allowlist: list[str] | None = None,
+    server_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
+    client_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
+    excluded_tool_names: set[str] | frozenset[str] | None = None,
+    allow_raw_web_tools: bool = False,
+) -> dict[str, Any]:
+    """Run one tool_search request: select, inventory, or discovery.
+
+    ``allowlist`` applies to both origins with its configuration meaning
+    (empty is unrestricted); ``server_allowlist``/``client_allowlist`` are exact,
+    so an empty one admits nothing from that origin.
+    """
+    policy = _factory_policy(
+        allowlist=allowlist,
+        server_allowlist=server_allowlist,
+        client_allowlist=client_allowlist,
+        excluded_tool_names=excluded_tool_names,
+        allow_raw_web_tools=allow_raw_web_tools,
+    )
+    if select is not None:
+        return await _execute_selection(select, server_name=server_name, policy=policy)
+
+    start_time = time.time()
+    ctx = get_tool_context()
+    catalogs = await _read_catalogs(ctx, policy)
+    request = _plan_request(
+        query=query, top_k=top_k, server_name=server_name, catalogs=catalogs, policy=policy
+    )
+    handlers = {
+        "inventory": _inventory_response,
+        "per_server_inventory": _per_server_inventory_response,
+    }
+    if request.mode in handlers:
+        result = handlers[request.mode](request, catalogs, policy, ctx)
+    else:
+        result = await _discovery_response(request, catalogs, policy, ctx)
+
+    if settings.mcp_tool_search_log_queries:
+        logger.info(
+            "tool_search: mode=%s query=%r top_k=%d server=%s results=%d loaded=%d "
+            "latency=%.1fms conversation=%s agent=%s",
+            result["mode"],
+            request.query,
+            request.top_k,
+            request.resolved_server_name,
+            len(result.get("results") or []),
+            result.get("loaded_count", 0),
+            (time.time() - start_time) * 1000,
+            ctx.conversation_id,
+            ctx.agent_key,
+        )
+    return result
 
 
 @tool(args_schema=ToolSearchInput)
@@ -1004,7 +892,7 @@ async def tool_search(
     already obvious from the bound tool list.
 
     When deferred MCP loading is enabled, do not guess tool names first.
-    Use tool_search with a specific query to find and autoload the tool you need,
+    Use tool_search with a specific query to find and load the tool you need,
     then call the discovered tool by name.
     If a suitable specialized tool is already bound, use it directly.
     Use tool_search when the needed capability is missing, ambiguous,
@@ -1022,12 +910,12 @@ async def tool_search(
       capability query rather than guessing
 
     After searching:
-    - Read each result's description and arg_hints before choosing a tool
+    - Results with is_loaded: true are available in this session. Pick the one
+      that fits and call it.
+    - Browsing (no query, or only server_name) lists tools without loading them.
+    - Load a known tool with tool_search(select=["exact_tool_name"]).
+    - Refine the query when no loaded result fits.
     - If resolved_server_name is present, reuse that exact server_name in later calls
-    - Prefer task-based queries that include the action and target
-    - Refine the query and search again if the results are weak or ambiguous
-    - High-confidence eligible results are automatically loaded; any result
-      with is_loaded=true is ready to call immediately
 
     Examples:
     - Search for web tools: tool_search(query="search the web")
@@ -1044,8 +932,6 @@ async def tool_search(
         server_name=server_name,
         select=select,
     )
-
-    # Format as JSON string for tool output
     return _serialize_tool_search_output(result)
 
 
@@ -1064,7 +950,7 @@ def create_tool_search_tool(
     respect the agent's tool allowlist.
 
     Args:
-        allowlist: List of allowed tool names or server names
+        allowlist: List of allowed tool names or server names; empty is unrestricted
         server_allowlist: Optional server-only allowlist; ``None`` allows all
         client_allowlist: Optional client-only allowlist; ``None`` allows all
         allow_raw_web_tools: Server-side diagnostic opt-in that keeps the raw web
@@ -1090,7 +976,7 @@ def create_tool_search_tool(
         already obvious from the bound tool list.
 
         When deferred MCP loading is enabled, do not guess tool names first.
-        Use tool_search with a specific query to find and autoload the tool you need,
+        Use tool_search with a specific query to find and load the tool you need,
         then call the discovered tool by name.
         If a suitable specialized tool is already bound, use it directly.
         Use tool_search when the needed capability is missing, ambiguous,
@@ -1103,12 +989,11 @@ def create_tool_search_tool(
         variants.
         If the scoped search has no suitable tool, retry with an unscoped query.
 
-        After searching, inspect the descriptions and arg_hints, refine the
-        query if needed, and call the best matching tool by name. If
-        resolved_server_name is present, reuse that exact server_name in later
-        calls. High-confidence eligible results with is_loaded=true are ready
-        to use immediately. Load a known tool by exact name with
-        tool_search(select=["exact_tool_name"]).
+        Results with is_loaded: true are available in this session. Pick the one
+        that fits and call it. Browsing lists tools without loading them. Load a
+        known tool with tool_search(select=["exact_tool_name"]). Refine the query
+        when no loaded result fits. If resolved_server_name is present, reuse that
+        exact server_name in later calls.
         """
         result = await _execute_tool_search(
             query=query,
