@@ -474,3 +474,263 @@ async def test_a_catalog_failure_yields_an_empty_origin(monkeypatch):
     snapshot = await acquire_tool_catalog_snapshot(ctx=ctx, policy=ToolLoadingPolicy())
 
     assert snapshot.server_tools == ()
+
+
+# ---------------------------------------------------------------------------
+# Public entry points: tool_search(select=[...])
+# ---------------------------------------------------------------------------
+
+
+class _LiveManager:
+    """One MCP manager serving both the catalog build and runtime lookup."""
+
+    def __init__(self, tools):
+        self._infos = [
+            {"name": name, "server_name": server, "description": f"{server} {name} tool"}
+            for server, name in tools
+        ]
+        self._tool_index = {}
+        self._server_tools = {}
+        for server, name in tools:
+            runtime = _RuntimeTool(name, {"server_name": server, "tool_origin": "server_mcp"})
+            self._tool_index.setdefault(name, []).append(runtime)
+            self._server_tools.setdefault(server, []).append(runtime)
+
+    async def get_all_tools_info(self):
+        return list(self._infos)
+
+    def get_servers_status(self):
+        return {}
+
+    def get_server_for_tool(self, tool):
+        return tool.metadata["server_name"]
+
+
+@pytest.fixture
+def selectable(monkeypatch):
+    manager = _LiveManager(
+        [
+            ("files", "read_file"),
+            ("files", "write_file"),
+            ("brave", "search"),
+            ("tavily", "search"),
+            ("tavily", "tavily_search"),
+        ]
+    )
+
+    async def _manager():
+        return manager
+
+    reset_deferred_tool_state()
+    monkeypatch.setattr(catalog_module, "_catalog_instance", None)
+    monkeypatch.setattr(catalog_module, "get_mcp_tools_generation", lambda: GENERATION)
+    monkeypatch.setattr(selection_module, "get_mcp_tools_generation", lambda: GENERATION)
+    monkeypatch.setattr(
+        "app.ai.deferred_tool_state.get_mcp_tools_generation", lambda: GENERATION
+    )
+    monkeypatch.setattr(selection_module, "get_global_mcp_manager", _manager)
+    yield manager
+    reset_deferred_tool_state()
+
+
+def _custom_agent_spec():
+    from uuid import uuid4
+
+    from app.ai.custom_agent_runtime import build_custom_agent_runtime_spec
+
+    cid = uuid4()
+    return build_custom_agent_runtime_spec(
+        {"id": str(cid), "runtime_agent_id": f"custom_agent:{cid}", "name": "Analyst"}
+    )
+
+
+def _factories():
+    from app.ai.tool_search_tool import (
+        create_tool_search_tool,
+        create_tool_search_tool_for_custom_agent,
+        tool_search,
+    )
+
+    return {
+        "exported": lambda: tool_search,
+        "ordinary": lambda: create_tool_search_tool(),
+        "custom": lambda: create_tool_search_tool_for_custom_agent(_custom_agent_spec()),
+    }
+
+
+async def _invoke(tool, payload, *, conversation_id="conv"):
+    from app.ai.tool_context import tool_execution_context
+
+    with tool_execution_context(
+        conversation_id=conversation_id, user_id="user-1", agent_key="chat"
+    ):
+        return json.loads(await tool.ainvoke(payload))
+
+
+@pytest.mark.asyncio
+async def test_public_tool_rejects_empty_select_instead_of_listing_inventory():
+    from app.ai.tool_search_tool import tool_search
+
+    result = json.loads(await tool_search.ainvoke({"select": []}))
+    assert result["mode"] == "select"
+    assert result["error"] == "select must contain at least one tool name"
+    assert result["loaded_count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("factory", ["exported", "ordinary", "custom"])
+async def test_every_entry_point_loads_an_exact_selection(selectable, factory):
+    tool = _factories()[factory]()
+
+    result = await _invoke(tool, {"select": ["read_file"]})
+
+    assert result["mode"] == "select"
+    assert result["loaded_count"] == 1
+    assert result["next_action"] == "call_a_loaded_tool"
+    assert [(r["tool_name"], r["is_loaded"]) for r in result["results"]] == [("read_file", True)]
+    assert _loaded_names() == ["read_file"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_names_are_not_found_alongside_loaded_results(selectable):
+    from app.ai.tool_search_tool import tool_search
+
+    result = await _invoke(tool_search, {"select": ["read_file", "nope"]})
+
+    assert result["not_found"] == ["nope"]
+    assert result["loaded_count"] == 1
+    assert result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_denied_names_and_their_aliases_stay_hidden(selectable):
+    from app.ai.tool_search_tool import create_tool_search_tool
+
+    tool = create_tool_search_tool(server_allowlist=["files"])
+
+    result = await _invoke(tool, {"select": ["brave__search", "search"]})
+
+    assert result["not_found"] == ["brave__search", "search"]
+    assert result["ambiguous"] == {}
+    assert "brave" not in json.dumps(result["results"])
+    assert result["loaded_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_custom_agent_cannot_select_a_raw_web_provider(selectable):
+    tool = _factories()["custom"]()
+
+    result = await _invoke(tool, {"select": ["tavily_search"]})
+
+    assert result["excluded"] == ["tavily_search"]
+    assert result["loaded_count"] == 0
+    assert _loaded_names() == []
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_raw_name_lists_aliases_and_loads_nothing(selectable):
+    from app.ai.tool_search_tool import tool_search
+
+    result = await _invoke(tool_search, {"select": ["search"]})
+
+    assert result["ambiguous"] == {"search": ["brave__search", "tavily__search"]}
+    assert result["loaded_count"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "error"),
+    [
+        ({"select": ["  "]}, "select tool names must not be blank"),
+        (
+            {"select": ["read_file"], "server_name": "files"},
+            "server_name cannot be combined with select",
+        ),
+    ],
+)
+async def test_invalid_selections_are_rejected_without_loading(selectable, payload, error):
+    from app.ai.tool_search_tool import tool_search
+
+    result = await _invoke(tool_search, payload)
+
+    assert result["error"].startswith(error)
+    assert result["loaded_count"] == 0
+    assert _loaded_names() == []
+
+
+@pytest.mark.asyncio
+async def test_the_select_limit_applies_after_deduplication(selectable, monkeypatch):
+    from app.ai.tool_search_tool import tool_search
+
+    monkeypatch.setattr(settings, "mcp_tool_search_max_select", 1)
+
+    deduplicated = await _invoke(tool_search, {"select": ["read_file", " read_file "]})
+    too_many = await _invoke(tool_search, {"select": ["read_file", "write_file"]})
+
+    assert deduplicated["loaded_count"] == 1
+    assert too_many["error"] == "select accepts at most 1 distinct tool names"
+    assert too_many["loaded_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_zero_select_limit_disables_selection(selectable, monkeypatch):
+    from app.ai.tool_search_tool import tool_search
+
+    monkeypatch.setattr(settings, "mcp_tool_search_max_select", 0)
+
+    result = await _invoke(tool_search, {"select": ["read_file"]})
+
+    assert result["error"] == "explicit tool selection is disabled"
+    assert _loaded_names() == []
+
+
+@pytest.mark.asyncio
+async def test_select_takes_precedence_over_query_and_top_k(selectable):
+    from app.ai.tool_search_tool import tool_search
+
+    result = await _invoke(tool_search, {"select": ["write_file"], "query": "brave", "top_k": 1})
+
+    assert result["mode"] == "select"
+    assert [r["tool_name"] for r in result["results"]] == ["write_file"]
+
+
+@pytest.mark.asyncio
+async def test_selection_without_a_conversation_reports_an_error(selectable):
+    from app.ai.tool_search_tool import tool_search
+
+    result = await _invoke(tool_search, {"select": ["read_file"]}, conversation_id=None)
+
+    assert result["error"]
+    assert result["loaded_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_selection_over_capacity_changes_neither_pool(selectable, monkeypatch):
+    from app.ai.tool_search_tool import tool_search
+
+    await _invoke(tool_search, {"select": ["write_file"]})
+    monkeypatch.setattr(settings, "mcp_tool_search_max_loaded_tools_per_conversation", 1)
+
+    result = await _invoke(tool_search, {"select": ["read_file", "brave__search"]})
+
+    assert result["error"]
+    assert result["loaded_count"] == 0
+    assert _loaded_names() == ["write_file"]
+
+
+@pytest.mark.asyncio
+async def test_an_already_loaded_tool_counts_as_loaded(selectable):
+    from app.ai.tool_search_tool import tool_search
+
+    await _invoke(tool_search, {"select": ["read_file"]})
+    result = await _invoke(tool_search, {"select": ["read_file"]})
+
+    assert result["loaded_count"] == 1
+    assert result["results"][0]["is_loaded"] is True
+
+
+def test_the_public_schema_accepts_select():
+    from app.ai.tool_search_tool import create_tool_search_tool, tool_search
+
+    for tool in (tool_search, create_tool_search_tool()):
+        assert "select" in tool.args

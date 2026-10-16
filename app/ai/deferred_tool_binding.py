@@ -287,6 +287,7 @@ def build_deferred_tool_list(
     tool_search = create_tool_search_tool(
         allowlist=allowlist,
         excluded_tool_names=excluded,
+        allow_raw_web_tools=allow_raw_web_tools,
     )
     if tool_search.name not in seen_names:
         result_tools.append(tool_search)

@@ -41,3 +41,11 @@ def test_evidence_setting_rejects_values_outside_its_range(name, bounds):
         Settings(**{name: minimum - 1})
     with pytest.raises(ValidationError):
         Settings(**{name: maximum + 1})
+
+
+def test_select_limit_defaults_to_eight_and_rejects_negatives():
+    assert Settings.model_fields["mcp_tool_search_max_select"].default == 8
+    assert Settings(mcp_tool_search_max_select=0).mcp_tool_search_max_select == 0
+
+    with pytest.raises(ValidationError):
+        Settings(mcp_tool_search_max_select=-1)

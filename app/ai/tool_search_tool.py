@@ -32,6 +32,17 @@ from .tool_context import get_tool_context
 from .tool_scope import is_client_only_scope
 from .tool_search_profiles import infer_query_intent, infer_tool_profile
 from .tool_search_scoring import build_query_tokens
+from .tool_selection import (
+    REASON_CLIENT_CHANGED,
+    REASON_NO_CLIENT_SESSION,
+    REASON_SERVER_CHANGED,
+    Selection,
+    ToolLoadingPolicy,
+    acquire_tool_catalog_snapshot,
+    load_selection,
+    loading_policy,
+    resolve_selection,
+)
 
 logger = logging.getLogger(__name__)
 _ALLOWLIST_UNSET = object()
@@ -141,6 +152,14 @@ class ToolSearchInput(BaseModel):
             "server_name returned by inventory results; do not guess variants."
         ),
     )
+    select: list[str] | None = Field(
+        default=None,
+        description=(
+            "Exact tool names to load, e.g. a name returned by an earlier search or "
+            "named by an activated skill. Takes precedence over query and top_k; do "
+            "not combine with server_name."
+        ),
+    )
 
 
 class ToolSearchResult(BaseModel):
@@ -218,6 +237,8 @@ async def _execute_tool_search(
     server_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
     client_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
     excluded_tool_names: set[str] | frozenset[str] | None = None,
+    select: list[str] | None = None,
+    allow_raw_web_tools: bool = False,
 ) -> dict[str, Any]:
     """
     Core implementation of tool search logic.
@@ -236,6 +257,16 @@ async def _execute_tool_search(
     Returns:
         Dict with search results and metadata
     """
+    if select is not None:
+        policy = _factory_policy(
+            allowlist=allowlist,
+            server_allowlist=server_allowlist,
+            client_allowlist=client_allowlist,
+            excluded_tool_names=excluded_tool_names,
+            allow_raw_web_tools=allow_raw_web_tools,
+        )
+        return await _execute_selection(select, server_name=server_name, policy=policy)
+
     start_time = time.time()
     effective_server_allowlist = (
         allowlist if server_allowlist is _ALLOWLIST_UNSET else server_allowlist
@@ -612,6 +643,131 @@ async def _execute_tool_search(
     return result
 
 
+def _factory_policy(
+    *,
+    allowlist: list[str] | None,
+    server_allowlist: list[str] | None | object,
+    client_allowlist: list[str] | None | object,
+    excluded_tool_names: set[str] | frozenset[str] | None,
+    allow_raw_web_tools: bool,
+) -> ToolLoadingPolicy:
+    """The loading policy a tool_search factory's arguments describe.
+
+    The shared ``allowlist`` keeps its configuration meaning, where an empty
+    list is "no restriction"; an explicit per-origin list is exact, so an empty
+    one admits nothing from that origin.
+    """
+    shared = list(allowlist) if allowlist else None
+    return loading_policy(
+        server_allowlist=shared if server_allowlist is _ALLOWLIST_UNSET else server_allowlist,
+        client_allowlist=shared if client_allowlist is _ALLOWLIST_UNSET else client_allowlist,
+        excluded_tool_names=excluded_tool_names,
+        allow_raw_web_tools=allow_raw_web_tools,
+    )
+
+
+def _normalize_select(select: list[str], server_name: str | None) -> tuple[list[str], str | None]:
+    """Validated, deduplicated names in input order, or a request error."""
+    limit = settings.mcp_tool_search_max_select
+    if limit <= 0:
+        return [], "explicit tool selection is disabled"
+    if not select:
+        return [], "select must contain at least one tool name"
+    if server_name and server_name.strip():
+        return [], (
+            "server_name cannot be combined with select; exact tool names already "
+            "define the scope"
+        )
+    names = [str(name).strip() for name in select]
+    if not all(names):
+        return [], "select tool names must not be blank"
+    names = list(dict.fromkeys(names))
+    if len(names) > limit:
+        return [], f"select accepts at most {limit} distinct tool names"
+    return names, None
+
+
+_UNAVAILABLE_GUIDANCE = {
+    REASON_CLIENT_CHANGED: (
+        "The connected device's tools changed while loading; ask the user to resend "
+        "the request so the refreshed tools are used."
+    ),
+    REASON_NO_CLIENT_SESSION: "No client device is connected to this chat session.",
+    REASON_SERVER_CHANGED: "Server tools were reloaded; select the tool again.",
+}
+
+
+def _selection_guidance(selection: Selection) -> str | None:
+    parts: list[str] = []
+    if selection.not_found:
+        parts.append(
+            "Names in not_found are not available in this scope; do not retry variants "
+            "of them. Use tool_search(query=...) to discover available tools."
+        )
+    if selection.ambiguous:
+        parts.append("Names in ambiguous match several tools; select one exact listed name.")
+    if selection.excluded:
+        parts.append(
+            "Names in excluded are intentionally not offered here. Use the bound product "
+            "tools instead (web_search and web_open for web content), or hand off."
+        )
+    reasons = {result.get("unavailable_reason") for result in selection.results}
+    parts.extend(text for reason, text in _UNAVAILABLE_GUIDANCE.items() if reason in reasons)
+    return " ".join(parts) or None
+
+
+def _selection_response(
+    selection: Selection | None = None,
+    *,
+    error: str | None = None,
+) -> dict[str, Any]:
+    selection = selection or Selection()
+    results = [] if error else selection.results
+    loaded_count = len({result["tool_name"] for result in results if result.get("is_loaded")})
+    response: dict[str, Any] = {
+        "mode": "select",
+        "results": results,
+        "not_found": selection.not_found,
+        "ambiguous": selection.ambiguous,
+        "excluded": selection.excluded,
+        "loaded_count": loaded_count,
+        "next_action": "call_a_loaded_tool" if loaded_count else "refine_search",
+    }
+    if error:
+        response["error"] = error
+    guidance = _selection_guidance(selection)
+    if guidance:
+        response["guidance"] = guidance
+    return response
+
+
+async def _execute_selection(
+    select: list[str],
+    *,
+    server_name: str | None,
+    policy: ToolLoadingPolicy,
+) -> dict[str, Any]:
+    """Load exact names through the shared loader, independent of ranking.
+
+    Request errors are reported before any catalog read, and neither request
+    nor capacity errors change loaded state.
+    """
+    names, error = _normalize_select(select, server_name)
+    if error:
+        return _selection_response(error=error)
+    ctx = get_tool_context()
+    if not ctx.conversation_id:
+        return _selection_response(error="tool loading needs a conversation; nothing was loaded")
+
+    snapshot = await acquire_tool_catalog_snapshot(ctx=ctx, policy=policy)
+    selection = resolve_selection(names, snapshot=snapshot, policy=policy)
+    try:
+        await load_selection(selection, snapshot=snapshot, ctx=ctx, policy=policy)
+    except ValueError as exc:
+        return _selection_response(selection, error=str(exc))
+    return _selection_response(selection)
+
+
 def _public_result_from_scored(item: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build (public, internal) dicts from a ToolSearchScore.
 
@@ -837,6 +993,7 @@ async def tool_search(
     query: str | None = None,
     top_k: int | None = None,
     server_name: str | None = None,
+    select: list[str] | None = None,
 ) -> str:
     """
     Search for available tools to accomplish a task.
@@ -879,11 +1036,13 @@ async def tool_search(
     - List all servers: tool_search()
     - Browse one integration's tools: tool_search(server_name="target_server")
     - Search within one integration: tool_search(query="specific task", server_name="target_server")
+    - Load a known tool by exact name: tool_search(select=["exact_tool_name"])
     """
     result = await _execute_tool_search(
         query=query,
         top_k=top_k,
         server_name=server_name,
+        select=select,
     )
 
     # Format as JSON string for tool output
@@ -896,6 +1055,7 @@ def create_tool_search_tool(
     server_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
     client_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
     excluded_tool_names: set[str] | frozenset[str] | None = None,
+    allow_raw_web_tools: bool = False,
 ):
     """
     Create a tool_search tool with a specific allowlist baked in.
@@ -907,6 +1067,8 @@ def create_tool_search_tool(
         allowlist: List of allowed tool names or server names
         server_allowlist: Optional server-only allowlist; ``None`` allows all
         client_allowlist: Optional client-only allowlist; ``None`` allows all
+        allow_raw_web_tools: Server-side diagnostic opt-in that keeps the raw web
+            providers selectable. Never a model input.
 
     Returns:
         A LangChain tool configured for tool search
@@ -917,6 +1079,7 @@ def create_tool_search_tool(
         query: str | None = None,
         top_k: int | None = None,
         server_name: str | None = None,
+        select: list[str] | None = None,
     ) -> str:
         """
         Search for available tools to accomplish a task.
@@ -944,7 +1107,8 @@ def create_tool_search_tool(
         query if needed, and call the best matching tool by name. If
         resolved_server_name is present, reuse that exact server_name in later
         calls. High-confidence eligible results with is_loaded=true are ready
-        to use immediately.
+        to use immediately. Load a known tool by exact name with
+        tool_search(select=["exact_tool_name"]).
         """
         result = await _execute_tool_search(
             query=query,
@@ -954,6 +1118,8 @@ def create_tool_search_tool(
             server_allowlist=server_allowlist,
             client_allowlist=client_allowlist,
             excluded_tool_names=excluded_tool_names,
+            select=select,
+            allow_raw_web_tools=allow_raw_web_tools,
         )
         return _serialize_tool_search_output(result)
 

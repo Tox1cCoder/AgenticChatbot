@@ -1767,6 +1767,13 @@ class Settings(BaseSettings):
             "Maximum high-confidence recommended tools to automatically load after tool_search."
         ),
     )
+    mcp_tool_search_max_select: int = Field(
+        default=8,
+        description=(
+            "Maximum distinct tool names one tool_search(select=[...]) call may load. "
+            "0 disables explicit selection."
+        ),
+    )
     mcp_tool_search_inventory_default_top_k: int = Field(
         default=20,
         description=(
@@ -2132,6 +2139,7 @@ class Settings(BaseSettings):
         "mcp_tool_search_description_max_chars",
         "mcp_tool_search_match_reasons_max",
         "mcp_tool_search_autoload_top_k",
+        "mcp_tool_search_max_select",
         "mcp_tool_search_inventory_default_top_k",
         "mcp_tool_search_inventory_max_top_k",
         "mcp_tool_search_max_pinned_tools",
