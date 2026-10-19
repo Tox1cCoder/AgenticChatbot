@@ -830,6 +830,76 @@ def _bind_external_tool(tool_map: dict[str, Any], tool: Any) -> None:
         logger.debug("Bound refreshed tool '%s' into the execution map", name)
 
 
+def _deferred_agent_key(agent: Any | None) -> str:
+    """The deferred-state scope an agent's loads live under.
+
+    Custom agents bind loaded tools under ``tool_state_key``, so reads must use
+    it rather than the shared ``agent_config_key``.
+    """
+    return (
+        getattr(agent, "tool_state_key", None)
+        or getattr(agent, "agent_config_key", None)
+        or "default"
+    )
+
+
+def _is_external_tool(tool: Any) -> bool:
+    return is_client_tool(tool) or _is_server_mcp_tool(tool)
+
+
+async def _authorized_external_tools(
+    *,
+    agent: Any | None,
+    conversation_id: str,
+    user_id: str | None,
+    device_id: str | None,
+    tool_scope: str | None,
+) -> list[Any]:
+    """The external tools this agent may run now, as its own binding states them.
+
+    Every agent with a binding helper refreshes through it, so execution never
+    holds a tool binding would not offer. Only a helper-less caller rebuilds
+    the set from deferred state directly.
+    """
+    if hasattr(agent, "_get_tools_for_binding"):
+        try:
+            tools = agent._get_tools_for_binding(
+                conversation_id=conversation_id,
+                user_id=user_id,
+                device_id=device_id,
+                tool_scope=tool_scope,
+            )
+        except TypeError:
+            tools = agent._get_tools_for_binding(conversation_id)
+        return [tool for tool in tools if _is_external_tool(tool)]
+
+    from .deferred_tool_binding import get_deferred_tools_for_binding
+    from .mcp_registry import get_global_mcp_manager
+
+    tools: list[Any] = []
+    if not is_client_only_scope(device_id=device_id, tool_scope=tool_scope):
+        mcp_manager = await get_global_mcp_manager()
+        if mcp_manager is not None:
+            tools.extend(
+                get_deferred_tools_for_binding(
+                    conversation_id=conversation_id,
+                    agent_key=_deferred_agent_key(agent),
+                    mcp_manager=mcp_manager,
+                    all_tools=await mcp_manager.get_tools(),
+                )
+            )
+    if device_id:
+        tools.extend(
+            _bindable_client_runtime_tools(
+                agent=agent,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                device_id=device_id,
+            )
+        )
+    return tools
+
+
 async def _refresh_tool_map_after_search(
     tool_map: dict[str, Any],
     agent: Any | None,
@@ -839,11 +909,12 @@ async def _refresh_tool_map_after_search(
     tool_scope: str | None = None,
 ) -> None:
     """
-    Refresh the tool map after tool_search executes to include newly loaded tools.
+    Rebuild the execution map's external tools after a tool-loading call.
 
-    This is critical for multi-client scenarios where tool_search autoloads tools
-    that the model then tries to call in the same turn. Without this refresh,
-    the tool map wouldn't include the newly loaded tools.
+    A model may call a tool that ``tool_search`` loaded earlier in the same
+    turn, so the map must gain it. Loading can also evict a tool, so the map
+    must lose that one too: external entries are replaced wholesale by the
+    agent's currently authorized set. Internal tools are never touched.
 
     Args:
         tool_map: The existing tool map to update in-place
@@ -852,88 +923,29 @@ async def _refresh_tool_map_after_search(
         user_id: Current user ID
         device_id: Current device ID
     """
-    if not settings.mcp_tool_search_enabled:
-        return
-
-    from .client_runtime_tools import get_client_runtime_tools
-    from .deferred_tool_binding import get_deferred_tools_for_binding
-    from .deferred_tool_state import get_deferred_tool_state
-    from .mcp_registry import get_global_mcp_manager
-
-    if not conversation_id:
+    if not settings.mcp_tool_search_enabled or not conversation_id:
         return
 
     try:
-        mcp_manager = await get_global_mcp_manager()
-        client_only_scope = is_client_only_scope(device_id=device_id, tool_scope=tool_scope)
-
-        # Get the agent key for looking up loaded tools. Custom agents bind
-        # loaded tools under tool_state_key, so deferred-state reads must use it
-        # (not the shared agent_config_key) to find the right tools.
-        agent_key = "default"
-        if agent:
-            agent_key = (
-                getattr(agent, "tool_state_key", None)
-                or getattr(agent, "agent_config_key", None)
-                or "default"
-            )
-
-        # Custom agents must refresh from their own restricted binding helper so
-        # stale or previously loaded tools outside the current tool_refs policy
-        # cannot appear in the same-turn execution map.
-        if getattr(agent, "spec", None) is not None and hasattr(agent, "_get_tools_for_binding"):
-            try:
-                refreshed_tools = agent._get_tools_for_binding(
-                    conversation_id=conversation_id,
-                    user_id=user_id,
-                    device_id=device_id,
-                    tool_scope=tool_scope,
-                )
-            except TypeError:
-                refreshed_tools = agent._get_tools_for_binding(conversation_id)
-
-            for tool in refreshed_tools:
-                if is_client_tool(tool) or _is_server_mcp_tool(tool):
-                    _bind_external_tool(tool_map, tool)
-            return
-
-        # Get all MCP tools from the manager
-        all_mcp_tools = await mcp_manager.get_tools() if mcp_manager else []
-
-        # Get the newly loaded deferred server tools
-        if not client_only_scope:
-            deferred_tools = get_deferred_tools_for_binding(
-                conversation_id=conversation_id,
-                agent_key=agent_key,
-                mcp_manager=mcp_manager,
-                all_tools=all_mcp_tools,
-            )
-
-            for tool in deferred_tools:
-                _bind_external_tool(tool_map, tool)
-
-        # Also refresh client tools (they may have been loaded via tool_search)
-        state = get_deferred_tool_state()
-        active_session = get_active_client_runtime_session(
+        authorized = await _authorized_external_tools(
+            agent=agent,
+            conversation_id=conversation_id,
             user_id=user_id,
             device_id=device_id,
+            tool_scope=tool_scope,
         )
-        loaded_client_tools = state.get_loaded_client_tools(
-            conversation_id,
-            agent_key,
-            device_id=device_id,
-            session_id=active_session.session_id if active_session is not None else None,
-            user_id=user_id,
-        )
-
-        if loaded_client_tools and device_id:
-            loaded_names = {loaded.tool_name for loaded in loaded_client_tools}
-            for client_tool in get_client_runtime_tools(user_id=user_id, device_id=device_id):
-                if getattr(client_tool, "name", None) in loaded_names:
-                    _bind_external_tool(tool_map, client_tool)
     except Exception as e:
         # Don't fail the entire tool execution if refresh fails
         logger.warning("Failed to refresh tool map after tool_search: %s", e)
+        return
+
+    authorized_names = {getattr(tool, "name", None) for tool in authorized}
+    for name, existing in list(tool_map.items()):
+        if _is_external_tool(existing) and name not in authorized_names:
+            del tool_map[name]
+            logger.debug("Dropped tool '%s' from the execution map: no longer loaded", name)
+    for tool in authorized:
+        _bind_external_tool(tool_map, tool)
 
 
 async def _recover_missing_tool(
@@ -988,11 +1000,7 @@ async def _recover_missing_tool(
             from .deferred_tool_binding import _tool_with_call_name
             from .deferred_tool_state import get_deferred_tool_state
 
-            agent_key = (
-                getattr(agent, "tool_state_key", None)
-                or getattr(agent, "agent_config_key", None)
-                or "default"
-            )
+            agent_key = _deferred_agent_key(agent)
             state = get_deferred_tool_state()
             server_name = state.get_server_for_loaded_tool(conversation_id, agent_key, tool_name)
             raw_tool_name = state.get_raw_tool_name_for_loaded_tool(
@@ -1190,7 +1198,7 @@ def _bindable_client_runtime_tools(
     Raw web providers are never among them, and in deferred mode only tools
     loaded for this conversation's active session are.
     """
-    from .deferred_tool_state import get_deferred_tool_state
+    from .deferred_tool_binding import loaded_client_tools_for_binding
     from .tool_selection import ToolLoadingPolicy
 
     exclusions = ToolLoadingPolicy().exclusions
@@ -1209,22 +1217,14 @@ def _bindable_client_runtime_tools(
         return candidates
 
     session = get_active_client_runtime_session(user_id=user_id, device_id=device_id)
-    agent_key = (
-        getattr(agent, "tool_state_key", None)
-        or getattr(agent, "agent_config_key", None)
-        or "default"
+    return loaded_client_tools_for_binding(
+        candidates,
+        conversation_id=conversation_id,
+        agent_key=_deferred_agent_key(agent),
+        user_id=user_id,
+        device_id=device_id,
+        session_id=session.session_id if session is not None else None,
     )
-    loaded = {
-        loaded_tool.tool_name
-        for loaded_tool in get_deferred_tool_state().get_loaded_client_tools(
-            conversation_id,
-            agent_key,
-            device_id=device_id,
-            session_id=session.session_id if session is not None else None,
-            user_id=user_id,
-        )
-    }
-    return [tool for tool in candidates if getattr(tool, "name", None) in loaded]
 
 
 def _recover_client_tool(

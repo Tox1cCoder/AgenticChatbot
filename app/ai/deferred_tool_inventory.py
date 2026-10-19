@@ -44,6 +44,7 @@ def _entries(
     snapshot: ToolCatalogSnapshot,
     policy: ToolLoadingPolicy,
     offered_names: frozenset[str],
+    callable_names: frozenset[str] | None,
 ) -> list[tuple[str, str]]:
     """Visible deferred tools as sorted ``(public name, purpose)`` pairs."""
     entries = {
@@ -55,7 +56,7 @@ def _entries(
     return sorted(
         (name, _purpose(description))
         for name, description in entries.items()
-        if name not in offered_names
+        if name not in offered_names and (callable_names is None or name in callable_names)
     )
 
 
@@ -66,8 +67,12 @@ def build_deferred_tool_inventory(
     offered_names: frozenset[str],
     max_tools: int,
     max_chars: int = 4000,
+    callable_names: frozenset[str] | None = None,
 ) -> str:
     """Render the inventory block, or an empty string when nothing fits.
+
+    ``callable_names``, when given, is the only set of names this invocation
+    may call; a tool outside it is left out even though it could be loaded.
 
     ``max_tools`` and ``max_chars`` both include the header, footer and the
     overflow line. Entries are omitted, never truncated, so every listed name
@@ -76,7 +81,7 @@ def build_deferred_tool_inventory(
     """
     if max_tools <= 0:
         return ""
-    entries = _entries(snapshot, policy, offered_names)
+    entries = _entries(snapshot, policy, offered_names, callable_names)
     if not entries:
         return ""
 

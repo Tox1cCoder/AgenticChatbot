@@ -238,6 +238,53 @@ def get_deferred_tools_for_binding(
     return deferred_tools
 
 
+def _client_tool_identity(tool: Any) -> tuple[str, str, int]:
+    metadata = getattr(tool, "metadata", None) or {}
+    try:
+        catalog_version = int(metadata.get("catalog_version") or 0)
+    except (TypeError, ValueError):
+        catalog_version = -1
+    return (
+        str(getattr(tool, "name", "") or ""),
+        str(metadata.get("tool_instance_id") or ""),
+        catalog_version,
+    )
+
+
+def loaded_client_tools_for_binding(
+    runtime_tools: list[BaseTool],
+    *,
+    conversation_id: str | None,
+    agent_key: str,
+    user_id: str | None,
+    device_id: str | None,
+    session_id: str | None,
+) -> list[BaseTool]:
+    """The device's live tools whose exact loaded capability is still current.
+
+    A name alone is not an identity: a catalog republish can hand a loaded
+    tool's name to a different tool, which would then be bound without ever
+    being selected. A live tool is bound only when its name, capability
+    instance and catalog version all equal those of the loaded entry.
+    """
+    if not (conversation_id and device_id and session_id and runtime_tools):
+        return []
+    from .deferred_tool_state import get_deferred_tool_state as current_state
+
+    loaded = {
+        (entry.tool_name, entry.tool_instance_id, int(entry.catalog_version))
+        for entry in current_state().get_loaded_client_tools(
+            conversation_id,
+            agent_key,
+            device_id=str(device_id),
+            session_id=session_id,
+            user_id=str(user_id) if user_id else None,
+        )
+        if entry.tool_instance_id
+    }
+    return [tool for tool in runtime_tools if _client_tool_identity(tool) in loaded]
+
+
 def build_deferred_tool_list(
     conversation_id: str | None,
     agent_key: str,

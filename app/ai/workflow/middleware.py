@@ -710,6 +710,11 @@ class WorkerToolScopeMiddleware(AgentMiddleware):
         self._allowed = frozenset(str(tool_id) for tool_id in allowed_tool_ids or ())
         self.refused_tool_names: list[str] = []
 
+    @property
+    def allowed_names(self) -> frozenset[str]:
+        """The exact call names this worker may use; any other call is refused."""
+        return self._allowed
+
     def permits(self, tool: Any) -> bool:
         return bool(tool_identities(tool) & self._allowed)
 

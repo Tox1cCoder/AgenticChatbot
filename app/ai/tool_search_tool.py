@@ -24,7 +24,6 @@ from pydantic import BaseModel, Field
 
 from ..core.config import settings
 from .client_tool_catalog import get_client_tool_catalog
-from .deferred_tool_state import get_deferred_tool_state
 from .mcp_registry import get_global_mcp_manager
 from .mcp_tool_catalog import get_tool_catalog
 from .tool_context import ToolContext, get_tool_context
@@ -41,6 +40,7 @@ from .tool_selection import (
     ToolLoadingPolicy,
     acquire_tool_catalog_snapshot,
     load_selection,
+    loaded_names_in_snapshot,
     loading_policy,
     resolve_selection,
     server_tool_allowed,
@@ -479,21 +479,6 @@ def _scoped_tools(
     return servers, clients
 
 
-def _currently_loaded(ctx: ToolContext, snapshot: ToolCatalogSnapshot) -> set[str]:
-    """Public names already loaded in this conversation's current scope."""
-    if not ctx.conversation_id:
-        return set()
-    return set(
-        get_deferred_tool_state().get_all_loaded_tool_names(
-            ctx.conversation_id,
-            ctx.agent_key,
-            device_id=ctx.device_id,
-            session_id=snapshot.client_session_id,
-            user_id=ctx.user_id,
-        )
-    )
-
-
 # ---------------------------------------------------------------------------
 # Inventory modes: never load
 # ---------------------------------------------------------------------------
@@ -552,7 +537,7 @@ def _per_server_inventory_response(
     """One server's tools in catalog order, marking those already loaded."""
     servers, clients = _scoped_tools(request, catalogs.snapshot, policy)
     descriptors = [*servers, *clients]
-    loaded = _currently_loaded(ctx, catalogs.snapshot)
+    loaded = loaded_names_in_snapshot(ctx, catalogs.snapshot)
     results = []
     for descriptor in descriptors[: request.top_k]:
         public = descriptor.to_search_result()
@@ -783,7 +768,7 @@ async def _discovery_response(
     loaded = await _load_discovered(
         _autoload_names(public, internal), snapshot=catalogs.snapshot, policy=policy, ctx=ctx
     )
-    loaded |= _currently_loaded(ctx, catalogs.snapshot)
+    loaded |= loaded_names_in_snapshot(ctx, catalogs.snapshot)
     for result in public:
         result["is_loaded"] = result["tool_name"] in loaded
 

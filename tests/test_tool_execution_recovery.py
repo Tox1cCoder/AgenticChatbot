@@ -348,6 +348,7 @@ async def test_execute_tool_calls_recovers_missing_client_tool_from_active_catal
 
     class _ClientTool:
         name = "client__desktop_commander__start_process"
+        metadata = {"tool_instance_id": "inst-dc", "catalog_version": 2}
 
         async def ainvoke(self, args: dict):
             invoked_args.append(args)
@@ -387,7 +388,15 @@ async def test_execute_tool_calls_recovers_missing_client_tool_from_active_catal
     get_deferred_tool_state().autoload_client_tools(
         "conversation-1",
         "chat",
-        [ClientToolReference("client__desktop_commander__start_process", "dc", "device-123")],
+        [
+            ClientToolReference(
+                "client__desktop_commander__start_process",
+                "dc",
+                "device-123",
+                catalog_version=2,
+                tool_instance_id="inst-dc",
+            )
+        ],
         device_id="device-123",
         session_id="session-1",
         user_id="user-123",

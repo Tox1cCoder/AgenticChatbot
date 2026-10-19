@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
+import app.ai.tool_selection as selection_module
 from app.ai.client_tool_catalog import ClientToolDescriptor
 from app.ai.mcp_tool_catalog import ToolDescriptor
 from app.ai.tool_context import ToolContext
@@ -121,6 +124,31 @@ async def test_blocked_server_openers_do_not_consume_load_slots(monkeypatch):
     assert by_name["start_process"]["is_loaded"] is False
     assert loaded_names(world) == ["client__desktop_commander__start_process"]
     assert "server" in result["guidance"].lower()
+
+
+@pytest.mark.asyncio
+async def test_a_tool_loaded_before_a_reconnect_is_not_reported_loaded(monkeypatch):
+    world = install_search_world(
+        monkeypatch,
+        server=FakeServerCatalog(OPENERS),
+        client=FakeClientCatalog([CLIENT_PROCESS]),
+        ctx=DEVICE_CTX,
+    )
+    await _execute_tool_search(query="open url in browser")
+    assert loaded_names(world) == ["client__desktop_commander__start_process"]
+
+    # The device reconnected after the catalog was read: the old session's
+    # reference is rejected, and its earlier load must not stand in for it.
+    monkeypatch.setattr(
+        selection_module,
+        "get_active_client_runtime_session",
+        lambda **_kwargs: SimpleNamespace(session_id="session-8", tool_catalog_version=1),
+    )
+    result = await _execute_tool_search(query="open url in browser")
+
+    by_name = {r["tool_name"]: r for r in result["results"]}
+    assert by_name["client__desktop_commander__start_process"]["is_loaded"] is False
+    assert result["loaded_count"] == 0
 
 
 @pytest.mark.asyncio

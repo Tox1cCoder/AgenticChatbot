@@ -415,13 +415,15 @@ async def _bindable_server_refs(
     """Refs whose live counterpart exists in the snapshot's server generation."""
     if not refs:
         return [], None
-    if get_mcp_tools_generation() != snapshot.server_generation:
-        return [], REASON_SERVER_CHANGED
     try:
         manager = await get_global_mcp_manager()
     except Exception as exc:
         logger.warning("MCP manager unavailable while loading tools: %s", exc)
         return [], REASON_NOT_BINDABLE
+    # Checked after the await: a reload while the manager was being acquired
+    # would otherwise vouch for the new generation's tools under old references.
+    if get_mcp_tools_generation() != snapshot.server_generation:
+        return [], REASON_SERVER_CHANGED
     bindable = [
         ref
         for ref in refs
@@ -525,6 +527,7 @@ async def load_selection(
         device_id=str(ctx.device_id) if ctx.device_id else None,
         session_id=snapshot.client_session_id,
         user_id=str(ctx.user_id) if ctx.user_id else None,
+        server_generation=snapshot.server_generation,
     )
 
     if retained_server and get_mcp_tools_generation() != snapshot.server_generation:
@@ -538,6 +541,47 @@ async def load_selection(
     reasons |= {ref.tool_name: client_reason for ref in selection.client_refs if client_reason}
     _mark_results(selection, loaded, reasons)
     return loaded
+
+
+def loaded_names_in_snapshot(ctx: ToolContext, snapshot: ToolCatalogSnapshot) -> set[str]:
+    """Public names loaded in this conversation as the very tools the snapshot holds.
+
+    A loaded entry from another server generation, another client session or
+    another catalog version is not loaded for this request even when its name
+    matches: binding would not offer it, so reporting it as loaded would tell
+    the model to call a tool it does not have.
+    """
+    if not ctx.conversation_id:
+        return set()
+    state = get_deferred_tool_state()
+    names: set[str] = set()
+    if snapshot.server_tools and get_mcp_tools_generation() == snapshot.server_generation:
+        current = {
+            (tool.get_call_name(), tool.tool_name, tool.server_name)
+            for tool in snapshot.server_tools
+        }
+        names |= {
+            ref.get_call_name()
+            for ref in state.get_loaded(ctx.conversation_id, ctx.agent_key)
+            if (ref.get_call_name(), ref.tool_name, ref.server_name) in current
+        }
+    if snapshot.client_tools and ctx.device_id and _client_session_matches(ctx, snapshot):
+        current_clients = {
+            (tool.tool_name, tool.tool_instance_id, tool.catalog_version)
+            for tool in snapshot.client_tools
+        }
+        names |= {
+            entry.tool_name
+            for entry in state.get_loaded_client_tools(
+                ctx.conversation_id,
+                ctx.agent_key,
+                device_id=str(ctx.device_id),
+                session_id=snapshot.client_session_id,
+                user_id=str(ctx.user_id) if ctx.user_id else None,
+            )
+            if (entry.tool_name, entry.tool_instance_id, entry.catalog_version) in current_clients
+        }
+    return names
 
 
 def _public_names(selection: Selection) -> list[str]:

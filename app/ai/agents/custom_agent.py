@@ -26,9 +26,9 @@ from ..custom_agent_runtime import (
 )
 from ..deferred_tool_binding import (
     get_deferred_tools_for_binding,
+    loaded_client_tools_for_binding,
     should_use_deferred_loading,
 )
-from ..deferred_tool_state import get_deferred_tool_state
 from ..hand_off_tool import create_hand_off_tool
 from ..schemas import AgentType
 from ..skill_resolver import list_resolved_skills
@@ -236,18 +236,17 @@ class CustomAgent(BaseAgent):
                     user_id=user_id,
                     device_id=device_id,
                 )
-                loaded_client_tools = get_deferred_tool_state().get_loaded_client_tools(
-                    conversation_id,
-                    self.tool_state_key,
-                    device_id=str(device_id) if device_id else None,
-                    session_id=(active_session.session_id if active_session is not None else None),
-                    user_id=str(user_id) if user_id else None,
-                )
-                loaded_client_names = {loaded.tool_name for loaded in loaded_client_tools}
                 external_candidates.extend(
-                    tool
-                    for tool in remote_tools
-                    if getattr(tool, "name", None) in loaded_client_names
+                    loaded_client_tools_for_binding(
+                        remote_tools,
+                        conversation_id=conversation_id,
+                        agent_key=self.tool_state_key,
+                        user_id=user_id,
+                        device_id=device_id,
+                        session_id=(
+                            active_session.session_id if active_session is not None else None
+                        ),
+                    )
                 )
             external, _ = filter_tools_for_custom_agent(
                 external_candidates,

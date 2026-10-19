@@ -42,6 +42,7 @@ from ..context_overflow import is_context_overflow_error, prepare_aggressive_con
 from ..conversation_search_tools import create_conversation_search_tools
 from ..deferred_tool_binding import (
     build_deferred_tool_list,
+    loaded_client_tools_for_binding,
     ordinary_excluded_tool_names,
     should_use_deferred_loading,
 )
@@ -598,12 +599,15 @@ class BaseAgent(ABC):
         device_id: str | None,
         tool_scope: str | None = None,
         excluded_tool_names: set[str] | frozenset[str] | None = None,
+        callable_names: frozenset[str] | None = None,
     ) -> str:
         """The prompt's deferred-tool list for one request, or an empty string.
 
         Only a request that offers ``tool_search`` gets one: without it the model
-        cannot load a listed tool. Catalog data is acquired here, before the
-        synchronous prompt formatter runs, and nothing is cached on the agent.
+        cannot load a listed tool. ``callable_names`` narrows the list to the
+        names a restricted invocation (a Planning worker) is permitted to call.
+        Catalog data is acquired here, before the synchronous prompt formatter
+        runs, and nothing is cached on the agent.
         """
         offered = frozenset(getattr(tool, "name", "") for tool in offered_tools)
         max_tools = settings.mcp_tool_search_prompt_inventory_max_tools
@@ -629,7 +633,11 @@ class BaseAgent(ABC):
             logger.warning("Deferred tool inventory unavailable: %s", exc)
             return ""
         return build_deferred_tool_inventory(
-            snapshot=snapshot, policy=policy, offered_names=offered, max_tools=max_tools
+            snapshot=snapshot,
+            policy=policy,
+            offered_names=offered,
+            max_tools=max_tools,
+            callable_names=callable_names,
         )
 
     def _get_tools_for_binding(
@@ -821,23 +829,18 @@ class BaseAgent(ABC):
         """In deferred mode, only the client tools ``tool_search`` loaded for this session."""
         if not (conversation_id and remote_tools):
             return []
-        from ..deferred_tool_state import get_deferred_tool_state
-
         active_session = get_active_client_runtime_session(
             user_id=user_id,
             device_id=device_id,
         )
-        loaded_client_names = {
-            loaded.tool_name
-            for loaded in get_deferred_tool_state().get_loaded_client_tools(
-                conversation_id,
-                getattr(self, "tool_state_key", None) or self.agent_config_key,
-                device_id=str(device_id) if device_id else None,
-                session_id=(active_session.session_id if active_session is not None else None),
-                user_id=str(user_id) if user_id else None,
-            )
-        }
-        return [tool for tool in remote_tools if tool.name in loaded_client_names]
+        return loaded_client_tools_for_binding(
+            remote_tools,
+            conversation_id=conversation_id,
+            agent_key=getattr(self, "tool_state_key", None) or self.agent_config_key,
+            user_id=user_id,
+            device_id=device_id,
+            session_id=active_session.session_id if active_session is not None else None,
+        )
 
     def _all_tools_for_binding(
         self,

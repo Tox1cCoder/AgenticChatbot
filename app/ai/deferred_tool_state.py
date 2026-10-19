@@ -672,6 +672,15 @@ class DeferredToolState:
         scope.cleanup(settings.mcp_tool_search_loaded_tools_ttl_minutes, catalog_version)
         for ref in references:
             ref_catalog_version = getattr(ref, "catalog_version", None)
+            if (
+                catalog_version > 0
+                and ref_catalog_version
+                and int(ref_catalog_version) != catalog_version
+            ):
+                # Its instance id rotated with the republish; storing it would
+                # spend capacity on a tool no binding can match.
+                logger.debug("Not loading client tool '%s': catalog republished", ref.tool_name)
+                continue
             scope.add(
                 tool_name=ref.tool_name,
                 server_name=ref.server_name,
@@ -704,8 +713,14 @@ class DeferredToolState:
         session_id: str | None,
         user_id: str | None,
         max_tools: int | None = None,
+        server_generation: int | None = None,
     ) -> tuple[list[ToolReference], list["ClientToolReference"]]:
         """Load one selection into both pools; return the refs each pool retained.
+
+        ``server_generation`` is the generation the server refs were resolved
+        in. Refs from a generation that is no longer current are not loaded, and
+        loaded refs are stamped with it, so a reload racing this call leaves
+        them stale rather than passing them off as the new generation's tools.
 
         Raises:
             ValueError: when either origin's distinct refs exceed its capacity.
@@ -733,6 +748,8 @@ class DeferredToolState:
             else None
         )
         generation = get_mcp_tools_generation()
+        if server_generation is not None and server_generation != generation:
+            server_refs = []
         catalog_version = (
             self._current_catalog_version(device_id, user_id) if client_key is not None else 0
         )

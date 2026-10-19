@@ -632,7 +632,7 @@ class SpecialistFactory:
         # list reflects every restriction above.
         system_prompt = await _resolve(
             definition.system_prompt_factory,
-            await _with_deferred_tool_inventory(definition, request, tools),
+            await _with_deferred_tool_inventory(definition, request, tools, worker_scope),
         )
 
         web_research_session = None
@@ -1005,11 +1005,13 @@ async def _with_deferred_tool_inventory(
     definition: SpecialistDefinition,
     request: SpecialistRequest,
     tools: list[Any],
+    worker_scope: WorkerToolScopeMiddleware | None,
 ) -> SpecialistRequest:
     """A request-local copy whose prompt kwargs carry this invocation's tool list.
 
     Prepared per request and never stored on the agent: two users sharing an
-    agent each get their own authorized list.
+    agent each get their own authorized list. A restricted worker's list holds
+    only names its scope lets it call; it may load others but would be refused.
     """
     prepare = getattr(definition.agent, "prepare_deferred_tool_inventory", None)
     if prepare is None:
@@ -1020,6 +1022,7 @@ async def _with_deferred_tool_inventory(
         user_id=request.user_id,
         device_id=request.device_id,
         excluded_tool_names=request.extras.get("excluded_tool_names"),
+        callable_names=worker_scope.allowed_names if worker_scope is not None else None,
     )
     if not inventory:
         return request

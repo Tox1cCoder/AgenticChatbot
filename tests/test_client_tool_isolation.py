@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -211,8 +211,14 @@ def test_deferred_binding_only_includes_loaded_client_tools(monkeypatch):
     agent = _BindingTestAgent(agent_config_key="chat")
 
     server_tool = SimpleNamespace(name="tool_search")
-    loaded_client_tool = SimpleNamespace(name="client__time_server__get_current_time")
-    unloaded_client_tool = SimpleNamespace(name="client__desktop_commander__start_process")
+    loaded_client_tool = SimpleNamespace(
+        name="client__time_server__get_current_time",
+        metadata={"tool_instance_id": "inst-time", "catalog_version": 3},
+    )
+    unloaded_client_tool = SimpleNamespace(
+        name="client__desktop_commander__start_process",
+        metadata={"tool_instance_id": "inst-dc", "catalog_version": 3},
+    )
 
     monkeypatch.setattr(
         "app.ai.agents.base_agent.should_use_deferred_loading",
@@ -247,10 +253,14 @@ def test_deferred_binding_only_includes_loaded_client_tools(monkeypatch):
                 SimpleNamespace(
                     tool_name="client__time_server__get_current_time",
                     device_id="device-a",
+                    tool_instance_id="inst-time",
+                    catalog_version=3,
                 ),
                 SimpleNamespace(
                     tool_name="client__desktop_commander__start_process",
                     device_id="device-b",
+                    tool_instance_id="inst-dc",
+                    catalog_version=3,
                 ),
             ]
             if device_id:
@@ -375,7 +385,13 @@ async def test_refresh_tool_map_after_search_uses_active_session_scope(monkeypat
                     "user_id": user_id,
                 }
             )
-            return [SimpleNamespace(tool_name="client__time_server__get_current_time")]
+            return [
+                SimpleNamespace(
+                    tool_name="client__time_server__get_current_time",
+                    tool_instance_id="inst-time",
+                    catalog_version=3,
+                )
+            ]
 
     async def _get_global_mcp_manager():
         return None
@@ -397,8 +413,13 @@ async def test_refresh_tool_map_after_search_uses_active_session_scope(monkeypat
         lambda **kwargs: SimpleNamespace(session_id="session-a"),
     )
     monkeypatch.setattr(
-        "app.ai.client_runtime_tools.get_client_runtime_tools",
-        lambda **kwargs: [SimpleNamespace(name="client__time_server__get_current_time")],
+        "app.ai.tool_execution.get_client_runtime_tools",
+        lambda **kwargs: [
+            SimpleNamespace(
+                name="client__time_server__get_current_time",
+                metadata={"tool_instance_id": "inst-time", "catalog_version": 3},
+            )
+        ],
     )
 
     tool_map = {}
@@ -866,3 +887,157 @@ async def test_client_catalog_names_match_runtime_tool_names():
         _CLIENT_TOOL_CACHE.clear()
         reset_all_client_catalogs()
         reset_client_runtime_store()
+
+
+@pytest.mark.asyncio
+async def test_a_republish_that_reassigns_a_loaded_name_binds_nothing_under_it(monkeypatch):
+    from app.ai.tool_selection import _client_reference
+
+    monkeypatch.setattr(settings, "enable_client_runtime_bridge", True)
+    reset_client_runtime_store()
+    _CLIENT_TOOL_CACHE.clear()
+    reset_all_client_catalogs()
+    reset_deferred_tool_state()
+    store = InMemoryClientRuntimeStore()
+    runtime_store_module._store = store
+    user_id, device_id = str(uuid4()), uuid4()
+    skill_name = "client__skill_take100__run_skill_command_2"
+
+    async def publish(tools, version):
+        await store.put_session(
+            DeviceSessionRecord(
+                device_id=device_id,
+                session_id="session-collide",
+                user_id=UUID(user_id),
+                tool_catalog={"tools": tools},
+                tool_catalog_version=version,
+            )
+        )
+
+    def bound():
+        agent = _BindingTestAgent(agent_config_key="chat")
+        return agent._loaded_client_tools(
+            get_client_runtime_tools(user_id=user_id, device_id=str(device_id)),
+            conversation_id="conversation-1",
+            user_id=user_id,
+            device_id=str(device_id),
+        )
+
+    mcp_entry, skill_entry = _COLLISION_CATALOG["tools"][:2]
+    try:
+        await publish([mcp_entry, skill_entry], 1)
+        skill = get_client_tool_catalog(str(device_id), user_id).get_tool(skill_name)
+        assert skill.qualified_tool_id == "skill::take100::run_skill_command"
+        get_deferred_tool_state().load_batch(
+            conversation_id="conversation-1",
+            agent_key="chat",
+            server_refs=[],
+            client_refs=[_client_reference(skill)],
+            device_id=str(device_id),
+            session_id="session-collide",
+            user_id=user_id,
+        )
+        assert [tool.metadata["qualified_tool_id"] for tool in bound()] == [
+            "skill::take100::run_skill_command"
+        ]
+
+        # Same session, reordered catalog: the MCP tool now owns the skill's
+        # old exposed name. It was never selected, so it must not be bound.
+        await publish([skill_entry, mcp_entry], 2)
+        runtime = {
+            tool.name: tool.metadata["qualified_tool_id"]
+            for tool in get_client_runtime_tools(user_id=user_id, device_id=str(device_id))
+        }
+        assert runtime[skill_name] == "mcp::collision"
+
+        assert bound() == []
+    finally:
+        _CLIENT_TOOL_CACHE.clear()
+        reset_all_client_catalogs()
+        reset_client_runtime_store()
+        reset_deferred_tool_state()
+
+
+def _server_mcp_tool(name):
+    return SimpleNamespace(name=name, metadata={"tool_origin": "server_mcp"})
+
+
+@pytest.mark.asyncio
+async def test_refresh_rebuilds_external_tools_from_the_agents_binding(monkeypatch):
+    from app.ai.tool_execution import _refresh_tool_map_after_search
+
+    monkeypatch.setattr(settings, "mcp_tool_search_enabled", True)
+    calls = []
+    evicted, loaded = _server_mcp_tool("read_file"), _server_mcp_tool("write_file")
+    internal = SimpleNamespace(name="write_todos", metadata={})
+
+    class _OrdinaryAgent:
+        agent_config_key = "chat"
+
+        def _get_tools_for_binding(self, **kwargs):
+            calls.append(kwargs)
+            return [internal, loaded]
+
+    tool_map = {"read_file": evicted, "write_todos": internal}
+    await _refresh_tool_map_after_search(
+        tool_map=tool_map,
+        agent=_OrdinaryAgent(),
+        conversation_id="conversation-1",
+        user_id="user-1",
+        device_id=None,
+    )
+
+    assert len(calls) == 1
+    assert tool_map == {"write_todos": internal, "write_file": loaded}
+
+
+@pytest.mark.asyncio
+async def test_refresh_drops_a_tool_evicted_by_the_load(monkeypatch):
+    from app.ai.tool_execution import _refresh_tool_map_after_search
+
+    monkeypatch.setattr(settings, "mcp_tool_search_enabled", True)
+    monkeypatch.setattr(settings, "mcp_tool_search_max_loaded_tools_per_conversation", 1)
+    runtime = {"read_file": _server_mcp_tool("read_file")}
+    runtime["write_file"] = _server_mcp_tool("write_file")
+
+    class _Manager:
+        _tool_index = {name: [tool] for name, tool in runtime.items()}
+        _server_tools = {"files": list(runtime.values())}
+
+        async def get_tools(self):
+            return list(runtime.values())
+
+        def get_server_for_tool(self, _tool):
+            return "files"
+
+    async def _manager():
+        return _Manager()
+
+    monkeypatch.setattr("app.ai.mcp_registry.get_global_mcp_manager", _manager)
+    internal = SimpleNamespace(name="write_todos", metadata={})
+    tool_map = {"write_todos": internal}
+    reset_deferred_tool_state()
+    state = get_deferred_tool_state()
+
+    async def load_and_refresh(name):
+        state.autoload("conversation-1", "chat", [ToolReference(name, "files")])
+        await _refresh_tool_map_after_search(
+            tool_map=tool_map,
+            agent=SimpleNamespace(agent_config_key="chat"),
+            conversation_id="conversation-1",
+            user_id="user-1",
+            device_id=None,
+        )
+
+    try:
+        await load_and_refresh("read_file")
+        assert set(tool_map) == {"write_todos", "read_file"}
+
+        await load_and_refresh("write_file")
+
+        assert [ref.tool_name for ref in state.get_loaded("conversation-1", "chat")] == [
+            "write_file"
+        ]
+        assert set(tool_map) == {"write_todos", "write_file"}
+    finally:
+        reset_deferred_tool_state()

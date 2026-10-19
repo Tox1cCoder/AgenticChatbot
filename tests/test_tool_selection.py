@@ -12,13 +12,15 @@ import app.ai.mcp_tool_catalog as catalog_module
 import app.ai.tool_selection as selection_module
 from app.ai.client_tool_catalog import ClientToolDescriptor
 from app.ai.deferred_tool_state import get_deferred_tool_state, reset_deferred_tool_state
-from app.ai.mcp_tool_catalog import ToolDescriptor
+from app.ai.mcp_tool_catalog import ToolDescriptor, ToolReference
 from app.ai.tool_context import ToolContext
 from app.ai.tool_selection import (
+    REASON_SERVER_CHANGED,
     ToolCatalogSnapshot,
     ToolLoadingPolicy,
     acquire_tool_catalog_snapshot,
     load_selection,
+    loaded_names_in_snapshot,
     resolve_selection,
 )
 from app.core.config import settings
@@ -391,6 +393,70 @@ async def test_a_server_tool_without_a_runtime_counterpart_is_not_loaded(live):
 
     assert loaded == {"read_file"}
     assert _result(selection, "brave__search")["unavailable_reason"]
+
+
+@pytest.mark.asyncio
+async def test_a_reload_while_the_manager_is_acquired_leaves_nothing_bindable(
+    live, monkeypatch
+):
+    async def _reloading_manager():
+        live.generation = GENERATION + 1
+        return live.manager
+
+    monkeypatch.setattr(selection_module, "get_global_mcp_manager", _reloading_manager)
+
+    selection, loaded = await _load(["read_file"])
+
+    assert loaded == set()
+    assert _result(selection, "read_file")["unavailable_reason"] == REASON_SERVER_CHANGED
+    assert _loaded_names() == []
+
+
+def test_load_batch_refuses_server_refs_from_a_superseded_generation(live):
+    retained, _ = get_deferred_tool_state().load_batch(
+        conversation_id="conv",
+        agent_key="chat",
+        server_refs=[ToolReference(tool_name="read_file", server_name="files")],
+        client_refs=[],
+        device_id=None,
+        session_id=None,
+        user_id=None,
+        server_generation=GENERATION - 1,
+    )
+
+    assert retained == []
+    assert _loaded_names() == []
+
+
+@pytest.mark.asyncio
+async def test_loads_count_only_while_their_session_is_live(live):
+    await _load(["read_file", "client__files__read_text"])
+    assert loaded_names_in_snapshot(CTX, _snapshot()) == {
+        "read_file",
+        "client__files__read_text",
+    }
+
+    live.sessions[:] = ["sess-2"]
+
+    assert loaded_names_in_snapshot(CTX, _snapshot()) == {"read_file"}
+
+
+@pytest.mark.asyncio
+async def test_a_load_from_another_catalog_instance_is_not_reported_loaded(live):
+    await _load(["client__files__read_text"])
+    republished = _snapshot(
+        client=(_client("client__files__read_text", "read_text", instance="inst-other"),)
+    )
+
+    assert loaded_names_in_snapshot(CTX, republished) == set()
+
+
+@pytest.mark.asyncio
+async def test_a_load_from_another_server_generation_is_not_reported_loaded(live):
+    await _load(["read_file"])
+    live.generation = GENERATION + 1
+
+    assert loaded_names_in_snapshot(CTX, _snapshot()) == set()
 
 
 @pytest.mark.asyncio

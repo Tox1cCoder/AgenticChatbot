@@ -343,6 +343,32 @@ async def test_specialist_prompts_carry_the_block_only_when_tool_search_is_offer
     assert built[0]["system_prompt"].count(INVENTORY_HEADER) == expected
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("allowed", "listed", "unlisted"),
+    [
+        (["tool_search"], [], ["read_file", "write_file"]),
+        (["tool_search", "read_file"], ["read_file"], ["write_file"]),
+    ],
+    ids=["search_only", "one_deferred_tool"],
+)
+async def test_a_worker_inventory_lists_only_tools_its_scope_lets_it_call(
+    monkeypatch, allowed, listed, unlisted
+):
+    install_search_world(monkeypatch, server=FakeServerCatalog(SERVER_TOOLS))
+    agent = _Agent(agent_config_key="chat")
+    tools = [SimpleNamespace(name="tool_search", metadata={})]
+    factory, built = _specialist_factory(_specialist(agent, tools))
+    request = _specialist_request(worker=True, allowed_tool_ids=allowed)
+
+    await factory._build(factory.definition_for(request), request)
+
+    prompt = built[0]["system_prompt"]
+    assert all(f"- {name}" in prompt for name in listed)
+    assert not any(f"- {name}" in prompt for name in unlisted)
+    assert (INVENTORY_HEADER in prompt) is bool(listed)
+
+
 class _Request:
     def __init__(self, tools, system_message):
         self.tools = tools
@@ -471,6 +497,21 @@ async def test_agentic_rag_prompts_carry_the_block_once(monkeypatch):
     await _rag_agent(captured)._process_message_agentic(_rag_message(), "conversation-1")
 
     assert captured["messages"][0].content.count(INVENTORY_HEADER) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_rag_worker_inventory_lists_only_tools_its_scope_lets_it_call(monkeypatch):
+    install_search_world(monkeypatch, server=FakeServerCatalog(SERVER_TOOLS))
+    captured: dict = {}
+
+    await _rag_agent(captured)._process_message_agentic(
+        _rag_message(allowed_tool_ids=["tool_search", "search_documents", "write_file"]),
+        "conversation-1",
+    )
+
+    prompt = captured["messages"][0].content
+    assert "- write_file" in prompt
+    assert "- read_file" not in prompt
 
 
 @pytest.mark.asyncio
