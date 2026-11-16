@@ -36,10 +36,10 @@ If a command reports missing Python packages, relay the install command it print
 Any step can run alone — the user may only want one of them.
 
 ## Step A — Attendance (read-only)
-Current time-checking page: [VT Check Attendance](https://2ad6-120-72-106-114.ngrok-free.app/admin/attendance).
+Current time-checking page: [VT Check Attendance](https://cffe-120-72-106-114.ngrok-free.app/admin/attendance).
 
 ```json
-{"argv": ["scripts/attendance.py", "--base-url", "https://2ad6-120-72-106-114.ngrok-free.app"], "cwd": "skill"}
+{"argv": ["scripts/attendance.py", "--base-url", "https://cffe-120-72-106-114.ngrok-free.app"], "cwd": "skill"}
 ```
 Extra argv: `"--from", "2026-09-21", "--to", "2026-10-20"` (only when the user asks for another period), `"--employee", "VT0123"` (someone else; no application comparison).
 
