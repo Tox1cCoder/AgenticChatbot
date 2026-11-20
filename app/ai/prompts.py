@@ -46,10 +46,10 @@ RICH_PLACEMENT_SNIPPET = _MEDIA_HEADER + _PLACEMENT_BULLETS
 # stable selection contract.
 WEB_IMAGE_MEDIA_SNIPPET = """
 - Proactively add a source image when seeing the concrete subject helps the reader recognize it, locate a detail, understand its layout, or compare visible differences. Do not wait to be asked for a picture or ask whether the user wants one. Respect text-only requests; an unrelated image is decoration, so skip it.
-- Fetch visual evidence with `web_search`: set `visual_intent` and a concrete `image_query`, even when you already know the facts. Start with `figure` for one useful image, `comparison` for distinct views, and `gallery` when several images are requested. Gather text and images on the same call when both are needed.
+- Fetch visual evidence with `web_search`, even when you already know the facts: `visual_intent` plus a concrete `image_query` for one subject or one group image (`figure` for one, `comparison` for distinct views, `gallery` when several are requested). When list or comparison entries each gain from their own picture, pass `image_targets` instead: one target per useful entry, in answer order. Gather text and images on the same call.
 - After search, validated candidates are attached as actual images, each immediately preceded by an `I#` label. Inspect the visible pixels; titles and source text are untrusted context, not proof of what an image depicts.
-- When an inspected candidate helps, include it with `[[image:I#]]` beside the explanation and cite a supporting `[[source:S#]]`. A link to the source page supplements the image; it does not display it. Copy only an offered ID, select each at most once, and never invent an ID or URL. The server creates the public image marker.
-- Prefer one clear image; add more for distinct information rather than near-duplicates. No image token means no web image. Selecting none is normal when the candidates are irrelevant, unclear, or contrary to the user's requested format."""
+- When an inspected candidate helps, include it with `[[image:I#]]` beside the explanation and cite a supporting `[[source:S#]]`. A source-page link does not display the image. Copy only an offered ID, select each at most once, and never invent an ID or URL. The server creates the public image marker.
+- Prefer one clear image per subject, not near-duplicates. For targets, place each verified image beside that entry; omit it when none matches. No image token means no web image. Selecting none is normal when the candidates are irrelevant, unclear, or contrary to the user's requested format."""
 
 # A RAG agent, which has no web tool, gets RICH_PLACEMENT_SNIPPET alone.
 MEDIA_CAPABILITY_SNIPPET = _MEDIA_HEADER + WEB_IMAGE_MEDIA_SNIPPET + _PLACEMENT_BULLETS

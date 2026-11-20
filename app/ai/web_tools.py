@@ -7,12 +7,18 @@ import logging
 from typing import Any, Literal
 
 from langchain_core.tools import StructuredTool
-from pydantic import AnyHttpUrl, BaseModel, Field
+from pydantic import AnyHttpUrl, BaseModel, Field, model_validator
 
 from .tool_context import get_tool_context
 from .tool_scope import is_client_only_scope
 from .web_query_contract import WebSearchRequest
-from .web_research.contracts import ResearchRequest
+from .web_research.contracts import (
+    MAX_IMAGE_TARGETS,
+    MIN_IMAGE_TARGETS,
+    ImageSearchTarget,
+    ResearchRequest,
+    validate_image_targets,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +36,10 @@ WEB_SEARCH_DESCRIPTION = (
     "and skip decorative images. Provide image_query naming the exact part, screen, "
     "identity art, photo, diagram, map, or chart to inspect. Resolve pronouns "
     "from the conversation and add a version or year when appearance changes. "
+    "When list or comparison entries each gain from their own image, pass "
+    "image_targets instead of image_query: one target per useful entry, in answer "
+    "order, each a label plus a query naming the subject, edition and visual form; "
+    "place each verified image beside that entry. "
     "Validated candidates are shown privately on the next model call; no image "
     "is published unless selected with [[image:I#]]. This tool also performs "
     "image search; do not look for a separate image-search tool. The result "
@@ -72,8 +82,26 @@ class ProductWebSearchInput(WebSearchRequest):
         default=None,
         min_length=2,
         max_length=300,
-        description="Concrete visual subject when visual_intent is not 'none'.",
+        description=(
+            "Concrete visual subject for one image, or one targeted or group image. "
+            "Leave empty when image_targets is set."
+        ),
     )
+    image_targets: tuple[ImageSearchTarget, ...] = Field(
+        default=(),
+        max_length=MAX_IMAGE_TARGETS,
+        description=(
+            f"{MIN_IMAGE_TARGETS}-{MAX_IMAGE_TARGETS} list or comparison entries that each "
+            "deserve their own image, in answer order. label names the entry; query names "
+            "the subject, version or edition, and visual form, e.g. 'Resident Evil 3 remake "
+            "Jill Valentine in-game portrait'. Use instead of image_query."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def validate_targets(self) -> ProductWebSearchInput:
+        validate_image_targets(self.image_targets, self.image_query)
+        return self
 
 
 class WebOpenInput(BaseModel):
@@ -103,6 +131,7 @@ def create_web_search_tool(*, tool_scope: str | None = None) -> StructuredTool:
         mode: str = "quick",
         visual_intent: str = "none",
         image_query: str | None = None,
+        image_targets: Any = (),
     ) -> str:
         denied = _denied_in_client_only("web_search", tool_scope)
         if denied is not None:
@@ -123,6 +152,7 @@ def create_web_search_tool(*, tool_scope: str | None = None) -> StructuredTool:
             include_domains=tuple(include_domains or ()),
             visual_intent=visual_intent,
             image_query=image_query,
+            image_targets=tuple(image_targets or ()),
         )
         bundle = await session.search(request)
         log_web_tool_call("web_search", outcome=bundle.status)

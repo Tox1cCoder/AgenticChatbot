@@ -39,7 +39,60 @@ roughly one request per second, while the whole tool call shares a 30s soft
 timeout with the parallel Tavily text search. Four sequential probes would
 spend up to 10s and risk HTTP 429. Worst case is now two calls and ~5s. A
 failed probe is logged at warning level with provider, domain and code, and
-leaves the already-returned allowed-domain results intact.
+leaves the already-returned allowed-domain results intact. A batched target
+request (below) never makes the probe.
+
+## Named image targets
+
+For a list or comparison whose entries each gain from their own picture, the
+model passes `image_targets` to `web_search` instead of `image_query`: 2-6
+`{label, query}` entries in answer order. Labels and queries are trimmed and
+must be distinct after case folding and whitespace collapsing; a single
+subject or one group image stays on `image_query`. The server runs one Tavily
+text search and, alongside it, one Brave Image Search per target.
+
+| Limit | Value | Outcome when hit |
+|---|---|---|
+| Targets per batch | 2-6 | Tool input rejected before any provider call |
+| Batched Brave attempts per research session | 6, failed attempts included | `image_search`/`image_target_limit`; completed cohorts kept |
+| Start spacing | 1 request in flight, >= 1s between starts | Waits; counts toward the deadline |
+| Discovery deadline | 12s from the image branch start | `image_search`/`image_target_deadline`; an in-flight call is cancelled, completed cohorts kept |
+| Rate limit | Brave `rate_limit` | Batch stops after that attempt (no retry); completed cohorts kept |
+| Active vision window | `gallery` (6) | Batches always use the gallery window |
+
+Each target is one attempt with no retry. A query the session already sent is
+not sent again; its held cohort is reused. The batch's normalized target
+queries join the search deduplication scope, so the same batch is refused as
+`duplicate_query` but a batch naming other subjects is not.
+
+Cohorts are admitted round-robin (each target's best candidate before any
+target's second) and ranked in passes across targets, so the first six previews
+cover up to six targets in order before any target gets a second slot. A
+rejected fetch, a duplicate digest, or a candidate another target already
+claimed is excluded before ranking, so that target's next candidate fills its
+slot within the per-search fetch budget (`web_research_max_candidate_pool`).
+Spare slots go to a target's next candidate, then to older usable images.
+
+Each candidate label carries `Requested subject` and `Requested visual`, and
+retained images keep the subject they were first shown under together with
+their original `I#` and `S#`. A batch replaces the single `IMAGE TARGET` line
+with an `IMAGE TARGETS` instruction: check the pixels against the label,
+place one verified image beside its entry, and omit an entry's image when none
+matches. Target labels, queries, candidate URLs and previews stay in the
+private evidence message; the tool result reports only aggregate counts and
+failure codes.
+
+### Diagnosing a missing per-subject image
+
+1. Tool result `failures`: `image_target_limit` (session spent its six
+   attempts), `image_target_deadline` (12s elapsed), or `rate_limit` (Brave
+   refused) each end the batch; later targets were never searched.
+2. `image_fetch` failures and `omitted_image_count`: the target's candidates
+   were found but none could be fetched or validated.
+3. `image_candidate_count` below the number of targets with no failures: a
+   target returned nothing, or its only candidate duplicated another target's.
+4. Everything present but no marker: the model judged the pixels did not match
+   the label. That is the intended outcome for a wrong-subject candidate.
 
 ## Capacity: catalog, window, registry
 
@@ -123,7 +176,8 @@ site cannot displace a large photo from elsewhere.
 Nothing in this ordering can tell a team photo from a roster infographic, and a
 larger graphic will outrank a smaller photo. Matching the requested *visual
 form* is the answer model's job, asked for by the single `IMAGE TARGET` line
-prepended to the image blocks with the literal `image_query`. Do not add a
+prepended to the image blocks with the literal `image_query` (or, for a batch,
+by each candidate's `Requested subject` label). Do not add a
 visual taxonomy to the ranking to compensate;
 `tests/test_web_image_relevance_regressions.py` holds a negative control that
 fails if one is introduced.

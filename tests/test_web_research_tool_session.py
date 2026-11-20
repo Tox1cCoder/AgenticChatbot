@@ -238,3 +238,97 @@ async def test_web_open_uses_the_same_turn_session() -> None:
         )
 
     assert session.opens == [(["https://example.test/release"], "When was it released?")]
+
+
+#: The named-target call the guidance review uses.
+RESIDENT_EVIL_CALL = {
+    "query": "Resident Evil iconic characters and how Code Veronica relates to Resident Evil 1",
+    "objective": "Explain the relationship and illustrate distinct character profiles",
+    "visual_intent": "gallery",
+    "image_targets": [
+        {
+            "label": "Leon S. Kennedy",
+            "query": "Resident Evil 4 remake Leon S. Kennedy in-game portrait",
+        },
+        {
+            "label": "Jill Valentine",
+            "query": "Resident Evil 3 remake Jill Valentine in-game portrait",
+        },
+        {
+            "label": "Claire Redfield",
+            "query": "Resident Evil 2 remake Claire Redfield in-game portrait",
+        },
+    ],
+}
+
+
+def _bundle_with_image():
+    return SimpleNamespace(
+        status="success",
+        mode="quick",
+        operation_index=1,
+        sources=(),
+        images=(SimpleNamespace(candidate_id="I1", delivery_url="/web-images/private"),),
+        failures=(),
+        reused=False,
+        omitted_source_count=0,
+        omitted_image_count=0,
+        operation_source_ids=(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_named_targets_are_forwarded_in_order_and_kept_out_of_the_result() -> None:
+    session = _Session(_bundle_with_image())
+
+    with tool_execution_context(web_research_session=session):
+        raw = await create_web_search_tool().ainvoke(RESIDENT_EVIL_CALL)
+
+    request = session.requests[0]
+    assert [target.label for target in request.image_targets] == [
+        "Leon S. Kennedy",
+        "Jill Valentine",
+        "Claire Redfield",
+    ]
+    assert request.image_targets[0].query == RESIDENT_EVIL_CALL["image_targets"][0]["query"]
+    assert request.allow_image_domain_probe is True, "the server flag is not model-settable"
+    public = json.loads(raw)
+    assert public["image_candidate_count"] == 1
+    for private in ("Leon", "Jill Valentine", "in-game portrait", "I1", "/web-images/"):
+        assert private not in raw
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"image_targets": RESIDENT_EVIL_CALL["image_targets"][:1]},
+        {"image_targets": [{"label": f"C{n}", "query": f"character {n}"} for n in range(7)]},
+        {"image_query": "Resident Evil characters"},
+        {
+            "image_targets": [
+                {"label": "Jill", "query": "RE3 Jill portrait"},
+                {"label": "JILL ", "query": "RE1 Jill portrait"},
+            ]
+        },
+        {"image_targets": [{"label": "Leon"}, {"label": "Jill", "query": "RE3 Jill"}]},
+        {"image_targets": [{"label": "Leon", "query": "RE4 Leon", "domain_probe": False}] * 2},
+    ],
+)
+async def test_invalid_targets_are_rejected_before_any_provider_work(overrides: dict) -> None:
+    session = _Session(_bundle_with_image())
+
+    with (
+        tool_execution_context(web_research_session=session),
+        pytest.raises(ValueError),
+    ):
+        await create_web_search_tool().ainvoke({**RESIDENT_EVIL_CALL, **overrides})
+
+    assert session.requests == []
+
+
+def test_the_tool_schema_offers_targets_but_not_the_internal_probe_flag() -> None:
+    schema = create_web_search_tool().args_schema.model_json_schema()
+
+    assert "image_targets" in schema["properties"]
+    assert "allow_image_domain_probe" not in json.dumps(schema)
