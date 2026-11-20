@@ -767,3 +767,332 @@ async def test_a_deliberate_open_still_fits_once_the_catalog_is_full() -> None:
 
     assert [item.source_id for item in bundle.sources if item.status == "opened"] == ["S14"]
     assert bundle.operation_source_ids == ("S14",)
+
+
+# -- batched image targets: one slot per subject before any extras -----------
+
+
+class _NoWaitClock:
+    """Monotonic seconds that advance only through the session's own sleeps."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class TargetImages:
+    """Serves a cohort per requested query, and records the queries asked."""
+
+    name = "brave"
+    health_key = "brave:targets"
+
+    def __init__(self, cohorts: dict[str, tuple[ProviderImageCandidate, ...]]) -> None:
+        self.cohorts = cohorts
+        self.queries: list[str] = []
+
+    async def search(self, request):
+        self.queries.append(request.image_query)
+        return self.cohorts.get(request.image_query, ())
+
+
+class ConcurrencyImageService(RecordingImageService):
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.active = 0
+        self.max_active = 0
+
+    async def fetch_url(self, url: str, *, provider: str, max_bytes: int | None = None):
+        import asyncio
+
+        self.active += 1
+        self.max_active = max(self.max_active, self.active)
+        try:
+            await asyncio.sleep(0)
+            return await super().fetch_url(url, provider=provider, max_bytes=max_bytes)
+        finally:
+            self.active -= 1
+
+
+SUBJECTS = ("A", "B", "C", "D", "E", "F")
+
+
+def _subject_query(subject: str) -> str:
+    return f"subject {subject} in-game portrait"
+
+
+def _subject_candidate(subject: str, index: int, *, width: int, height: int):
+    return _candidate(f"{subject}-{index}", width=width, height=height, rank=index + 1)
+
+
+def _batch_request(*subjects: str, query: str = "six iconic characters") -> ResearchRequest:
+    return ResearchRequest(
+        query=query,
+        objective="illustrate each character profile",
+        mode="quick",
+        visual_intent="gallery",
+        image_targets=[
+            {"label": f"Subject {subject}", "query": _subject_query(subject)}
+            for subject in subjects
+        ],
+    )
+
+
+def _batch_session(
+    cohorts: dict[str, tuple[ProviderImageCandidate, ...]],
+    *,
+    image_service: RecordingImageService | None = None,
+    text: object | None = None,
+):
+    clock = _NoWaitClock()
+    images = TargetImages(
+        {_subject_query(subject): cohort for subject, cohort in cohorts.items()}
+    )
+    service = WebResearchService(
+        resolver=ProviderResolver(text=(text or SaturatingText(1),), images=(images,)),
+        image_service=image_service or RecordingImageService(),
+        now=lambda: datetime(2026, 11, 20, tzinfo=UTC),
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    return service.new_session(_scope(), ResearchBudget(), mode="quick"), images
+
+
+def _six_subject_cohorts() -> dict[str, tuple[ProviderImageCandidate, ...]]:
+    cohorts = {"A": tuple(_subject_candidate("A", n, width=1600, height=900) for n in range(8))}
+    cohorts.update(
+        {
+            subject: (_subject_candidate(subject, 0, width=700, height=500),)
+            for subject in SUBJECTS[1:]
+        }
+    )
+    return cohorts
+
+
+def _titles(bundle) -> list[str]:
+    return [image.title for image in bundle.images]
+
+
+@pytest.mark.asyncio
+async def test_six_targets_each_get_the_first_six_preview_slots_in_order() -> None:
+    """The coverage defect: eight large A images used to take every slot."""
+
+    image_service = ConcurrencyImageService()
+    session, images = _batch_session(_six_subject_cohorts(), image_service=image_service)
+
+    bundle = await session.search(_batch_request(*SUBJECTS))
+
+    assert images.queries == [_subject_query(subject) for subject in SUBJECTS]
+    assert _titles(bundle) == [f"{subject}-0" for subject in SUBJECTS]
+    assert bundle.visual_intent == "gallery"
+    assert bundle.failures == ()
+    # The existing bounds still hold.
+    assert len(session._candidate_catalog) <= session._image_catalog_capacity
+    assert len(image_service.fetched) <= session.service.max_candidate_pool
+    assert image_service.max_active <= session.service.max_image_concurrency
+    assert session._model_image_bytes <= session.service.max_model_bytes
+    assert session._downloaded_image_bytes <= session.service.max_download_bytes
+    assert session._admitted_image_sources <= session._image_catalog_capacity
+
+
+@pytest.mark.asyncio
+async def test_a_target_whose_first_url_fails_is_filled_by_its_next_candidate() -> None:
+    cohorts = _six_subject_cohorts()
+    dead = _subject_candidate("B", 0, width=1200, height=900)
+    cohorts["B"] = (dead, _subject_candidate("B", 1, width=700, height=500))
+    session, _images = _batch_session(
+        cohorts, image_service=RecordingImageService(failing={dead.image_url})
+    )
+
+    bundle = await session.search(_batch_request(*SUBJECTS))
+
+    assert _titles(bundle) == ["A-0", "B-1", "C-0", "D-0", "E-0", "F-0"]
+    assert [failure.code for failure in bundle.failures] == ["upstream_status"]
+
+
+@pytest.mark.asyncio
+async def test_a_target_without_a_valid_candidate_cedes_its_slot_to_an_alternative() -> None:
+    cohorts = _six_subject_cohorts()
+    dead = _subject_candidate("B", 0, width=1200, height=900)
+    cohorts["B"] = (dead,)
+    session, _images = _batch_session(
+        cohorts, image_service=RecordingImageService(failing={dead.image_url})
+    )
+
+    bundle = await session.search(_batch_request(*SUBJECTS))
+
+    assert _titles(bundle) == ["A-0", "C-0", "D-0", "E-0", "F-0", "A-1"]
+
+
+@pytest.mark.asyncio
+async def test_identical_bytes_from_two_targets_register_one_reference() -> None:
+    cohorts = _six_subject_cohorts()
+    shared_image = "https://cdn.test/shared-700x500.png"
+    cohorts["C"] = (
+        _subject_candidate("C", 0, width=700, height=500).model_copy(
+            update={"image_url": shared_image}
+        ),
+    )
+    cohorts["D"] = (
+        _subject_candidate("D", 0, width=700, height=500).model_copy(
+            update={"image_url": shared_image}
+        ),
+        _subject_candidate("D", 1, width=700, height=500),
+    )
+    image_service = RecordingImageService()
+    session, _images = _batch_session(cohorts, image_service=image_service)
+
+    bundle = await session.search(_batch_request(*SUBJECTS))
+
+    assert image_service.registered.count(shared_image) == 1
+    assert _titles(bundle) == ["A-0", "B-0", "C-0", "D-1", "E-0", "F-0"]
+    assert len({image.digest for image in bundle.images}) == len(bundle.images)
+
+
+@pytest.mark.asyncio
+async def test_a_candidate_shared_by_two_targets_is_allocated_once() -> None:
+    cohorts = _six_subject_cohorts()
+    shared = _subject_candidate("C", 0, width=700, height=500)
+    cohorts["D"] = (shared, _subject_candidate("D", 1, width=700, height=500))
+    session, _images = _batch_session(cohorts)
+
+    bundle = await session.search(_batch_request(*SUBJECTS))
+
+    assert _titles(bundle) == ["A-0", "B-0", "C-0", "D-1", "E-0", "F-0"]
+    blocks = session.model_evidence_blocks()
+    labels = [block["text"] for block in blocks if block["type"] == "text"]
+    assert "Requested subject: Subject C." in labels[2]
+    assert "Requested subject: Subject D." in labels[3]
+
+
+@pytest.mark.asyncio
+async def test_each_label_names_the_target_of_the_pixels_that_follow_it() -> None:
+    session, _images = _batch_session(_six_subject_cohorts())
+    await session.search(_batch_request(*SUBJECTS))
+
+    blocks = session.model_evidence_blocks()
+
+    pairs = list(zip(blocks[::2], blocks[1::2], strict=True))
+    assert len(pairs) == 6
+    for (label, pixels), (candidate_id, prepared), subject in zip(
+        pairs, session.prepared_images.items(), SUBJECTS, strict=True
+    ):
+        assert pixels["type"] == "image_url"
+        assert label["text"].startswith(f"Image candidate {candidate_id}; source ")
+        assert (
+            f"Requested subject: Subject {subject}. "
+            f"Requested visual: {_subject_query(subject)}." in label["text"]
+        )
+        assert prepared.record.title == f"{subject}-0"
+
+
+@pytest.mark.asyncio
+async def test_an_inspected_target_image_keeps_its_id_and_target_after_a_later_search() -> None:
+    cohorts = _six_subject_cohorts()
+    cohorts["Z"] = tuple(_subject_candidate("Z", n, width=1600, height=900) for n in range(4))
+    session, _images = _batch_session(cohorts)
+    await session.search(_batch_request(*SUBJECTS))
+    session.model_evidence_blocks()
+    first_ids = list(session.prepared_images)
+
+    later = await session.search(
+        ResearchRequest(
+            query="a wholly different follow-up",
+            objective="answer the follow-up",
+            mode="quick",
+            visual_intent="figure",
+            image_query=_subject_query("Z"),
+        )
+    )
+    blocks = session.model_evidence_blocks()
+    texts = [block["text"] for block in blocks if block["type"] == "text"]
+
+    assert first_ids == ["I1", "I2", "I3", "I4", "I5", "I6"]
+    assert later.visual_intent == "gallery"
+    held = {
+        candidate_id: text
+        for text in texts
+        for candidate_id in first_ids
+        if f" {candidate_id};" in text
+    }
+    assert set(held) == set(first_ids)
+    assert sum(text.startswith("Previously inspected image") for text in held.values()) == 4
+    for candidate_id, subject in zip(first_ids, SUBJECTS, strict=True):
+        assert f"Requested subject: Subject {subject}." in held[candidate_id]
+
+
+@pytest.mark.asyncio
+async def test_a_batch_makes_one_text_call_and_keeps_text_when_images_are_partial() -> None:
+    from app.ai.web_research.providers import ProviderFailure
+
+    class CountingText(SaturatingText):
+        def __init__(self) -> None:
+            super().__init__(3)
+            self.calls = 0
+
+        async def search(self, request, *, query_index: int):
+            self.calls += 1
+            return await super().search(request, query_index=query_index)
+
+    class RateLimitedAfterTwo(TargetImages):
+        async def search(self, request):
+            if len(self.queries) == 2:
+                self.queries.append(request.image_query)
+                raise ProviderFailure("rate_limit", provider="brave", retryable=True)
+            return await super().search(request)
+
+    text = CountingText()
+    session, _images = _batch_session(_six_subject_cohorts(), text=text)
+    limited = RateLimitedAfterTwo(
+        {_subject_query(subject): cohort for subject, cohort in _six_subject_cohorts().items()}
+    )
+    session.resolver.images = (limited,)
+
+    bundle = await session.search(_batch_request(*SUBJECTS))
+
+    assert text.calls == 1
+    assert len(limited.queries) == 3
+    assert _titles(bundle)[:2] == ["A-0", "B-0"]
+    assert sum("news" in str(source.url) for source in bundle.sources) == 3
+    assert bundle.status == "partial"
+    assert [failure.code for failure in bundle.failures] == ["rate_limit"]
+
+
+@pytest.mark.asyncio
+async def test_target_queries_are_part_of_the_search_deduplication_scope() -> None:
+    session, _images = _batch_session(_six_subject_cohorts())
+
+    await session.search(_batch_request("A", "B"))
+    repeated = await session.search(_batch_request("A", "B"))
+    different = await session.search(_batch_request("C", "D"))
+
+    assert [failure.code for failure in repeated.failures] == ["duplicate_query"]
+    assert "duplicate_query" not in [failure.code for failure in different.failures]
+    assert all(isinstance(value, (str, type(None))) for value in session.budget._searches[0][1])
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_image_branch_releases_the_search_reservation() -> None:
+    import asyncio
+
+    class Hanging(TargetImages):
+        async def search(self, request):
+            self.queries.append(request.image_query)
+            await asyncio.Event().wait()
+
+    session, _images = _batch_session(_six_subject_cohorts())
+    hanging = Hanging({})
+    session.resolver.images = (hanging,)
+
+    task = asyncio.create_task(session.search(_batch_request(*SUBJECTS)))
+    while not hanging.queries:
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert session.budget._in_flight == []

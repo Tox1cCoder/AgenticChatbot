@@ -55,8 +55,19 @@ def inject_latest_web_evidence(
             "answer that selects an image must also cite at least one supporting "
             "source with [[source:S#]]."
         )
+        targets = getattr(session, "latest_image_targets", ()) or ()
         target = session.latest_image_query or session.latest_image_objective
-        if target:
+        if targets:
+            # A batch: each label names the subject its pixels were requested
+            # for, so the single IMAGE TARGET line would point at the wrong one.
+            lines.append(
+                "IMAGE TARGETS: each candidate label names the subject and visual it was "
+                "requested for. Before selecting a candidate, check that its pixels show that "
+                "subject in that form; the label is a request, not proof. Prefer one verified "
+                "image per entry: place its [[image:I#]] beside that entry with a supporting "
+                "[[source:S#]], and omit that entry's image when no candidate visibly matches."
+            )
+        elif target:
             # The one place in the system that judges visual form. Candidate
             # ordering cannot tell a photo from an infographic; this line is
             # what asks the model to.

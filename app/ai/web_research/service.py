@@ -8,7 +8,7 @@ import hashlib
 import inspect
 import logging
 import time
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -119,6 +119,13 @@ def _image_candidate_priority(
     adequate = int(max(width, height) >= _ADEQUATE_EDGE)
     area = width * height
     return (-adequate, -confidence, -int(preferred), -area, candidate.rank)
+
+
+def _host_allowed(candidate: ProviderImageCandidate, allowed: tuple[str, ...]) -> bool:
+    """Whether the candidate's page sits on a domain the request named."""
+
+    host = candidate.source_domain or urlsplit(candidate.source_url).hostname or ""
+    return bool(allowed) and any(host_matches(host, entry) for entry in allowed)
 
 
 def _fetch_order(candidate: ProviderImageCandidate) -> tuple[str, ...]:
@@ -256,7 +263,14 @@ class WebResearchSession:
         #: Insertion-ordered on purpose: equal priority tuples fall back to the
         #: order the providers returned them in.
         self._candidate_catalog: dict[tuple[str, str], ProviderImageCandidate] = {}
-        self._latest_candidate_keys: set[tuple[str, str]] = set()
+        #: The latest search's catalog keys, each mapped to the position of the
+        #: cohort (target) that claimed it. A single-query search is cohort 0.
+        self._latest_candidate_slots: dict[tuple[str, str], int] = {}
+        #: The named target each batched candidate was requested for. Kept for
+        #: prepared images, so a retained image keeps its label after the
+        #: window moves on.
+        self._candidate_targets: dict[tuple[str, str], ImageSearchTarget] = {}
+        self._latest_image_targets: tuple[ImageSearchTarget, ...] = ()
         self._preferred_candidate_keys: set[tuple[str, str]] = set()
         #: Catalog keys that were attempted and did not yield a usable image.
         #: Session-scoped, not per-search: a candidate that cannot be fetched
@@ -318,7 +332,11 @@ class WebResearchSession:
         # Both image fields are optional in the model-facing tool schema. A
         # partially specified visual request should still reach image search.
         image_query = str(request.image_query or "").strip()
-        if image_query and request.visual_intent == "none":
+        targets = request.image_targets
+        if targets:
+            # One slot per named subject needs the widest window.
+            request = request.model_copy(update={"visual_intent": "gallery"})
+        elif image_query and request.visual_intent == "none":
             request = request.model_copy(update={"visual_intent": "figure"})
         elif request.visual_intent != "none" and not image_query:
             request = request.model_copy(update={"image_query": request.query})
@@ -376,6 +394,8 @@ class WebResearchSession:
             request.visual_intent,
             request.image_query or "",
             normalized.topic,
+            # Scalars, not a nested tuple: the budget persists scopes as JSON.
+            *(normalize_target_text(target.query) for target in targets),
         )
         refusal = self.budget.reserve_search(normalized.query, scope=search_scope)
         if refusal is not None:
@@ -405,18 +425,17 @@ class WebResearchSession:
             if text_room
             else None
         )
-        wants_images = request.visual_intent != "none"
-        image_task = (
-            asyncio.create_task(
+        image_task: asyncio.Task[Any] | None = None
+        if targets:
+            image_task = asyncio.create_task(self._search_image_targets(request))
+        elif request.visual_intent != "none":
+            image_task = asyncio.create_task(
                 self._call_chain(
                     self.resolver.images,
                     operation="image_search",
                     invoke=lambda provider: provider.search(request),
                 )
             )
-            if wants_images
-            else None
-        )
         try:
             text_result = await text_task if text_task is not None else ((), (), ())
             image_result = await image_task if image_task is not None else ((), (), ())
@@ -430,11 +449,13 @@ class WebResearchSession:
             raise
 
         text_records, text_failures, text_providers = text_result
-        image_records, image_failures, image_providers = image_result
+        image_cohorts, image_failures, image_providers = image_result
+        if not targets:
+            image_cohorts = ((None, image_cohorts),)
         self.budget.record_search(normalized.query, "canonical_web_evidence", scope=search_scope)
 
         previous_source_ids = {record.source_id for record in self.source_registry.records}
-        capacity_failures = self._merge_candidates(request, image_records)
+        capacity_failures = self._merge_candidates(request, image_cohorts)
         # Admit image pages only when their images are usable. Raw provider
         # results outside the vision window must not exhaust follow-up quota.
         image_fetch_failures = await self._prepare_images()
@@ -572,20 +593,31 @@ class WebResearchSession:
     def _merge_candidates(
         self,
         request: ResearchRequest,
-        image_records: Sequence[ProviderImageCandidate],
+        cohorts: Sequence[tuple[ImageSearchTarget | None, Sequence[ProviderImageCandidate]]],
     ) -> tuple[ResearchFailure, ...]:
-        """Fold one cohort into the session catalog, bounded on both ends.
+        """Fold one search's cohorts into the session catalog, bounded on both ends.
+
+        A single-query search is one untargeted cohort. A batch is one cohort
+        per named target, admitted round-robin -- each target's best candidate
+        before any target's second -- so catalog capacity cannot be spent on
+        one subject. A candidate two targets share is claimed by the first and
+        the other target falls through to its next candidate.
 
         Over-supply stays a counter -- providers always return more than the
-        intent's slots -- while a cohort that lost *every* candidate stays a
+        intent's slots -- while a search that lost *every* candidate stays a
         failure the model is told about.
         """
 
-        if not image_records:
+        populated = [(target, records) for target, records in cohorts if records]
+        if not populated:
             return ()
-        self._latest_image_query = request.image_query
+        targeted = any(target is not None for target, _records in populated)
+        self._latest_image_query = None if targeted else request.image_query
+        self._latest_image_targets = tuple(
+            target for target, _records in cohorts if target is not None
+        )
         self._latest_image_objective = request.objective
-        self._latest_candidate_keys.clear()
+        self._latest_candidate_slots.clear()
         # Keep inspected/prepared candidates, not unexamined leftovers from
         # unrelated searches. Stable S# and I# references are never recycled.
         self._candidate_catalog = {
@@ -594,59 +626,124 @@ class WebResearchSession:
             if key in self._prepared_by_key
         }
         self._preferred_candidate_keys.intersection_update(self._candidate_catalog)
+        self._candidate_targets = {
+            key: target
+            for key, target in self._candidate_targets.items()
+            if key in self._candidate_catalog
+        }
         allowed = tuple(
             dict.fromkeys(host for host in map(bare_host, request.include_domains) if host)
         )
 
-        pooled = tuple(image_records)[: self.service.max_candidate_pool]
-        self._omitted_image_count += len(image_records) - len(pooled)
+        queues: list[tuple[ImageSearchTarget | None, tuple[ProviderImageCandidate, ...]]] = []
+        for target, records in populated:
+            pooled = tuple(records)[: self.service.max_candidate_pool]
+            self._omitted_image_count += len(records) - len(pooled)
+            if targeted:
+                pooled = tuple(
+                    sorted(
+                        pooled,
+                        key=lambda candidate: _image_candidate_priority(
+                            candidate, preferred=_host_allowed(candidate, allowed)
+                        ),
+                    )
+                )
+            queues.append((target, pooled))
+
         entered = 0
-        for candidate in pooled:
-            source_url = canonicalize_public_url(candidate.source_url)
-            if source_url is None or (
-                self.source_registry.resolve(source_url) is None
-                and self._admitted_image_sources >= self._image_catalog_capacity
-            ):
-                self._omitted_image_count += 1
-                continue
-            key = (source_url, candidate.image_url)
-            if key not in self._candidate_catalog:
-                if len(self._candidate_catalog) >= self._image_catalog_capacity:
-                    self._omitted_image_count += 1
-                    continue
-                self._candidate_catalog[key] = candidate
-            self._latest_candidate_keys.add(key)
-            entered += 1
-            host = candidate.source_domain or urlsplit(candidate.source_url).hostname or ""
-            if allowed and any(host_matches(host, entry) for entry in allowed):
-                # The preference belongs to the request that produced this
-                # candidate. Applying it globally would let a later search
-                # naming another domain promote an unrelated older candidate.
-                self._preferred_candidate_keys.add(key)
+        for depth in range(max(len(pooled) for _target, pooled in queues)):
+            for slot, (target, pooled) in enumerate(queues):
+                if depth < len(pooled) and self._admit_candidate(
+                    pooled[depth], slot=slot, target=target, allowed=allowed
+                ):
+                    entered += 1
 
         if entered:
             return ()
         return (
             ResearchFailure(
                 operation="image_search",
-                provider=image_records[0].provider,
+                provider=populated[0][1][0].provider,
                 code="image_source_capacity",
                 retryable=False,
             ),
         )
 
-    def _ranked_catalog(self) -> list[tuple[tuple[str, str], ProviderImageCandidate]]:
-        """Latest search first, quality-ranked within each cohort."""
+    def _admit_candidate(
+        self,
+        candidate: ProviderImageCandidate,
+        *,
+        slot: int,
+        target: ImageSearchTarget | None,
+        allowed: tuple[str, ...],
+    ) -> bool:
+        """Enter one candidate into the catalog for the latest search's ``slot``."""
 
-        return sorted(
-            self._candidate_catalog.items(),
-            key=lambda item: (
-                item[0] not in self._latest_candidate_keys,
-                *_image_candidate_priority(
-                    item[1], preferred=item[0] in self._preferred_candidate_keys
-                ),
-            ),
-        )
+        source_url = canonicalize_public_url(candidate.source_url)
+        if source_url is None or (
+            self.source_registry.resolve(source_url) is None
+            and self._admitted_image_sources >= self._image_catalog_capacity
+        ):
+            self._omitted_image_count += 1
+            return False
+        key = (source_url, candidate.image_url)
+        if key in self._latest_candidate_slots:
+            # Already claimed by an earlier target in this search.
+            return False
+        if key not in self._candidate_catalog:
+            if len(self._candidate_catalog) >= self._image_catalog_capacity:
+                self._omitted_image_count += 1
+                return False
+            self._candidate_catalog[key] = candidate
+        self._latest_candidate_slots[key] = slot
+        if target is not None:
+            # First request wins: a retained image keeps the target it was
+            # shown under, even when a later batch finds it again.
+            self._candidate_targets.setdefault(key, target)
+        if _host_allowed(candidate, allowed):
+            # The preference belongs to the request that produced this
+            # candidate. Applying it globally would let a later search
+            # naming another domain promote an unrelated older candidate.
+            self._preferred_candidate_keys.add(key)
+        return True
+
+    def _ranked_catalog(
+        self, *, exclude: Collection[tuple[str, str]] = ()
+    ) -> list[tuple[tuple[str, str], ProviderImageCandidate]]:
+        """Latest search first, in passes across its targets; then older images.
+
+        Within one target, candidates are quality-ranked; pass ``n`` holds each
+        target's ``n``-th best, in target order, so every target gets its first
+        usable slot before any target gets a second. ``exclude`` drops keys
+        *before* the passes are built, so a rejected candidate's target is
+        represented by its next one. A single-query search is one target, so
+        this reduces to the plain quality ranking.
+        """
+
+        def quality(
+            item: tuple[tuple[str, str], ProviderImageCandidate],
+        ) -> tuple[int, int, int, int, int]:
+            return _image_candidate_priority(
+                item[1], preferred=item[0] in self._preferred_candidate_keys
+            )
+
+        by_target: dict[int, list[tuple[tuple[str, str], ProviderImageCandidate]]] = {}
+        older: list[tuple[tuple[str, str], ProviderImageCandidate]] = []
+        for item in self._candidate_catalog.items():
+            if item[0] in exclude:
+                continue
+            slot = self._latest_candidate_slots.get(item[0])
+            if slot is None:
+                older.append(item)
+            else:
+                by_target.setdefault(slot, []).append(item)
+        passes: list[tuple[int, int, tuple[tuple[str, str], ProviderImageCandidate]]] = []
+        for slot, group in by_target.items():
+            group.sort(key=quality)
+            passes.extend((depth, slot, item) for depth, item in enumerate(group))
+        passes.sort(key=lambda entry: (entry[0], entry[1]))
+        older.sort(key=quality)
+        return [item for _depth, _slot, item in passes] + older
 
     async def _prepare_images(self) -> tuple[ResearchFailure, ...]:
         """Show the latest cohort, falling back to usable older candidates.
@@ -669,9 +766,7 @@ class WebResearchSession:
         unusable = self._unusable_candidate_keys
         fetch_budget = self.service.max_candidate_pool
         while fetch_budget > 0:
-            window = [key for key, _candidate in self._ranked_catalog() if key not in unusable][
-                :limit
-            ]
+            window = [key for key, _candidate in self._ranked_catalog(exclude=unusable)][:limit]
             missing = [key for key in window if key not in self._prepared_by_key]
             if not missing:
                 break
@@ -685,7 +780,8 @@ class WebResearchSession:
             # will be, so step past it -- for this pass and every later one.
             unusable |= rejected
 
-        active = [key for key, _candidate in self._ranked_catalog() if key in self._prepared_by_key]
+        unprepared = self._candidate_catalog.keys() - self._prepared_by_key.keys()
+        active = [key for key, _candidate in self._ranked_catalog(exclude=unprepared)]
         await self._retain_active(tuple(active[:limit]))
         return tuple(failures)
 
@@ -978,6 +1074,12 @@ class WebResearchSession:
     def latest_image_objective(self) -> str | None:
         return self._latest_image_objective
 
+    @property
+    def latest_image_targets(self) -> tuple[ImageSearchTarget, ...]:
+        """The named targets of the most recent image search, when it was a batch."""
+
+        return self._latest_image_targets
+
     def model_evidence_blocks(self) -> list[dict[str, Any]]:
         # Offering the pixels is what makes a candidate composable; a textual
         # ``I#`` label alone is not inspection.
@@ -985,16 +1087,25 @@ class WebResearchSession:
         blocks: list[dict[str, Any]] = []
         for candidate_id, prepared in self.prepared_images.items():
             record = prepared.record
+            head = (
+                f"Image candidate {candidate_id}; source {record.source_id}; "
+                f"{record.width}x{record.height}; "
+                f"domain {record.source_domain or 'unknown'}."
+            )
+            target = self._candidate_targets.get(prepared.catalog_key)
+            if target is None:
+                label = f"{head} Select it only if its visible content supports the answer."
+            else:
+                label = (
+                    f"{head}\nRequested subject: {target.label}. "
+                    f"Requested visual: {target.query}. "
+                    "Select it only if its pixels show this subject in this form."
+                )
             blocks.extend(
                 (
                     {
                         "type": "text",
-                        "text": (
-                            f"Image candidate {candidate_id}; source {record.source_id}; "
-                            f"{record.width}x{record.height}; "
-                            f"domain {record.source_domain or 'unknown'}. "
-                            "Select it only if its visible content supports the answer."
-                        ),
+                        "text": label,
                     },
                     {
                         "type": "image_url",
@@ -1010,13 +1121,15 @@ class WebResearchSession:
             )
         for candidate_id, prepared in self._held_images().items():
             if candidate_id not in self.prepared_images:
+                target = self._candidate_targets.get(prepared.catalog_key)
+                requested = f" Requested subject: {target.label}." if target is not None else ""
                 blocks.append(
                     {
                         "type": "text",
                         "text": (
                             f"Previously inspected image {candidate_id}; "
                             f"source {prepared.record.source_id}; "
-                            f"title {(prepared.record.title or '')[:200]!r}. "
+                            f"title {(prepared.record.title or '')[:200]!r}.{requested} "
                             "Still available for selection or composition with current images "
                             "if its previously inspected content supports the answer."
                         ),
