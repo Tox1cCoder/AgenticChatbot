@@ -86,7 +86,12 @@ failure codes.
 
 1. Tool result `failures`: `image_target_limit` (session spent its six
    attempts), `image_target_deadline` (12s elapsed), or `rate_limit` (Brave
-   refused) each end the batch; later targets were never searched.
+   refused) each end the batch; later targets were never searched. In
+   aggregate, `web_research_failures_total{operation="image_search",code=...}`
+   counts them (codes outside a fixed set collapse to `other`). A target cut
+   off by the deadline, a rate limit, or a cancellation may be requested
+   again in a later batch; one the provider answered (even with nothing) is
+   not re-sent.
 2. `image_fetch` failures and `omitted_image_count`: the target's candidates
    were found but none could be fetched or validated.
 3. `image_candidate_count` below the number of targets with no failures: a

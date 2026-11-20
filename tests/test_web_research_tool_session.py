@@ -332,3 +332,18 @@ def test_the_tool_schema_offers_targets_but_not_the_internal_probe_flag() -> Non
 
     assert "image_targets" in schema["properties"]
     assert "allow_image_domain_probe" not in json.dumps(schema)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", ["", "  "])
+async def test_a_blank_image_query_beside_targets_is_treated_as_absent(blank: str) -> None:
+    """Models that fill every optional string must not lose a tool round for it."""
+
+    session = _Session(_bundle_with_image())
+
+    with tool_execution_context(web_research_session=session):
+        await create_web_search_tool().ainvoke({**RESIDENT_EVIL_CALL, "image_query": blank})
+
+    assert session.requests[0].image_query is None
+    assert len(session.requests[0].image_targets) == 3
+    assert "Omit" in create_web_search_tool().args_schema.model_fields["image_query"].description

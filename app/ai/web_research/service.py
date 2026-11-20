@@ -316,6 +316,11 @@ class WebResearchSession:
                     outcome=(bundle.status if bundle.status in {"success", "partial"} else "error"),
                     visual_intent=bundle.visual_intent,
                 )
+            with suppress(Exception):
+                for failure in bundle.failures:
+                    self.service.metrics.record_failure(
+                        operation=failure.operation, code=failure.code
+                    )
         return bundle
 
     def import_sources(self, records: Sequence[SourceRecord]) -> dict[str, str]:
@@ -1363,16 +1368,19 @@ class WebResearchSession:
                     invoke=lambda provider: self._charged_target_call(provider, target_request),
                     attempts=1,
                 )
-        except TimeoutError:
-            if not deadline.expired():
-                raise
-            return None
-        invoked = self._image_target_attempts != attempts_before
-        if not invoked:
-            # Every breaker was open, so no provider ran: not an attempt, and
-            # the query stays askable later.
+        except BaseException as exc:
+            # A deadline or a cancellation is not the provider's answer, so the
+            # query stays askable; the slot it spent stays charged.
             self._attempted_target_queries.discard(query_key)
+            if isinstance(exc, TimeoutError) and deadline.expired():
+                return None
+            raise
+        invoked = self._image_target_attempts != attempts_before
         cohort = tuple(value or ())
+        if not invoked or (not cohort and any(failure.retryable for failure in failures)):
+            # No provider ran (every breaker open), or it failed transiently
+            # (rate limit, timeout): either way the subject is still open.
+            self._attempted_target_queries.discard(query_key)
         if cohort:
             self._target_results[query_key] = cohort
         return cohort, failures, used, invoked

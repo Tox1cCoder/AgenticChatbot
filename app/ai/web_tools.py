@@ -7,7 +7,7 @@ import logging
 from typing import Any, Literal
 
 from langchain_core.tools import StructuredTool
-from pydantic import AnyHttpUrl, BaseModel, Field, model_validator
+from pydantic import AnyHttpUrl, BaseModel, Field, field_validator, model_validator
 
 from .tool_context import get_tool_context
 from .tool_scope import is_client_only_scope
@@ -84,9 +84,18 @@ class ProductWebSearchInput(WebSearchRequest):
         max_length=300,
         description=(
             "Concrete visual subject for one image, or one targeted or group image. "
-            "Leave empty when image_targets is set."
+            "Omit when image_targets is set."
         ),
     )
+
+    @field_validator("image_query", mode="before")
+    @classmethod
+    def blank_image_query_is_absent(cls, value: Any) -> Any:
+        # Some models fill every optional string; "" would fail min_length and
+        # cost a tool round for a value that means "no single image query".
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
     image_targets: tuple[ImageSearchTarget, ...] = Field(
         default=(),
         max_length=MAX_IMAGE_TARGETS,
