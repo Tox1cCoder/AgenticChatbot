@@ -60,18 +60,29 @@ text search and, alongside it, one Brave Image Search per target.
 | Rate limit | Brave `rate_limit` | Batch stops after that attempt (no retry); completed cohorts kept |
 | Active vision window | `gallery` (6) | Batches always use the gallery window |
 
-Each target is one attempt with no retry. A query the session already sent is
-not sent again; its held cohort is reused. The batch's normalized target
-queries join the search deduplication scope, so the same batch is refused as
-`duplicate_query` but a batch naming other subjects is not.
+Each target is one attempt with no retry. A target the session already sent
+with the same allowed domains and locale is not sent again; its held cohort is
+reused. A change of `include_domains` or `locale` searches the target afresh,
+because Brave filters on both and a cached unrestricted cohort would carry
+pages the restriction excludes. The batch's normalized target queries (and
+its locale) join the search deduplication scope, so a completed batch is
+refused as `duplicate_query` but a batch naming other subjects is not. A batch
+that ended with targets still searchable (cut off by the deadline, a rate
+limit, or open breakers, with session attempts left) counts as a search but
+does not block an unchanged resubmission: that retry searches only the open
+targets, reuses the held cohorts, and skips the text call when the first
+attempt's text completed.
 
-Cohorts are admitted round-robin (each target's best candidate before any
-target's second) and ranked in passes across targets, so the first six previews
-cover up to six targets in order before any target gets a second slot. A
-rejected fetch, a duplicate digest, or a candidate another target already
-claimed is excluded before ranking, so that target's next candidate fills its
-slot within the per-search fetch budget (`web_research_max_candidate_pool`).
-Spare slots go to a target's next candidate, then to older usable images.
+Cohorts are admitted round-robin -- each round admits every target's next
+*eligible* candidate, so a candidate another target already claimed in this
+search, or one retained under a different subject, is stepped past within the
+same round rather than costing the target its turn at catalog capacity. They
+are ranked in passes across targets, so the first six previews cover up to six
+targets in order before any target gets a second slot. A rejected fetch or a
+duplicate digest is excluded before ranking, so that target's next candidate
+fills its slot within the per-search fetch budget
+(`web_research_max_candidate_pool`). Spare slots go to a target's next
+candidate, then to older usable images.
 
 Each candidate label carries `Requested subject` and `Requested visual`, and
 retained images keep the subject they were first shown under together with
@@ -89,13 +100,15 @@ failure codes.
    refused) each end the batch; later targets were never searched. In
    aggregate, `web_research_failures_total{operation="image_search",code=...}`
    counts them (codes outside a fixed set collapse to `other`). A target cut
-   off by the deadline, a rate limit, or a cancellation may be requested
-   again in a later batch; one the provider answered (even with nothing) is
-   not re-sent.
+   off by the deadline, a rate limit, or a cancellation is searched again
+   when the same batch is resubmitted or a later batch names it; one the
+   provider answered (even with nothing) is not re-sent for the same domains
+   and locale.
 2. `image_fetch` failures and `omitted_image_count`: the target's candidates
    were found but none could be fetched or validated.
 3. `image_candidate_count` below the number of targets with no failures: a
-   target returned nothing, or its only candidate duplicated another target's.
+   target returned nothing, or every candidate it returned was claimed by an
+   earlier target in the batch or is already held under another subject.
 4. Everything present but no marker: the model judged the pixels did not match
    the label. That is the intended outcome for a wrong-subject candidate.
 

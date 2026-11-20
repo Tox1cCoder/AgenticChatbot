@@ -16,7 +16,7 @@ from typing import Any, TypeVar
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from app.ai.research_budget import ResearchBudget
+from app.ai.research_budget import ResearchBudget, normalize_query_tokens
 from app.ai.web_query_contract import (
     WebSearchRequest,
     bare_host,
@@ -126,6 +126,21 @@ def _host_allowed(candidate: ProviderImageCandidate, allowed: tuple[str, ...]) -
 
     host = candidate.source_domain or urlsplit(candidate.source_url).hostname or ""
     return bool(allowed) and any(host_matches(host, entry) for entry in allowed)
+
+
+def _normalized_locale(request: ResearchRequest) -> str:
+    return " ".join(str(request.locale or "").casefold().split())
+
+
+def _target_cache_key(request: ResearchRequest, target: ImageSearchTarget) -> str:
+    """Identity of one target search: the query and every input Brave filters on.
+
+    The query alone is not enough: an unrestricted cohort replayed for a
+    domain-restricted request would serve pages the restriction excludes.
+    """
+
+    domains = ",".join(sorted({host for host in map(bare_host, request.include_domains) if host}))
+    return "\x1f".join((normalize_target_text(target.query), domains, _normalized_locale(request)))
 
 
 def _fetch_order(candidate: ProviderImageCandidate) -> tuple[str, ...]:
@@ -304,6 +319,8 @@ class WebResearchSession:
         self._target_results: dict[str, tuple[ProviderImageCandidate, ...]] = {}
         self._image_target_attempts = 0
         self._last_target_start: float | None = None
+        #: (query tokens, scope) of partial batches whose text half completed.
+        self._answered_text_searches: set[tuple[frozenset[str], tuple[Any, ...]]] = set()
 
     async def search(self, request: ResearchRequest) -> WebEvidenceBundle:
         async with self._operation_lock:
@@ -401,7 +418,11 @@ class WebResearchSession:
             normalized.topic,
             # Scalars, not a nested tuple: the budget persists scopes as JSON.
             *(normalize_target_text(target.query) for target in targets),
+            # Brave answers per locale, and target results are cached per
+            # locale, so a batch in another locale is a different search.
+            *((_normalized_locale(request),) if targets else ()),
         )
+        text_key = (normalize_query_tokens(normalized.query), search_scope)
         refusal = self.budget.reserve_search(normalized.query, scope=search_scope)
         if refusal is not None:
             return self._bundle(
@@ -427,7 +448,9 @@ class WebResearchSession:
                     ),
                 )
             )
-            if text_room
+            # A resubmitted partial batch retries its images; its text
+            # already reached the transcript.
+            if text_room and text_key not in self._answered_text_searches
             else None
         )
         image_task: asyncio.Task[Any] | None = None
@@ -457,7 +480,21 @@ class WebResearchSession:
         image_cohorts, image_failures, image_providers = image_result
         if not targets:
             image_cohorts = ((None, image_cohorts),)
-        self.budget.record_search(normalized.query, "canonical_web_evidence", scope=search_scope)
+        if self._batch_left_targets_open(request):
+            # Counted as a search, but recorded under a scope the unchanged
+            # batch never matches, so resubmitting it reaches the open targets.
+            self.budget.record_search(
+                normalized.query,
+                "canonical_web_evidence",
+                scope=(*search_scope, "image_targets_unfinished"),
+            )
+            self.budget.release_search(normalized.query, scope=search_scope)
+            if text_task is not None and not any(f.retryable for f in text_failures):
+                self._answered_text_searches.add(text_key)
+        else:
+            self.budget.record_search(
+                normalized.query, "canonical_web_evidence", scope=search_scope
+            )
 
         previous_source_ids = {record.source_id for record in self.source_registry.records}
         capacity_failures = self._merge_candidates(request, image_cohorts)
@@ -655,15 +692,7 @@ class WebResearchSession:
                 )
             queues.append((target, pooled))
 
-        entered = 0
-        for depth in range(max(len(pooled) for _target, pooled in queues)):
-            for slot, (target, pooled) in enumerate(queues):
-                if depth < len(pooled) and self._admit_candidate(
-                    pooled[depth], slot=slot, target=target, allowed=allowed
-                ):
-                    entered += 1
-
-        if entered:
+        if self._admit_round_robin(queues, allowed):
             return ()
         return (
             ResearchFailure(
@@ -673,6 +702,34 @@ class WebResearchSession:
                 retryable=False,
             ),
         )
+
+    def _admit_round_robin(
+        self,
+        queues: Sequence[tuple[ImageSearchTarget | None, tuple[ProviderImageCandidate, ...]]],
+        allowed: tuple[str, ...],
+    ) -> int:
+        """Admit one candidate per target per round; return how many entered.
+
+        A round advances each target past candidates it cannot use -- one
+        another target already claimed, or one held under another subject --
+        to its next eligible one. Advancing by raw depth instead let a shared
+        top result cost a target its round, and with a full catalog, its slot.
+        """
+
+        entered = 0
+        cursors = [0] * len(queues)
+        advanced = True
+        while advanced:
+            advanced = False
+            for slot, (target, pooled) in enumerate(queues):
+                while cursors[slot] < len(pooled):
+                    candidate = pooled[cursors[slot]]
+                    cursors[slot] += 1
+                    advanced = True
+                    if self._admit_candidate(candidate, slot=slot, target=target, allowed=allowed):
+                        entered += 1
+                        break
+        return entered
 
     def _admit_candidate(
         self,
@@ -694,6 +751,16 @@ class WebResearchSession:
         key = (source_url, candidate.image_url)
         if key in self._latest_candidate_slots:
             # Already claimed by an earlier target in this search.
+            return False
+        held = self._candidate_targets.get(key)
+        if (
+            target is not None
+            and held is not None
+            and normalize_target_text(held.label) != normalize_target_text(target.label)
+        ):
+            # Retained under another subject, and labels never change: in this
+            # slot it would be shown as the wrong subject. It stays held, and
+            # this target falls through to its next candidate.
             return False
         if key not in self._candidate_catalog:
             if len(self._candidate_catalog) >= self._image_catalog_capacity:
@@ -1296,7 +1363,7 @@ class WebResearchSession:
         providers: list[str] = []
         stop_code: str | None = None
         for target in request.image_targets:
-            query_key = normalize_target_text(target.query)
+            query_key = _target_cache_key(request, target)
             if query_key in self._attempted_target_queries:
                 held = self._target_results.get(query_key)
                 if held:
@@ -1332,6 +1399,21 @@ class WebResearchSession:
                 )
             )
         return tuple(cohorts), tuple(failures), tuple(dict.fromkeys(providers))
+
+    def _batch_left_targets_open(self, request: ResearchRequest) -> bool:
+        """Whether a batch ended with targets a resubmission could still search.
+
+        A target cut off by the deadline, a rate limit, or an open breaker is
+        not marked attempted. Once the session's attempts are spent, nothing a
+        resubmission does can search it, so the batch counts as finished.
+        """
+
+        if not request.image_targets or self._image_target_attempts >= _MAX_IMAGE_TARGET_ATTEMPTS:
+            return False
+        return any(
+            _target_cache_key(request, target) not in self._attempted_target_queries
+            for target in request.image_targets
+        )
 
     async def _attempt_target(
         self,

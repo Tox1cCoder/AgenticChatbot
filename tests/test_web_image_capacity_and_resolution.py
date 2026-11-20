@@ -847,9 +847,11 @@ def _batch_session(
     *,
     image_service: RecordingImageService | None = None,
     text: object | None = None,
+    images_class: type[TargetImages] = TargetImages,
+    **service_options,
 ):
     clock = _NoWaitClock()
-    images = TargetImages(
+    images = images_class(
         {_subject_query(subject): cohort for subject, cohort in cohorts.items()}
     )
     service = WebResearchService(
@@ -858,6 +860,7 @@ def _batch_session(
         now=lambda: datetime(2026, 11, 20, tzinfo=UTC),
         clock=clock,
         sleep=clock.sleep,
+        **service_options,
     )
     return service.new_session(_scope(), ResearchBudget(), mode="quick"), images
 
@@ -1096,3 +1099,158 @@ async def test_a_cancelled_image_branch_releases_the_search_reservation() -> Non
         await task
 
     assert session.budget._in_flight == []
+
+
+class DomainFilteringTargets(TargetImages):
+    """Honours ``include_domains`` and ``locale`` the way the Brave adapter does."""
+
+    def __init__(self, cohorts) -> None:
+        super().__init__(cohorts)
+        self.requests: list[tuple[str, tuple[str, ...], str | None]] = []
+
+    async def search(self, request):
+        self.queries.append(request.image_query)
+        self.requests.append((request.image_query, request.include_domains, request.locale))
+        cohort = self.cohorts.get(request.image_query, ())
+        if request.include_domains:
+            cohort = tuple(
+                candidate
+                for candidate in cohort
+                if candidate.source_domain in request.include_domains
+            )
+        return cohort
+
+
+def _mixed_host_cohorts() -> dict[str, tuple[ProviderImageCandidate, ...]]:
+    return {
+        subject: (
+            _candidate(f"{subject}-broad", width=1600, height=900, host="broad.test"),
+            _candidate(f"{subject}-official", width=700, height=500, host="official.test"),
+        )
+        for subject in ("A", "B")
+    }
+
+
+def _restricted(request: ResearchRequest, **update) -> ResearchRequest:
+    return ResearchRequest.model_validate({**request.model_dump(), **update})
+
+
+@pytest.mark.asyncio
+async def test_a_domain_restricted_follow_up_does_not_reuse_unrestricted_target_results() -> None:
+    session, images = _batch_session(_mixed_host_cohorts(), images_class=DomainFilteringTargets)
+    await session.search(_batch_request("A", "B"))
+
+    restricted = await session.search(
+        _restricted(_batch_request("A", "B"), include_domains=("official.test",))
+    )
+
+    assert images.requests[2:] == [
+        (_subject_query("A"), ("official.test",), None),
+        (_subject_query("B"), ("official.test",), None),
+    ]
+    latest = [session._candidate_catalog[key] for key in session._latest_candidate_slots]
+    assert {candidate.source_domain for candidate in latest} == {"official.test"}
+    assert _titles(restricted)[:2] == ["A-official", "B-official"]
+
+
+@pytest.mark.asyncio
+async def test_a_different_locale_searches_the_targets_again() -> None:
+    session, images = _batch_session(_mixed_host_cohorts(), images_class=DomainFilteringTargets)
+    await session.search(_batch_request("A", "B"))
+
+    await session.search(_restricted(_batch_request("A", "B"), locale="vi-VN"))
+
+    assert [locale for _query, _domains, locale in images.requests] == [
+        None,
+        None,
+        "vi-VN",
+        "vi-VN",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_rate_limited_batch_retries_only_its_unfinished_targets() -> None:
+    from app.ai.web_research.providers import ProviderFailure
+
+    class CountingText(SaturatingText):
+        def __init__(self) -> None:
+            super().__init__(3)
+            self.calls = 0
+
+        async def search(self, request, *, query_index: int):
+            self.calls += 1
+            return await super().search(request, query_index=query_index)
+
+    class RateLimitedOnce(TargetImages):
+        limited = True
+
+        async def search(self, request):
+            if self.limited and len(self.queries) == 2:
+                self.queries.append(request.image_query)
+                raise ProviderFailure("rate_limit", provider="brave", retryable=True)
+            return await super().search(request)
+
+    text = CountingText()
+    session, images = _batch_session(
+        _six_subject_cohorts(), text=text, images_class=RateLimitedOnce
+    )
+
+    # Five, not six: the rate-limited attempt is charged, and the retry must
+    # fit the session's six attempts.
+    subjects = SUBJECTS[:5]
+    first = await session.search(_batch_request(*subjects))
+    images.limited = False
+    retried = await session.search(_batch_request(*subjects))
+    repeated = await session.search(_batch_request(*subjects))
+
+    assert [failure.code for failure in first.failures] == ["rate_limit"]
+    assert retried.failures == ()
+    assert images.queries == [
+        *(_subject_query(subject) for subject in subjects[:3]),
+        *(_subject_query(subject) for subject in subjects[2:]),
+    ]
+    assert text.calls == 1
+    assert _titles(retried)[:5] == [f"{subject}-0" for subject in subjects]
+    assert [failure.code for failure in repeated.failures] == ["duplicate_query"]
+    assert session.budget.search_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_a_shared_top_result_does_not_cost_a_target_its_first_catalog_slot() -> None:
+    cohorts = _six_subject_cohorts()
+    cohorts["A"] = (
+        _subject_candidate("A", 0, width=1600, height=900),
+        _subject_candidate("A", 1, width=1600, height=900),
+    )
+    cohorts["B"] = (
+        _subject_candidate("A", 0, width=1600, height=900),
+        _subject_candidate("B", 1, width=700, height=500),
+    )
+    session, _images = _batch_session(cohorts, max_candidate_catalog=6)
+
+    bundle = await session.search(_batch_request(*SUBJECTS))
+
+    assert _titles(bundle) == ["A-0", "B-1", "C-0", "D-0", "E-0", "F-0"]
+
+
+@pytest.mark.asyncio
+async def test_an_image_retained_under_another_subject_does_not_take_a_new_targets_slot() -> None:
+    shared = _subject_candidate("A", 0, width=1600, height=900)
+    cohorts = {
+        "A": (shared,),
+        "B": (_subject_candidate("B", 0, width=700, height=500),),
+        "C": (shared, _subject_candidate("C", 1, width=700, height=500)),
+        "D": (_subject_candidate("D", 0, width=700, height=500),),
+    }
+    session, _images = _batch_session(cohorts)
+    await session.search(_batch_request("A", "B"))
+    session.model_evidence_blocks()
+
+    later = await session.search(_batch_request("C", "D"))
+    texts = [
+        block["text"] for block in session.model_evidence_blocks() if block["type"] == "text"
+    ]
+
+    assert _titles(later)[:2] == ["C-1", "D-0"]
+    shared_label = next(text for text in texts if " I1;" in text)
+    assert "Requested subject: Subject A." in shared_label
