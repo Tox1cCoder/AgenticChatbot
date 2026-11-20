@@ -58,6 +58,47 @@ class ResearchScope(FrozenModel):
     device_id: str | None = Field(default=None, max_length=160)
 
 
+#: Entries one batched image request may name. One target is a waste of a batch
+#: (``image_query`` already covers it); more than six outruns the gallery window.
+MIN_IMAGE_TARGETS = 2
+MAX_IMAGE_TARGETS = 6
+
+
+class ImageSearchTarget(FrozenModel):
+    """One answer entry that deserves its own image, and the search to find it."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+
+    label: str = Field(min_length=1, max_length=100)
+    query: str = Field(min_length=2, max_length=300)
+
+
+def normalize_target_text(value: str) -> str:
+    """Case-folded, whitespace-collapsed form used to compare target entries."""
+
+    return " ".join(str(value).casefold().split())
+
+
+def validate_image_targets(
+    targets: tuple[ImageSearchTarget, ...], image_query: str | None
+) -> None:
+    """Shared by the research contract and the model-facing tool schema."""
+
+    if not targets:
+        return
+    if not MIN_IMAGE_TARGETS <= len(targets) <= MAX_IMAGE_TARGETS:
+        raise ValueError(
+            f"image_targets must hold {MIN_IMAGE_TARGETS} to {MAX_IMAGE_TARGETS} entries; "
+            "use image_query for a single subject"
+        )
+    if str(image_query or "").strip():
+        raise ValueError("set image_query or image_targets, not both")
+    for field in ("label", "query"):
+        values = [normalize_target_text(getattr(target, field)) for target in targets]
+        if len(values) != len(set(values)):
+            raise ValueError(f"image_targets contains a duplicate {field}")
+
+
 class ResearchRequest(FrozenModel):
     query: str = Field(min_length=3, max_length=400)
     objective: str = Field(min_length=3, max_length=500)
@@ -71,6 +112,15 @@ class ResearchRequest(FrozenModel):
     include_domains: tuple[str, ...] = ()
     visual_intent: VisualIntent = "none"
     image_query: str | None = Field(default=None, max_length=300)
+    image_targets: tuple[ImageSearchTarget, ...] = ()
+    #: Server-internal. A batched target request is one provider attempt per
+    #: target, so the image adapter's supplemental ``site:`` probe is skipped.
+    allow_image_domain_probe: bool = True
+
+    @model_validator(mode="after")
+    def validate_targets(self) -> ResearchRequest:
+        validate_image_targets(self.image_targets, self.image_query)
+        return self
 
 
 class ProviderSource(FrozenModel):
@@ -190,6 +240,9 @@ class WebEvidenceBundle(FrozenModel):
 __all__ = [
     "EvidenceStatus",
     "ImageCandidateRecord",
+    "ImageSearchTarget",
+    "MAX_IMAGE_TARGETS",
+    "MIN_IMAGE_TARGETS",
     "ProviderImageCandidate",
     "ProviderSource",
     "ResearchFailure",
@@ -201,5 +254,7 @@ __all__ = [
     "VisualIntent",
     "WebEvidenceBundle",
     "image_capacity",
+    "normalize_target_text",
     "source_capacity",
+    "validate_image_targets",
 ]

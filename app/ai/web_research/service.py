@@ -7,6 +7,7 @@ import base64
 import hashlib
 import inspect
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ from app.services.web_image_service import downscale_for_model
 
 from .contracts import (
     ImageCandidateRecord,
+    ImageSearchTarget,
     ProviderImageCandidate,
     ProviderSource,
     ResearchFailure,
@@ -41,6 +43,7 @@ from .contracts import (
     SourceRecord,
     VisualIntent,
     WebEvidenceBundle,
+    normalize_target_text,
 )
 from .policy import ResearchLimits
 from .providers import ProviderFailure, ProviderResolver
@@ -72,6 +75,18 @@ class ResearchCloseout:
 
 
 _CONFIDENCE_PRIORITY = {"high": 3, "medium": 2, "low": 1}
+
+#: Provider attempts one research session may spend on batched image targets,
+#: failed attempts included.
+_MAX_IMAGE_TARGET_ATTEMPTS = 6
+#: Minimum seconds between batched image request starts: Brave's per-second
+#: limit is the binding constraint, and the batch is sequential anyway.
+_IMAGE_TARGET_INTERVAL = 1.0
+#: Seconds one batch may spend discovering, measured from the image branch start.
+_IMAGE_TARGET_DEADLINE = 12.0
+_RATE_LIMIT_CODES = frozenset({"rate_limit", "rate_limited"})
+
+TargetCohort = tuple[ImageSearchTarget, tuple[ProviderImageCandidate, ...]]
 
 #: Longest edge at which a candidate is worth showing at all. Below it a
 #: candidate keeps its place in the catalog but loses the leading bucket.
@@ -168,6 +183,8 @@ class WebResearchService:
         max_image_concurrency: int = 3,
         pending_image_ttl: timedelta = timedelta(minutes=15),
         metrics: Any | None = None,
+        clock: Callable[[], float] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
     ) -> None:
         self.resolver = resolver or ProviderResolver()
         self.now = now or (lambda: datetime.now(UTC))
@@ -181,6 +198,9 @@ class WebResearchService:
         self.max_image_concurrency = max(1, int(max_image_concurrency))
         self.pending_image_ttl = pending_image_ttl
         self.metrics = metrics
+        #: Monotonic seconds and the matching sleep, for batched target pacing.
+        self.clock = clock or time.monotonic
+        self.sleep = sleep or asyncio.sleep
 
     def new_session(
         self,
@@ -263,6 +283,13 @@ class WebResearchSession:
         #: server can verify presentation, not understanding.
         self._presented_candidate_ids: set[str] = set()
         self._figure_dependencies: dict[str, tuple[str, ...]] = {}
+        #: Batched image-target accounting, session-wide: normalized queries
+        #: already sent, their candidates when the call succeeded, and the
+        #: provider attempts charged so far.
+        self._attempted_target_queries: set[str] = set()
+        self._target_results: dict[str, tuple[ProviderImageCandidate, ...]] = {}
+        self._image_target_attempts = 0
+        self._last_target_start: float | None = None
 
     async def search(self, request: ResearchRequest) -> WebEvidenceBundle:
         async with self._operation_lock:
@@ -1133,12 +1160,138 @@ class WebResearchSession:
                     visual_intent=self._visual_intent,
                 )
 
+    async def _search_image_targets(
+        self, request: ResearchRequest
+    ) -> tuple[tuple[TargetCohort, ...], tuple[ResearchFailure, ...], tuple[str, ...]]:
+        """Discover one cohort per named target, sequentially and within budget.
+
+        Each target is one provider attempt with no retry and no supplemental
+        domain probe. A query this session already attempted is not sent again;
+        its held result, if any, is reused. Completed cohorts survive a spent
+        attempt budget, a rate limit, and the discovery deadline, each of which
+        ends the batch with a bounded failure code. Cancellation propagates.
+        """
+
+        started = self.service.clock()
+        cohorts: list[TargetCohort] = []
+        failures: list[ResearchFailure] = []
+        providers: list[str] = []
+        stop_code: str | None = None
+        for target in request.image_targets:
+            query_key = normalize_target_text(target.query)
+            if query_key in self._attempted_target_queries:
+                held = self._target_results.get(query_key)
+                if held:
+                    cohorts.append((target, held))
+                continue
+            if self._image_target_attempts >= _MAX_IMAGE_TARGET_ATTEMPTS:
+                stop_code = "image_target_limit"
+                break
+            remaining = await self._pace_target_start(started)
+            if remaining <= 0:
+                stop_code = "image_target_deadline"
+                break
+            outcome = await self._attempt_target(request, target, query_key, remaining)
+            if outcome is None:
+                stop_code = "image_target_deadline"
+                break
+            value, call_failures, used, invoked = outcome
+            providers.extend(used)
+            failures.extend(call_failures)
+            if not invoked:
+                break
+            if value:
+                cohorts.append((target, value))
+            if any(failure.code in _RATE_LIMIT_CODES for failure in call_failures):
+                break
+        if stop_code is not None:
+            failures.append(
+                ResearchFailure(
+                    operation="image_search",
+                    provider="server",
+                    code=stop_code,
+                    retryable=False,
+                )
+            )
+        return tuple(cohorts), tuple(failures), tuple(dict.fromkeys(providers))
+
+    async def _attempt_target(
+        self,
+        request: ResearchRequest,
+        target: ImageSearchTarget,
+        query_key: str,
+        remaining: float,
+    ) -> (
+        tuple[
+            tuple[ProviderImageCandidate, ...],
+            tuple[ResearchFailure, ...],
+            tuple[str, ...],
+            bool,
+        ]
+        | None
+    ):
+        """One target through the provider chain. ``None`` means the deadline hit."""
+
+        target_request = request.model_copy(
+            update={
+                "image_query": target.query,
+                "image_targets": (),
+                "allow_image_domain_probe": False,
+            }
+        )
+        attempts_before = self._image_target_attempts
+        self._attempted_target_queries.add(query_key)
+        deadline = asyncio.timeout(remaining)
+        try:
+            async with deadline:
+                value, failures, used = await self._call_chain(
+                    self.resolver.images,
+                    operation="image_search",
+                    invoke=lambda provider: self._charged_target_call(provider, target_request),
+                    attempts=1,
+                )
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+            return None
+        invoked = self._image_target_attempts != attempts_before
+        if not invoked:
+            # Every breaker was open, so no provider ran: not an attempt, and
+            # the query stays askable later.
+            self._attempted_target_queries.discard(query_key)
+        cohort = tuple(value or ())
+        if cohort:
+            self._target_results[query_key] = cohort
+        return cohort, failures, used, invoked
+
+    async def _pace_target_start(self, started: float) -> float:
+        """Wait out the start spacing; return the deadline seconds left after it."""
+
+        clock = self.service.clock
+        if self._last_target_start is not None:
+            wait = _IMAGE_TARGET_INTERVAL - (clock() - self._last_target_start)
+            if wait >= _IMAGE_TARGET_DEADLINE - (clock() - started):
+                return 0.0
+            if wait > 0:
+                await self.service.sleep(wait)
+        return _IMAGE_TARGET_DEADLINE - (clock() - started)
+
+    def _charged_target_call(
+        self, provider: Any, request: ResearchRequest
+    ) -> Awaitable[tuple[ProviderImageCandidate, ...]]:
+        """Charge one attempt slot immediately before the provider is invoked."""
+
+        self._image_target_attempts += 1
+        self._last_target_start = self.service.clock()
+        return provider.search(request)
+
     async def _call_chain(
         self,
         providers: Sequence[Any],
         *,
         operation: str,
         invoke: Callable[[Any], Awaitable[T]],
+        attempts: int = 2,
     ) -> tuple[T | tuple[Any, ...], tuple[ResearchFailure, ...], tuple[str, ...]]:
         failures: list[ResearchFailure] = []
         used: list[str] = []
@@ -1156,7 +1309,7 @@ class WebResearchSession:
                     )
                 )
                 continue
-            for attempt in range(2):
+            for attempt in range(attempts):
                 try:
                     value = await invoke(provider)
                     self.service.health.record_success(health_key)
@@ -1174,7 +1327,7 @@ class WebResearchSession:
                     )
                     if exc.retryable:
                         self.service.health.record_failure(health_key)
-                    if not exc.retryable or attempt == 1:
+                    if not exc.retryable or attempt == attempts - 1:
                         break
                     delayed = self.service.retry_backoff(attempt)
                     if inspect.isawaitable(delayed):

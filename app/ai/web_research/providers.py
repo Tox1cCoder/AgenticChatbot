@@ -227,7 +227,7 @@ class BraveImageSearchProvider:
         )
         records = self._candidates(payload, allowed=allowed)
 
-        if allowed and len(records) < _BRAVE_IMAGE_COUNT:
+        if allowed and request.allow_image_domain_probe and len(records) < _BRAVE_IMAGE_COUNT:
             # The bare host, because ``host_matches`` accepts the apex and every
             # subdomain: probing ``site:www.t1.gg`` would ask Brave for strictly
             # less than the restriction actually allows.

@@ -339,3 +339,23 @@ async def test_the_probe_uses_the_bare_host_not_the_www_form() -> None:
     )
 
     assert tool.calls[1]["query"] == f"{T1_IMAGE_QUERY} site:t1.gg"
+
+
+@pytest.mark.asyncio
+async def test_a_batched_target_request_skips_the_supplemental_domain_probe() -> None:
+    """One target is one provider attempt; the probe would double every batch."""
+
+    tool = _Tool(_json("brave_images_mixed_domains.json"), _json("brave_images_t1_official.json"))
+
+    images = await BraveImageSearchProvider(tool).search(
+        _t1_request(
+            locale="vi-VN",
+            include_domains=("t1.gg",),
+            allow_image_domain_probe=False,
+        )
+    )
+
+    assert len(tool.calls) == 1
+    assert tool.calls[0]["country"] == "VN"
+    assert images, "strict domain filtering still keeps the allowed results"
+    assert all(image.source_domain in {"t1.gg", "www.t1.gg"} for image in images)
