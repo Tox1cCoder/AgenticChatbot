@@ -861,3 +861,52 @@ async def test_a_cancelled_backoff_announces_once_and_calls_no_further(monkeypat
     assert calls == 1
     assert [notice["type"] for notice in notices] == ["provider_retry"]
     assert notices[0]["attempt"] == 2
+
+
+async def test_the_fallback_gets_its_own_retries_after_a_permanent_primary_error():
+    """The primary's 401 must not decide whether the fallback's own failure is retried."""
+    import httpx
+    import openai
+
+    response = httpx.Response(401, request=httpx.Request("POST", "https://x.test"))
+    attempts: list[str] = []
+
+    async def handler(request):
+        attempts.append(request.model.name)
+        if request.model.name.startswith("gemini"):
+            raise openai.AuthenticationError("bad key", response=response, body=None)
+        if attempts.count("openai:gpt-5") == 1:
+            raise ConnectionError("fallback blip")
+        return AIMessage(content="recovered")
+
+    result = await _runtime_middleware().awrap_model_call(_model_request(), handler)
+
+    assert result.content == "recovered"
+    assert attempts == ["gemini:gemini-3-flash-preview", "openai:gpt-5", "openai:gpt-5"]
+
+
+async def test_the_compacted_attempt_gets_its_own_retries_after_an_overflow():
+    """The first overflow must not mark the compacted attempt's 503 as an overflow."""
+    import httpx
+    import openai
+
+    response = httpx.Response(503, request=httpx.Request("POST", "https://x.test"))
+    seen: list[int] = []
+
+    async def handler(request):
+        seen.append(len(request.messages))
+        if len(seen) == 1:
+            raise RuntimeError("This model's maximum context length is 128000 tokens")
+        if len(seen) == 2:
+            raise openai.InternalServerError("overloaded", response=response, body=None)
+        return AIMessage(content="ok")
+
+    request = _model_request(messages=[HumanMessage(content="old"), HumanMessage(content="new")])
+    middleware = _runtime_middleware(
+        resolved=_runtime_config(), compact_messages=lambda messages: messages[-1:]
+    )
+
+    result = await middleware.awrap_model_call(request, handler)
+
+    assert result.content == "ok"
+    assert seen == [2, 1, 1]

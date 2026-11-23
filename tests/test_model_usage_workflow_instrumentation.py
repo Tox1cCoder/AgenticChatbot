@@ -363,6 +363,31 @@ async def test_a_legacy_turn_that_breaks_after_text_is_not_replayed_by_any_recov
     assert provider.calls == 1
 
 
+async def test_a_legacy_fallback_gets_its_own_retries_after_a_permanent_primary_error():
+    """The primary's 401 must not decide whether the fallback's own failure is retried."""
+    import httpx
+    import openai
+
+    response = httpx.Response(401, request=httpx.Request("POST", "https://x.test"))
+    fake_llm = FakeLLM(
+        [
+            ("raise", openai.AuthenticationError("bad key", response=response, body=None)),
+            ("raise", ConnectionError("fallback blip")),
+            ("ok", AIMessage(content="fallback ok")),
+        ]
+    )
+    agent = make_agent(
+        recorder=None, fake_llm=fake_llm, runtime_config=gemini_runtime(with_fallback=True)
+    )
+
+    response_message = await _run_invoke(
+        agent, user_id=uuid4(), conversation_id=uuid4(), request_id=uuid4()
+    )
+
+    assert fake_llm.calls == 3
+    assert response_message.message.content == "fallback ok"
+
+
 async def test_later_tool_loop_invocation_starts_a_new_operation():
     recorder, repo = make_recorder()
     fake_llm = FakeLLM([("ok", AIMessage(content="one")), ("ok", AIMessage(content="two"))])

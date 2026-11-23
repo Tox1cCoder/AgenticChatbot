@@ -103,21 +103,35 @@ def _as_status(value: Any) -> int | None:
     return value if 100 <= value <= 599 else None
 
 
+def _error_status(value: Any) -> int | None:
+    """An HTTP status that reports a failure; a success status says nothing.
+
+    An error delivered inside a streamed 200 carries that 200 on its response
+    (google-genai fixes ``HttpResponse.status_code`` at 200); the real status
+    is then only on the exception.
+    """
+    status = _as_status(value)
+    return status if status is not None and status >= 400 else None
+
+
+def _exception_status(linked: BaseException) -> int | None:
+    status = _error_status(getattr(linked, "status_code", None))
+    return status if status is not None else _error_status(getattr(linked, "code", None))
+
+
 def _http_metadata(exc: BaseException) -> tuple[int | None, Mapping[str, str]]:
     """Return the status and headers of the first response found in the chain."""
     for linked in _exception_chain(exc):
         response = getattr(linked, "response", None)
         if response is not None:
-            status = _as_status(getattr(response, "status_code", None))
+            status = _error_status(getattr(response, "status_code", None))
             if status is None:
-                status = _as_status(getattr(response, "status", None))
+                status = _error_status(getattr(response, "status", None))
             if status is None:
-                status = _as_status(getattr(linked, "status_code", None))
-            if status is None:
-                status = _as_status(getattr(linked, "code", None))
+                status = _exception_status(linked)
             headers = getattr(response, "headers", None) or {}
             return status, {str(key).lower(): str(value) for key, value in headers.items()}
-        status = _as_status(getattr(linked, "status_code", None))
+        status = _exception_status(linked)
         if status is not None:
             return status, {}
     return None, {}

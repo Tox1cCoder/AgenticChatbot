@@ -1147,18 +1147,25 @@ class RAGAgent(BaseAgent):
         """
         context_overflow_retried = False
         generation_started_at = time.monotonic()
+        failure: Exception | None = None
         try:
             response = await self._call_agentic_rag_model(
                 llm_with_tools, request_messages, request.run_config
             )
         except Exception as exc:
-            if not settings.context_overflow_retry_enabled or not is_context_overflow_error(exc):
+            failure = exc
+        # The compacted attempt runs outside the ``except`` block, so the
+        # overflow is not chained onto its failures and mistaken for theirs.
+        if failure is not None:
+            if not settings.context_overflow_retry_enabled or not is_context_overflow_error(
+                failure
+            ):
                 self._record_generation_stage(
                     time.monotonic() - generation_started_at,
                     runtime_config=runtime,
                     failed=True,
                 )
-                raise
+                raise failure
             compacted_messages = prepare_aggressive_context_retry(
                 request_messages,
                 tool_preview_chars=(settings.context_overflow_retry_tool_preview_chars),

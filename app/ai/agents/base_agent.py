@@ -1819,36 +1819,37 @@ class BaseAgent(ABC):
         *,
         reasoning_summary_requested: bool,
     ) -> Any:
-        """The first attempt, then the OpenAI no-summary retry and the provider fallback."""
+        """The first attempt, then the OpenAI no-summary retry and the provider fallback.
+
+        Each recovery attempt runs after its ``except`` block has ended. Raised
+        inside it, a recovery failure would chain the earlier failure as its
+        ``__context__``, whose status would then decide the recovery's retries.
+        """
         try:
             return await self._invoke_turn_with_overflow_retry(turn, llm_with_tools, call_model)
         except ContextBudgetExceededError:
             raise
         except Exception as exc:
-            _raise_if_answer_committed(exc)
-            runtime_config = turn.runtime_config
-            if (
-                runtime_config.provider == "openai"
-                and reasoning_summary_requested
-                and runtime_config.api_key
-            ):
-                self._disable_openai_reasoning_summary(turn.binding.user_id)
-                try:
-                    return await self._invoke_turn_without_reasoning_summary(turn, call_model)
-                except Exception as retry_exc:
-                    _raise_if_answer_committed(retry_exc)
-                    fallback_runtime = self._provider_error_fallback(turn.runtime_config)
-                    if fallback_runtime is None:
-                        raise
-                    return await self._invoke_turn_on_fallback_provider(
-                        turn, fallback_runtime, call_model
-                    )
-            fallback_runtime = self._provider_error_fallback(turn.runtime_config)
-            if fallback_runtime is None:
-                raise
-            return await self._invoke_turn_on_fallback_provider(
-                turn, fallback_runtime, call_model
-            )
+            failure = exc
+        _raise_if_answer_committed(failure)
+        runtime_config = turn.runtime_config
+        if (
+            runtime_config.provider == "openai"
+            and reasoning_summary_requested
+            and runtime_config.api_key
+        ):
+            self._disable_openai_reasoning_summary(turn.binding.user_id)
+            try:
+                return await self._invoke_turn_without_reasoning_summary(turn, call_model)
+            except Exception as retry_exc:
+                failure = retry_exc
+            _raise_if_answer_committed(failure)
+        fallback_runtime = self._provider_error_fallback(turn.runtime_config)
+        if fallback_runtime is None:
+            raise failure
+        return await self._invoke_turn_on_fallback_provider(
+            turn, fallback_runtime, call_model
+        )
 
     async def _invoke_turn_with_overflow_retry(
         self,
@@ -1860,23 +1861,26 @@ class BaseAgent(ABC):
         try:
             return await call_model(llm_with_tools, turn.langchain_messages)
         except Exception as exc:
-            _raise_if_answer_committed(exc)
-            if not settings.context_overflow_retry_enabled or not is_context_overflow_error(exc):
-                raise
-            compacted_messages = prepare_aggressive_context_retry(
-                turn.langchain_messages,
-                tool_preview_chars=(settings.context_overflow_retry_tool_preview_chars),
-            )
-            try:
-                response = await call_model(llm_with_tools, compacted_messages)
-            except Exception as retry_exc:
-                if is_context_overflow_error(retry_exc):
-                    conversation_compaction_metrics.record_provider_overflow_retry("failure")
-                    raise ContextBudgetExceededError("provider_context_overflow") from retry_exc
-                raise
-            conversation_compaction_metrics.record_provider_overflow_retry("success")
-            turn.context_overflow_retried = True
-            return response
+            failure = exc
+        # The compacted attempt runs outside the ``except`` block, so the
+        # overflow is not chained onto its failures and mistaken for theirs.
+        _raise_if_answer_committed(failure)
+        if not settings.context_overflow_retry_enabled or not is_context_overflow_error(failure):
+            raise failure
+        compacted_messages = prepare_aggressive_context_retry(
+            turn.langchain_messages,
+            tool_preview_chars=(settings.context_overflow_retry_tool_preview_chars),
+        )
+        try:
+            response = await call_model(llm_with_tools, compacted_messages)
+        except Exception as retry_exc:
+            if is_context_overflow_error(retry_exc):
+                conversation_compaction_metrics.record_provider_overflow_retry("failure")
+                raise ContextBudgetExceededError("provider_context_overflow") from retry_exc
+            raise
+        conversation_compaction_metrics.record_provider_overflow_retry("success")
+        turn.context_overflow_retried = True
+        return response
 
     @staticmethod
     def _disable_openai_reasoning_summary(user_id: str | None) -> None:

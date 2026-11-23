@@ -102,6 +102,36 @@ def test_gemini_rate_limit_reads_headers_from_the_chained_cause() -> None:
     assert is_retryable(error) is True
 
 
+async def _gemini_in_stream_error(code: int) -> BaseException:
+    """The error the adapter raises when an error arrives inside a 200 stream.
+
+    google-genai attaches an ``HttpResponse`` whose ``status_code`` is fixed at
+    200; the real status is only on the exception's ``code``.
+    """
+    from google.genai._api_client import HttpResponse
+
+    async def _stream():
+        chunk = {"error": {"code": code, "message": "overloaded", "status": "UNAVAILABLE"}}
+        await genai_errors.APIError.raise_error_async(
+            code, chunk, HttpResponse(headers={"content-type": "text/event-stream"})
+        )
+        yield None
+
+    try:
+        async for _ in gemini_chat_models._aclassified_stream(_stream(), {"model": "gemini-x"}):
+            pass
+    except Exception as exc:  # noqa: BLE001 - capturing the adapter's own raise
+        return exc
+    raise AssertionError("adapter did not raise")
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"), [(503, True), (500, True), (429, True), (400, False)]
+)
+async def test_gemini_errors_inside_a_stream_use_the_real_status(code: int, expected: bool) -> None:
+    assert is_retryable(await _gemini_in_stream_error(code)) is expected
+
+
 def test_gemini_retry_after_ceiling_is_read_from_the_chained_cause() -> None:
     assert is_retryable(_gemini_client_error(429, {"Retry-After": "3600"})) is False
 

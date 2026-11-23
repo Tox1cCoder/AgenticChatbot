@@ -351,7 +351,12 @@ class RuntimeModelMiddleware(AgentMiddleware):
             try:
                 return await self._call_with_retries(handler, attempt, guard)
             except Exception as exc:
-                return await self._recover(request, handler, attempt, config, guard, exc)
+                failure = exc
+            # Recovery runs outside the ``except`` block: a failure raised in
+            # there would chain the first failure as its ``__context__``, and
+            # that failure's status or overflow text would then decide whether
+            # the recovery attempt's own failure is retried.
+            return await self._recover(request, handler, attempt, config, guard, failure)
 
     async def _call_with_retries(self, handler: Any, request: Any, guard: AnswerStreamGuard):
         def _retry_on(exc: BaseException) -> bool:
