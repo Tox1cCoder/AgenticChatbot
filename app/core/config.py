@@ -465,7 +465,7 @@ class Settings(BaseSettings):
         ),
     )
     routing_timeout_seconds: float = Field(
-        default=8.0,
+        default=15.0,
         gt=0.0,
         le=30.0,
         description="Total deadline covering every router attempt for one turn",

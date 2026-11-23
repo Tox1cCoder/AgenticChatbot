@@ -108,5 +108,5 @@ def test_resolve_runtime_config_defaults_preserve_existing_caller_behavior():
 def test_settings_expose_routing_bounds():
     from app.core.config import settings
 
-    assert settings.routing_timeout_seconds == 8.0
+    assert settings.routing_timeout_seconds == 15.0
     assert settings.routing_max_attempts == 2

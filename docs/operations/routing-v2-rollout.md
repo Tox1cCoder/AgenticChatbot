@@ -122,18 +122,39 @@ Confirm before deploying:
 ```
 router_provider                        # must be gemini or openai
 router_model                           # non-empty
-routing_timeout_seconds                # default 8.0, the whole turn's ceiling
+routing_timeout_seconds                # default 15.0, the whole turn's ceiling
 routing_attempt_timeout_seconds        # default 6.0, one attempt, under the above
 router_thinking_level                  # default low
 routing_max_attempts                   # 1 or 2
+llm_max_retries                        # default 2, shared application retry limit
 conversation_turn_lock_timeout_seconds # default 30.0
 ```
+
+`ROUTING_TIMEOUT_SECONDS`, `ROUTING_ATTEMPT_TIMEOUT_SECONDS`, and
+`ROUTING_MAX_ATTEMPTS` still override these defaults. The router makes at most
+`min(routing_max_attempts, llm_max_retries + 1)` attempts, using the shared
+retry policy in `app/ai/provider_resilience.py`. Each attempt, including
+parsing and the live target check, is capped at `routing_attempt_timeout_seconds`
+or the remaining total budget, whichever is smaller.
+
+A retry waits for the provider's `Retry-After` header when present, otherwise for
+an exponential backoff of 0.5 seconds with jitter. A retry whose wait would reach
+the total budget is not scheduled; the current failure is reported instead.
+Authentication, permission, not-found, and invalid-request errors are not
+retried. The router's budget is separate from the model client's network
+timeouts (`llm_request_timeout_seconds`, `llm_connect_timeout_seconds`).
 
 `routing_attempt_timeout_seconds` exists because one deadline covering both
 attempts meant a first attempt slower than the whole budget left the retry
 nothing: the router reported two attempts having made one provider call and
-failed `routing_timeout`. Raise `routing_timeout_seconds` if two full attempts
-should fit; at the defaults the retry gets whatever the first attempt left.
+failed `routing_timeout`. At the defaults, a first attempt that reaches its
+six-second cap leaves the retry about nine seconds.
+
+Failure codes: `routing_timeout` (the budget expired), `routing_invalid_output`
+(structured output was invalid on the last attempt), `routing_target_unavailable`
+(the chosen target is unknown, disabled, detached, or raced), and
+`routing_provider_unavailable` (the provider failed terminally or retries ran
+out).
 
 `router_thinking_level` is applied only when the account has not configured a
 reasoning effort for the router agent. Sending no level does not mean no
