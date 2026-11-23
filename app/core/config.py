@@ -417,6 +417,30 @@ class Settings(BaseSettings):
         default=1.0,
         description="Base delay in seconds between retry attempts (uses exponential backoff)",
     )
+    llm_request_timeout_seconds: float = Field(
+        default=600.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Model client read/write/pool timeout in seconds. A read timeout bounds the gap "
+            "between bytes, so long generations that keep streaming are not cut off."
+        ),
+    )
+    llm_connect_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Model client connect timeout in seconds (OpenAI-compatible clients).",
+    )
+    llm_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=10,
+        description=(
+            "Application retries per provider for transient model failures (429, 5xx, "
+            "timeouts, dropped connections), before any provider fallback."
+        ),
+    )
 
     # LangSmith Configuration
     langsmith_api_key: str = Field(
