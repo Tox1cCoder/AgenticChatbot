@@ -18,7 +18,7 @@ acceptance gate has not been run**. See [Known gaps](#known-gaps).
 | Before | After |
 |---|---|
 | `selected_agent` carried routing, stickiness, preselection, and handoff state | `routing_decision` (immutable), `active_agent_id`, and append-only `agent_history` |
-| Router called Gemini directly, defaulted to `chat_agent` on any failure | `RoutingService` resolves the configured provider strictly and returns a typed error |
+| Router called Gemini directly, defaulted to `chat_agent` on any failure | `RoutingService` resolves the configured provider strictly and returns a typed error. The route node then sends the turn to `chat_agent` only when Chat is routable (present, enabled, attached), records the transition as `router_degraded`, keeps an explicit web request, and logs the original error code. Without an eligible Chat, or when routing is not wired, the typed error ends the turn. |
 | Canvas continuity and custom-agent stickiness bypassed routing | Both are router *context*; neither preselects |
 | One checkpoint thread per conversation | One per turn: `routing-v2:{conversation_id}:{turn_id}` |
 | Agents could reach `END` directly | Only `finalize` reaches `END` |

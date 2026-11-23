@@ -18,8 +18,13 @@ from typing import Any
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
+from app.ai.web_research.policy import enforce_web_requirement
 from app.ai.workflow.continuation import make_continuation_pause_node
-from app.ai.workflow.contracts import AgentTransition, WorkflowRoutingException
+from app.ai.workflow.contracts import (
+    AgentTransition,
+    RoutingDecision,
+    WorkflowRoutingException,
+)
 from app.ai.workflow.finalization import make_finalize_node, make_validate_output_node
 from app.ai.workflow.planning_execution import PLANNING_NODE_NAMES
 from app.ai.workflow.specialists import make_subgraph_specialist_wrapper
@@ -74,12 +79,18 @@ SUBGRAPH_SPECIALIST_NODES: tuple[str, ...] = (
 TOOL_STAGE_NODES: tuple[str, ...] = ()
 
 
+DEGRADED_ROUTE_AGENT_ID = "chat_agent"
+
+
 def make_route_node():
     """Build the single new-turn routing node.
 
     The node calls ``RoutingService.route`` exactly once and returns a
-    ``Command``. On failure it records a typed error and goes to ``finalize``:
-    it never selects an agent, and never falls back to chat.
+    ``Command``. When the router cannot decide -- provider failure, deadline,
+    invalid output, or a target that will not resolve -- the turn goes to the
+    Chat agent if Chat is routable, so a routing hiccup does not cost the user
+    an answer. If Chat is not eligible, or the routing runtime itself is not
+    wired, the typed routing error goes to ``finalize``.
     """
 
     async def route(state: dict[str, Any], runtime: Any) -> Command:
@@ -95,6 +106,10 @@ def make_route_node():
                     _routing_error("routing_provider_unavailable", request_id, "runtime_missing")
                 )
             routing_context = await _build_routing_context(context, state, inventory, request_id)
+        except WorkflowRoutingException as exc:
+            return _routing_failed(exc.error)
+
+        try:
             decision = await routing_service.route(
                 routing_context,
                 inventory,
@@ -111,37 +126,66 @@ def make_route_node():
             )
             target_node = inventory.resolve_node(decision.agent_id)
         except WorkflowRoutingException as exc:
-            return Command(
-                update={"workflow_error": exc.error, "execution_phase": "failed"},
-                goto="finalize",
-            )
+            error = exc.error
         except KeyError:
-            return Command(
-                update={
-                    "workflow_error": _routing_error(
-                        "routing_target_unavailable", request_id, "unresolvable_node"
-                    ),
-                    "execution_phase": "failed",
-                },
-                goto="finalize",
-            )
+            error = _routing_error("routing_target_unavailable", request_id, "unresolvable_node")
+        else:
+            return _route_selected(decision, target_node, inventory, source="router")
 
-        return Command(
-            update={
-                "routing_decision": decision,
-                "routing_inventory_version": inventory.version,
-                "active_agent_id": decision.agent_id,
-                "agent_history": [
-                    AgentTransition(
-                        from_agent_id=None, to_agent_id=decision.agent_id, source="router"
-                    )
-                ],
-                "execution_phase": "executing",
-            },
-            goto=target_node,
+        degraded_node = _degraded_chat_node(inventory)
+        if degraded_node is None:
+            return _routing_failed(error)
+        logger.warning(
+            "Router failed with %s; degrading turn %s to %s",
+            error.code,
+            request_id,
+            DEGRADED_ROUTE_AGENT_ID,
         )
+        degraded = enforce_web_requirement(
+            RoutingDecision(
+                agent_id=DEGRADED_ROUTE_AGENT_ID,
+                confidence=0.0,
+                reason=f"router unavailable ({error.code})",
+            ),
+            str(getattr(routing_context, "message", "") or ""),
+        )
+        return _route_selected(degraded, degraded_node, inventory, source="router_degraded")
 
     return route
+
+
+def _degraded_chat_node(inventory: Any) -> str | None:
+    """Chat's node when Chat may take a turn the router could not decide."""
+    if not inventory.is_routable(DEGRADED_ROUTE_AGENT_ID):
+        return None
+    try:
+        return inventory.resolve_node(DEGRADED_ROUTE_AGENT_ID)
+    except KeyError:
+        return None
+
+
+def _route_selected(
+    decision: RoutingDecision, target_node: str, inventory: Any, *, source: str
+) -> Command:
+    return Command(
+        update={
+            "routing_decision": decision,
+            "routing_inventory_version": inventory.version,
+            "active_agent_id": decision.agent_id,
+            "agent_history": [
+                AgentTransition(from_agent_id=None, to_agent_id=decision.agent_id, source=source)
+            ],
+            "execution_phase": "executing",
+        },
+        goto=target_node,
+    )
+
+
+def _routing_failed(error: Any) -> Command:
+    return Command(
+        update={"workflow_error": error, "execution_phase": "failed"},
+        goto="finalize",
+    )
 
 
 async def _build_routing_context(

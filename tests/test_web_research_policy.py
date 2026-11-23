@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from app.ai.research_budget import ResearchBudget
 from app.ai.web_research.policy import ResearchLimits, enforce_web_requirement
 from app.core.config import Settings
@@ -45,3 +47,36 @@ def test_explicit_url_and_current_fact_cannot_be_downgraded() -> None:
         enforced = enforce_web_requirement(decision, message)
         assert enforced.requires_web is True
         assert enforced.research_mode == "quick"
+
+
+def _no_web_decision():
+    from app.ai.workflow.contracts import RoutingDecision
+
+    return RoutingDecision(agent_id="chat_agent", confidence=0.0, reason="degraded")
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Search the web for the latest review",
+        "Tìm trên web các đánh giá mới nhất",
+        "Tìm trên web các đánh giá",
+        "TÌM TRÊN WEB các đánh giá",
+        "Bạn tìm trên mạng giúp tôi giá vé",
+        "Tra cứu trực tuyến lịch thi đấu",
+    ],
+)
+def test_explicit_web_requests_require_quick_research(message: str) -> None:
+    enforced = enforce_web_requirement(_no_web_decision(), message)
+    assert enforced.requires_web is True
+    assert enforced.research_mode == "quick"
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["I am building a web app in Flask", "Tôi đang học lập trình web"],
+)
+def test_a_sentence_that_only_mentions_the_web_is_not_a_web_request(message: str) -> None:
+    enforced = enforce_web_requirement(_no_web_decision(), message)
+    assert enforced.requires_web is False
+    assert enforced.research_mode == "none"

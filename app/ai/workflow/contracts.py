@@ -64,7 +64,9 @@ EXECUTION_PHASES: tuple[ExecutionPhase, ...] = (
     "failed",
 )
 
-TransitionSource = Literal["router", "handoff", "resume"]
+#: ``router_degraded``: the router could not decide, so the turn went to the
+#: eligible Chat agent instead of failing.
+TransitionSource = Literal["router", "router_degraded", "handoff", "resume"]
 
 WorkflowErrorCode = Literal[
     "routing_timeout",

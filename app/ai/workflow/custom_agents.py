@@ -140,6 +140,7 @@ class CustomAgentsMixin:
             return []
         via_labels = {
             "router": "selected by the router",
+            "router_degraded": "selected because the router was unavailable",
             "handoff": "received via hand_off",
             "resume": "resumed for this turn",
         }

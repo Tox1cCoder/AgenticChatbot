@@ -265,15 +265,115 @@ async def test_route_node_records_the_inventory_version():
     assert command.update["routing_inventory_version"] == inventory.version
 
 
-async def test_route_node_failure_goes_to_finalize_without_selecting_an_agent():
-    error = WorkflowRoutingException(
-        WorkflowError(code="routing_timeout", retriable=True, request_id="request-1")
-    )
-    service = FakeRoutingService(error=error)
+def _routing_failure(code: str) -> WorkflowRoutingException:
+    error = WorkflowError(code=code, retriable=True, request_id="request-1")
+    return WorkflowRoutingException(error)
 
-    command = await make_route_node()(
-        {"turn_identity": _turn_identity(), "messages": []}, _runtime(service)
+
+def _state():
+    return {"turn_identity": _turn_identity(), "messages": []}
+
+
+def _assert_degraded_to_chat(command, inventory):
+    assert command.goto == inventory.resolve_node("chat_agent")
+    assert command.update["active_agent_id"] == "chat_agent"
+    assert command.update["routing_decision"].agent_id == "chat_agent"
+    assert command.update["routing_inventory_version"] == inventory.version
+    assert command.update["execution_phase"] == "executing"
+    assert command.update["agent_history"] == [
+        AgentTransition(from_agent_id=None, to_agent_id="chat_agent", source="router_degraded")
+    ]
+    assert "workflow_error" not in command.update
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "routing_provider_unavailable",
+        "routing_timeout",
+        "routing_invalid_output",
+        "routing_target_unavailable",
+    ],
+)
+async def test_a_routing_failure_degrades_to_an_eligible_chat_agent(code, caplog):
+    inventory = _inventory()
+    service = FakeRoutingService(error=_routing_failure(code))
+
+    command = await make_route_node()(_state(), _runtime(service, inventory))
+
+    _assert_degraded_to_chat(command, inventory)
+    assert code in caplog.text
+
+
+async def test_a_degraded_route_publishes_the_existing_agent_selected_event():
+    from app.services.event_streaming.events import make_event
+    from app.services.event_streaming.graph_public_projection import (
+        GraphPublicStreamProjector,
+        StreamProjectionContext,
     )
+
+    service = FakeRoutingService(error=_routing_failure("routing_timeout"))
+    command = await make_route_node()(_state(), _runtime(service))
+    projector = GraphPublicStreamProjector(
+        tool_end_events_from_node_state=lambda *_args, **_kwargs: [],
+        suppress_internal_stream_chunks=True,
+    )
+    update = make_event(
+        "state_snapshot",
+        sequence=0,
+        node="route",
+        data={"kind": "updates_tuple", "node_state": command.update},
+    )
+
+    public = list(projector.map_event(update, StreamProjectionContext()))
+
+    selected = [event for event in public if event.type == "agent_selected"]
+    assert len(selected) == 1
+    assert (selected[0].agent or selected[0].data.get("agent")) == "chat_agent"
+
+
+async def test_an_unresolvable_nominated_node_degrades_to_chat():
+    inventory = _inventory()
+    service = FakeRoutingService(
+        decision=RoutingDecision(agent_id="not_in_inventory", confidence=0.9, reason="x")
+    )
+
+    command = await make_route_node()(_state(), _runtime(service, inventory))
+
+    _assert_degraded_to_chat(command, inventory)
+
+
+def _inventory_with_chat(*, enabled: bool = True, attached: bool = True, present: bool = True):
+    from app.ai.workflow.inventory import AgentDescriptor, RoutingInventory
+
+    descriptors = [
+        AgentDescriptor(agent_id=agent_id, display_name=agent_id, kind="base")
+        for agent_id in BASE_AGENT_IDS
+        if agent_id != "chat_agent"
+    ]
+    if present:
+        descriptors.append(
+            AgentDescriptor(
+                agent_id="chat_agent",
+                display_name="Chat",
+                kind="base",
+                enabled=enabled,
+                attached=attached,
+            )
+        )
+    return RoutingInventory.from_descriptors(descriptors)
+
+
+@pytest.mark.parametrize(
+    "chat",
+    [{"present": False}, {"enabled": False}, {"attached": False}],
+    ids=["missing", "disabled", "detached"],
+)
+async def test_an_ineligible_chat_agent_keeps_the_original_routing_error(chat):
+    inventory = _inventory_with_chat(**chat)
+    service = FakeRoutingService(error=_routing_failure("routing_timeout"))
+
+    command = await make_route_node()(_state(), _runtime(service, inventory))
 
     assert command.goto == "finalize"
     assert command.update["execution_phase"] == "failed"
@@ -282,19 +382,69 @@ async def test_route_node_failure_goes_to_finalize_without_selecting_an_agent():
     assert "routing_decision" not in command.update
 
 
-async def test_route_node_failure_never_substitutes_chat_agent():
-    service = FakeRoutingService(
-        error=WorkflowRoutingException(
-            WorkflowError(
-                code="routing_provider_unavailable", retriable=True, request_id="request-1"
-            )
+async def test_missing_routing_runtime_is_a_wiring_failure_not_a_degradation():
+    runtime = SimpleNamespace(
+        context=SimpleNamespace(
+            routing_service=None,
+            inventory=_inventory(),
+            build_routing_context=_build_context,
         )
     )
-    command = await make_route_node()(
-        {"turn_identity": _turn_identity(), "messages": []}, _runtime(service)
+
+    command = await make_route_node()(_state(), runtime)
+
+    assert command.goto == "finalize"
+    assert command.update["workflow_error"].code == "routing_provider_unavailable"
+    assert "active_agent_id" not in command.update
+
+
+async def test_a_missing_context_builder_is_a_wiring_failure_not_a_degradation():
+    service = FakeRoutingService(error=_routing_failure("routing_timeout"))
+    runtime = SimpleNamespace(
+        context=SimpleNamespace(routing_service=service, inventory=_inventory())
     )
-    assert command.update.get("active_agent_id") is None
-    assert command.goto != "chat_agent"
+
+    command = await make_route_node()(_state(), runtime)
+
+    assert command.goto == "finalize"
+    assert command.update["workflow_error"].code == "routing_provider_unavailable"
+    service.route.assert_not_awaited()
+
+
+async def test_cancelling_the_turn_during_routing_stays_cancellation():
+    import asyncio
+
+    service = FakeRoutingService(error=asyncio.CancelledError())
+
+    with pytest.raises(asyncio.CancelledError):
+        await make_route_node()(_state(), _runtime(service))
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["Search the web for the latest review", "Tìm trên web các đánh giá mới nhất"],
+)
+async def test_degraded_routing_preserves_an_explicit_web_request(message):
+    async def _context_with_message(state, inventory):
+        return SimpleNamespace(
+            serialized_json="{}", inventory_version=inventory.version, message=message
+        )
+
+    inventory = _inventory()
+    runtime = SimpleNamespace(
+        context=SimpleNamespace(
+            routing_service=FakeRoutingService(error=_routing_failure("routing_timeout")),
+            inventory=inventory,
+            build_routing_context=_context_with_message,
+        )
+    )
+
+    command = await make_route_node()(_state(), runtime)
+
+    decision = command.update["routing_decision"]
+    assert decision.agent_id == "chat_agent"
+    assert decision.requires_web is True
+    assert decision.research_mode == "quick"
 
 
 # ----------------------------------------------------------------------

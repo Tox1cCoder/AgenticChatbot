@@ -657,7 +657,9 @@ class RoutingService:
     One logical ``route(...)`` call per new user turn. That call may make at
     most ``routing_max_attempts`` attempts against the *same* resolved model,
     provider, model ID, schema, inventory, context, and total deadline. It never
-    changes provider, never parses free text, and never selects a default agent.
+    changes provider, never parses free text, and never selects a default agent;
+    a failure is a typed error. The route node, not this service, decides
+    whether that error degrades the turn to the Chat agent.
     """
 
     ROUTER_AGENT_KEY = "router"

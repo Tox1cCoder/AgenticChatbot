@@ -214,6 +214,7 @@ async def _run_turn(
     checkpointer=None,
     state: dict | None = None,
     custom_agents: dict | None = None,
+    disabled_agent_ids: set[str] | None = None,
 ):
     """Compile the real graph and run one whole turn through it."""
     saver = checkpointer or InMemorySaver()
@@ -224,7 +225,9 @@ async def _run_turn(
     context = WorkflowRuntimeContext(
         routing_service=routing_service,
         inventory=build_routing_inventory(
-            base_agent_ids=BASE_AGENT_IDS, custom_agents=custom_agents or {}
+            base_agent_ids=BASE_AGENT_IDS,
+            custom_agents=custom_agents or {},
+            disabled_agent_ids=disabled_agent_ids,
         ),
         routing_context_builder=ScriptedContextBuilder(),
     )
@@ -462,46 +465,69 @@ def test_a_handoff_reaches_the_resolver_without_a_specialist_outcome():
         "routing_target_unavailable",
     ],
 )
-async def test_a_router_failure_ends_the_turn_with_a_typed_error(code):
+async def test_a_router_failure_degrades_to_chat_and_answers(code):
+    """A routing hiccup must not cost the user an answer when Chat can take it."""
     error = WorkflowError(code=code, retriable=True, request_id="request-message-1")
-    workflow = ScriptedWorkflow({})
+    workflow = ScriptedWorkflow({"chat_agent": [_answer("chat_agent", "the answer")]})
     routing = ScriptedRoutingService(error=error)
 
     final, _ = await _run_turn(workflow, routing)
 
+    assert final["execution_phase"] == "completed"
+    assert workflow.visited == ["chat_agent"]
+    assert final["final_agent_id"] == "chat_agent"
+    assert final["response"].message.content == "the answer"
+    assert final["agent_history"][0].source == "router_degraded"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "routing_timeout",
+        "routing_provider_unavailable",
+        "routing_invalid_output",
+        "routing_target_unavailable",
+    ],
+)
+async def test_a_router_failure_without_an_eligible_chat_ends_with_a_typed_error(code):
+    error = WorkflowError(code=code, retriable=True, request_id="request-message-1")
+    workflow = ScriptedWorkflow({})
+
+    final, _ = await _run_turn(
+        workflow, ScriptedRoutingService(error=error), disabled_agent_ids={"chat_agent"}
+    )
+
     assert final["execution_phase"] == "failed"
     assert final["workflow_error"].code == code
     assert workflow.visited == [], "a failed route must not execute a specialist"
+    assert final.get("routing_decision") is None
+    assert final.get("final_agent_id") is None
 
 
 async def test_a_failed_turn_publishes_no_assistant_text():
     error = WorkflowError(
         code="routing_provider_unavailable", retriable=True, request_id="request-message-1"
     )
-    final, _ = await _run_turn(ScriptedWorkflow({}), ScriptedRoutingService(error=error))
+    final, _ = await _run_turn(
+        ScriptedWorkflow({}),
+        ScriptedRoutingService(error=error),
+        disabled_agent_ids={"chat_agent"},
+    )
 
     assert final["response"].message.content == ""
     assert not [message for message in final["messages"] if getattr(message, "type", None) == "ai"]
 
 
-async def test_a_router_failure_never_substitutes_chat():
-    """The one substitution this refactor exists to remove."""
-    error = WorkflowError(code="routing_timeout", retriable=True, request_id="request-message-1")
-    final, _ = await _run_turn(ScriptedWorkflow({}), ScriptedRoutingService(error=error))
-
-    assert final.get("routing_decision") is None
-    assert final.get("final_agent_id") is None
-
-
-async def test_an_unknown_routing_target_fails_instead_of_guessing():
+async def test_an_unknown_routing_target_degrades_to_chat_instead_of_guessing():
+    """The nominated target is never reinterpreted; Chat takes the turn instead."""
     workflow = ScriptedWorkflow({})
     routing = ScriptedRoutingService("no_such_agent")
 
     final, _ = await _run_turn(workflow, routing)
 
-    assert final["execution_phase"] == "failed"
-    assert final["workflow_error"].code == "routing_target_unavailable"
-    assert workflow.visited == []
+    assert workflow.visited == ["chat_agent"]
+    assert final["final_agent_id"] == "chat_agent"
+    assert final["agent_history"][0].source == "router_degraded"
 
 
 # ----------------------------------------------------------------------
