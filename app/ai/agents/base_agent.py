@@ -55,6 +55,14 @@ from ..prompts import (
     TOOL_EXPLORATION_SUFFIX,
     USER_MEMORY_SUFFIX,
 )
+from ..provider_resilience import (
+    active_answer_guard,
+    answer_stream_guard,
+    call_with_retry,
+    is_provider_stream_interrupted,
+    is_retryable,
+    provider_stream_interrupted,
+)
 from ..request_budget import (
     BudgetConfig,
     BudgetResult,
@@ -301,6 +309,7 @@ def _finish_reason(response: Any) -> str | None:
                 return str(value)
     return None
 
+
 #: Stop reasons that mean the provider failed to generate, rather than that it
 #: decided something. Only these are worth sending again.
 #:
@@ -329,6 +338,20 @@ def _failed_generation_reason(response: Any) -> str | None:
     if coerce_response_text(getattr(response, "content", None)).strip():
         return None
     return str(reason).upper()
+
+
+def _raise_if_answer_committed(exc: Exception) -> None:
+    """Refuse recovery once the enclosing model call has streamed answer text.
+
+    Every recovery branch (same-provider retry, reasoning-summary retry,
+    compaction, provider fallback) restarts the answer, which would show the
+    user a second answer after the first one's opening.
+    """
+    if is_provider_stream_interrupted(exc):
+        raise exc
+    guard = active_answer_guard()
+    if guard is not None and guard.committed and not isinstance(exc, ContextBudgetExceededError):
+        raise provider_stream_interrupted() from exc
 
 
 @dataclass(frozen=True)
@@ -934,9 +957,10 @@ class BaseAgent(ABC):
             f"Provider fallback applied: {from_provider} -> {fallback.provider} ({reason})."
         )
 
-        context_window = fallback.context_window or resolve_model_context_window(
-            fallback.provider, fallback.model
-        ).to_dict()
+        context_window = (
+            fallback.context_window
+            or resolve_model_context_window(fallback.provider, fallback.model).to_dict()
+        )
 
         return ResolvedRuntimeModelConfig(
             agent_key=self.agent_config_key,
@@ -1386,87 +1410,60 @@ class BaseAgent(ABC):
         provider: str | None = None,
         model: str | None = None,
     ) -> Any:
-        attempts = getattr(settings, "provider_retry_attempts", 3) or 3
-        delay = getattr(settings, "provider_retry_delay_seconds", 1.0) or 1.0
+        """One provider call under the shared retry policy and answer-stream guard.
 
-        try:
-            attempts = int(attempts)
-        except Exception:
-            attempts = 3
-        try:
-            delay = float(delay)
-        except Exception:
-            delay = 1.0
-
-        if attempts < 1:
-            attempts = 1
-        if delay < 0:
-            delay = 0.0
+        Transient failures and a 200 that declares its own generation failed
+        are retried until ``llm_max_retries`` runs out; the last failed
+        response is then returned, so the turn's own diagnostics report its
+        finish reason. Context overflow is not retried here: it has its own
+        structure-aware retry at the assembled-request boundary. Once answer
+        text has streamed, nothing is retried and a failure becomes the typed
+        ``provider_stream_interrupted`` error.
+        """
 
         def _ainvoke() -> Any:
             if run_config is not None:
                 return llm_with_tools.ainvoke(messages, run_config)
             return llm_with_tools.ainvoke(messages)
 
-        last_exc: Exception | None = None
-        last_failed_generation: Any = None
-        for attempt in range(1, attempts + 1):
-            try:
-                # Record exactly one attempt per generic-retry iteration when a
-                # usage operation is in flight; otherwise call the provider
-                # directly so recorder-less construction is byte-for-byte today.
-                if self.recorder is not None and operation is not None:
-                    response = await self.recorder.record_one_async_attempt(
-                        call=_ainvoke,
-                        provider=provider or "unknown",
-                        model=model or "unknown",
-                        operation=operation,
-                        usage_transform=self._transform_recorded_usage,
-                    )
-                else:
-                    response = await _ainvoke()
-
-                # A 200 that declares its own generation failed is not a
-                # success with nothing in it. Only an exception used to reach
-                # the backoff below, so this arrived downstream as an ordinary
-                # empty response and failed the turn `empty_public_content`.
-                if _failed_generation_reason(response) is None:
-                    return response
-                last_failed_generation = response
-                if attempt >= attempts:
-                    # Returned rather than raised: the turn's own diagnostics
-                    # report the finish reason, and inventing an exception here
-                    # would replace that with a less specific failure.
-                    return response
-                logger.warning(
-                    "%s: provider reported %s with nothing usable; retrying (%s/%s)",
-                    self.agent_id,
-                    _failed_generation_reason(response),
-                    attempt,
-                    attempts,
+        async def _attempt() -> Any:
+            # One recorded attempt per call when a usage operation is in
+            # flight; otherwise call the provider directly so recorder-less
+            # construction stays byte-for-byte unchanged.
+            if self.recorder is not None and operation is not None:
+                return await self.recorder.record_one_async_attempt(
+                    call=_ainvoke,
+                    provider=provider or "unknown",
+                    model=model or "unknown",
+                    operation=operation,
+                    usage_transform=self._transform_recorded_usage,
                 )
-                sleep_for = delay * (2 ** (attempt - 1))
-                if sleep_for:
-                    await asyncio.sleep(sleep_for)
-                continue
+            return await _ainvoke()
+
+        with answer_stream_guard() as guard:
+
+            def _retry_failed_generation(response: Any) -> bool:
+                # A 200 that declares its own generation failed is not a
+                # success with nothing in it; treated as one, it reached the
+                # turn as an empty response and failed `empty_public_content`.
+                reason = _failed_generation_reason(response)
+                if reason is None or guard.committed:
+                    return False
+                logger.warning(
+                    "%s: provider reported %s with nothing usable", self.agent_id, reason
+                )
+                return True
+
+            try:
+                return await call_with_retry(
+                    _attempt,
+                    max_retries=settings.llm_max_retries,
+                    retry_on=lambda exc: not guard.committed and is_retryable(exc),
+                    retry_result=_retry_failed_generation,
+                )
             except Exception as exc:
-                last_exc = exc
-
-                # Context overflows have their own single structure-aware retry
-                # at the assembled-request boundary. Generic backoff cannot make
-                # the same oversized payload succeed.
-                if is_context_overflow_error(exc):
-                    raise
-
-                if attempt >= attempts:
-                    break
-                sleep_for = delay * (2 ** (attempt - 1))
-                if sleep_for:
-                    await asyncio.sleep(sleep_for)
-
-        if last_failed_generation is not None:
-            return last_failed_generation
-        raise last_exc or RuntimeError("Provider call failed")
+                _raise_if_answer_committed(exc)
+                raise
 
     def _augment_run_config_with_usage(
         self,
@@ -1653,6 +1650,11 @@ class BaseAgent(ABC):
                 error=e.code,
             )
         except Exception as e:
+            if is_provider_stream_interrupted(e):
+                # Part of the answer already streamed. An apology here would be
+                # appended to it and the turn would complete; the typed error
+                # ends the turn instead, and the client offers a retry.
+                raise
             logger.error("Error invoking model with history: %s", e)
             return self._build_error_response(
                 message="I encountered an error processing your request.",
@@ -1718,9 +1720,7 @@ class BaseAgent(ABC):
         # Convert and prepend conversation history (from database)
         history_messages_lc: list[BaseMessage] = []
         if conversation_history:
-            history_messages_lc = self._convert_history_to_langchain_messages(
-                conversation_history
-            )
+            history_messages_lc = self._convert_history_to_langchain_messages(conversation_history)
             langchain_messages.extend(history_messages_lc)
 
         langchain_messages.extend(messages)
@@ -1795,12 +1795,16 @@ class BaseAgent(ABC):
             )
 
         try:
-            return await self._invoke_turn_with_fallbacks(
-                turn,
-                llm_with_tools,
-                call_model,
-                reasoning_summary_requested=reasoning_summary_requested,
-            )
+            # One guard for the whole turn call: the reasoning-summary retry,
+            # the compaction retry, and the provider fallback each replay the
+            # answer from the start, so none may run once text has streamed.
+            with answer_stream_guard():
+                return await self._invoke_turn_with_fallbacks(
+                    turn,
+                    llm_with_tools,
+                    call_model,
+                    reasoning_summary_requested=reasoning_summary_requested,
+                )
         finally:
             if usage_operation_cm is not None:
                 usage_operation_cm.__exit__(None, None, None)
@@ -1820,7 +1824,8 @@ class BaseAgent(ABC):
             return await self._invoke_turn_with_overflow_retry(turn, llm_with_tools, call_model)
         except ContextBudgetExceededError:
             raise
-        except Exception:
+        except Exception as exc:
+            _raise_if_answer_committed(exc)
             runtime_config = turn.runtime_config
             if (
                 runtime_config.provider == "openai"
@@ -1830,7 +1835,8 @@ class BaseAgent(ABC):
                 self._disable_openai_reasoning_summary(turn.binding.user_id)
                 try:
                     return await self._invoke_turn_without_reasoning_summary(turn, call_model)
-                except Exception:
+                except Exception as retry_exc:
+                    _raise_if_answer_committed(retry_exc)
                     fallback_runtime = self._provider_error_fallback(turn.runtime_config)
                     if fallback_runtime is None:
                         raise
@@ -1840,9 +1846,7 @@ class BaseAgent(ABC):
             fallback_runtime = self._provider_error_fallback(turn.runtime_config)
             if fallback_runtime is None:
                 raise
-            return await self._invoke_turn_on_fallback_provider(
-                turn, fallback_runtime, call_model
-            )
+            return await self._invoke_turn_on_fallback_provider(turn, fallback_runtime, call_model)
 
     async def _invoke_turn_with_overflow_retry(
         self,
@@ -1854,6 +1858,7 @@ class BaseAgent(ABC):
         try:
             return await call_model(llm_with_tools, turn.langchain_messages)
         except Exception as exc:
+            _raise_if_answer_committed(exc)
             if not settings.context_overflow_retry_enabled or not is_context_overflow_error(exc):
                 raise
             compacted_messages = prepare_aggressive_context_retry(
@@ -1992,10 +1997,7 @@ class BaseAgent(ABC):
         token_breakdown.actual_total_tokens = actual_usage.get("total_tokens")
         token_breakdown.actual_reasoning_tokens = actual_usage.get("reasoning_tokens")
         logger.debug(
-            (
-                "%s: Actual token usage - input=%s, output=%s, "
-                "total=%s, reasoning=%s (estimated=%d)"
-            ),
+            ("%s: Actual token usage - input=%s, output=%s, total=%s, reasoning=%s (estimated=%d)"),
             self.agent_id,
             actual_usage["input_tokens"],
             actual_usage.get("output_tokens"),

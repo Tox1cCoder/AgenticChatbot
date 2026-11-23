@@ -16,6 +16,7 @@ import math
 import random
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextvars import ContextVar
 from typing import Any, TypeVar
 from uuid import UUID
 
@@ -279,9 +280,22 @@ def is_provider_stream_interrupted(exc: BaseException) -> bool:
 
 
 def _is_internal(tags: Any, metadata: Any) -> bool:
+    """Whether this run's text can never reach the user.
+
+    Mirrors the stream projector: an ``internal`` tag or flag, or a model run
+    attributed to a control-plane node. Unattributed runs count as public.
+    """
     if isinstance(tags, (list, tuple)) and "internal" in tags:
         return True
-    return isinstance(metadata, Mapping) and metadata.get("internal") is True
+    if not isinstance(metadata, Mapping):
+        return False
+    if metadata.get("internal") is True:
+        return True
+    # Imported here: the projector lives in the service layer, which imports
+    # this module's callers.
+    from app.services.event_streaming.graph_public_projection import _is_internal_node_metadata
+
+    return _is_internal_node_metadata(dict(metadata))
 
 
 def _text_from_stream_event(event: Any) -> str:
@@ -372,8 +386,36 @@ class AnswerStreamGuard(BaseCallbackHandler):
             extended.add_handler(self, inherit=True)
         else:
             extended = [*(callbacks or []), self]
-        token = var_child_runnable_config.set({**parent, "callbacks": extended})
+        config_token = var_child_runnable_config.set({**parent, "callbacks": extended})
+        guard_token = _ACTIVE_GUARD.set(self)
         try:
             yield self
         finally:
-            var_child_runnable_config.reset(token)
+            _ACTIVE_GUARD.reset(guard_token)
+            var_child_runnable_config.reset(config_token)
+
+
+_ACTIVE_GUARD: ContextVar[AnswerStreamGuard | None] = ContextVar(
+    "answer_stream_guard", default=None
+)
+
+
+def active_answer_guard() -> AnswerStreamGuard | None:
+    """The guard of the model invocation currently in progress, if any."""
+    return _ACTIVE_GUARD.get()
+
+
+@contextlib.contextmanager
+def answer_stream_guard() -> Iterator[AnswerStreamGuard]:
+    """The guard for the enclosing model invocation, installing one if none is active.
+
+    An outer recovery scope (several attempts that would each replay the
+    answer) installs the guard once; every call nested inside it shares that
+    guard instead of starting a fresh, uncommitted one.
+    """
+    active = _ACTIVE_GUARD.get()
+    if active is not None:
+        yield active
+        return
+    with AnswerStreamGuard().installed() as guard:
+        yield guard

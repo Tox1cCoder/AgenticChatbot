@@ -30,6 +30,7 @@ from ..prompts import (
     PLANNING_EXECUTION_PROMPT,
     TOOL_EXPLORATION_SUFFIX,
 )
+from ..provider_resilience import is_provider_stream_interrupted
 from ..request_budget import ContextBudgetExceededError
 from ..schemas import (
     AgentMessage,
@@ -520,7 +521,9 @@ class PlanningAgent(BaseAgent):
                     conversation_id,
                     error=exc.code,
                 )
-            except Exception:
+            except Exception as exc:
+                if is_provider_stream_interrupted(exc):
+                    raise  # The plan already streamed; a fallback would replay it.
                 fallback_runtime = self._create_fallback_runtime_config(
                     runtime_config.fallback_config,
                     reason="provider_error",

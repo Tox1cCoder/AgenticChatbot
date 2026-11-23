@@ -169,8 +169,13 @@ def gemini_runtime(*, with_fallback: bool = False) -> ResolvedRuntimeModelConfig
 
 @pytest.fixture(autouse=True)
 def _fast_retries(monkeypatch):
-    monkeypatch.setattr(settings, "provider_retry_delay_seconds", 0.0)
-    monkeypatch.setattr(settings, "provider_retry_attempts", 3)
+    from app.ai import provider_resilience
+
+    async def _skip(_delay):
+        return None
+
+    monkeypatch.setattr(provider_resilience, "_sleep", _skip)
+    monkeypatch.setattr(settings, "llm_max_retries", 2)
 
 
 # --------------------------------------------------------------------------
@@ -182,8 +187,8 @@ async def test_generic_retries_record_one_attempt_each_under_one_operation():
     recorder, repo = make_recorder()
     fake_llm = FakeLLM(
         [
-            ("raise", RuntimeError("boom-1")),
-            ("raise", RuntimeError("boom-2")),
+            ("raise", ConnectionError("boom-1")),
+            ("raise", ConnectionError("boom-2")),
             ("ok", AIMessage(content="ok")),
         ]
     )
@@ -306,9 +311,9 @@ async def test_provider_fallback_records_under_shared_operation_with_new_provide
     recorder, repo = make_recorder()
     fake_llm = FakeLLM(
         [
-            ("raise", RuntimeError("primary down 1")),
-            ("raise", RuntimeError("primary down 2")),
-            ("raise", RuntimeError("primary down 3")),
+            ("raise", ConnectionError("primary down 1")),
+            ("raise", ConnectionError("primary down 2")),
+            ("raise", ConnectionError("primary down 3")),
             ("ok", AIMessage(content="fallback ok")),
         ]
     )
@@ -331,6 +336,31 @@ async def test_provider_fallback_records_under_shared_operation_with_new_provide
         "gpt-4o-mini",
     ]
     assert [c.status for c in repo.commands] == ["error", "error", "error", "success"]
+
+
+async def test_a_legacy_turn_that_breaks_after_text_is_not_replayed_by_any_recovery(
+    monkeypatch,
+):
+    """The reasoning-summary retry, compaction, and fallback all replay the answer."""
+    from app.core.exceptions.http import CustomHTTPException
+    from tests.test_answer_stream_guard import ScriptedProvider, _dropped
+
+    monkeypatch.setattr(settings, "context_overflow_retry_enabled", True)
+    provider = ScriptedProvider(
+        label="legacy", scripts=[["Hel", _dropped()], ["Recovered"]], streaming=True
+    )
+    agent = make_agent(
+        recorder=None,
+        fake_llm=provider,
+        runtime_config=gemini_runtime(with_fallback=True),
+    )
+
+    with pytest.raises(CustomHTTPException) as raised:
+        await _run_invoke(agent, user_id=uuid4(), conversation_id=uuid4(), request_id=uuid4())
+
+    assert raised.value.status_code == 503
+    assert raised.value.error_code == "provider_stream_interrupted"
+    assert provider.calls == 1
 
 
 async def test_later_tool_loop_invocation_starts_a_new_operation():

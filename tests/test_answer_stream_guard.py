@@ -59,6 +59,9 @@ class ScriptedProvider(BaseChatModel):
     label: str
     scripts: list[list[Any]] = Field(default_factory=list)
     calls: int = 0
+    #: Pass ``streaming=True`` to stream on a plain ``ainvoke`` (legacy callers),
+    #: as the production clients are built; LangChain honours it only when set.
+    streaming: bool = False
 
     @property
     def _llm_type(self) -> str:

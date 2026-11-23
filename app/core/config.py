@@ -405,14 +405,6 @@ class Settings(BaseSettings):
             "unless provider keys are already stored; set, it always wins."
         ),
     )
-    provider_retry_attempts: int = Field(
-        default=3,
-        description="Number of retry attempts for provider API calls before fallback",
-    )
-    provider_retry_delay_seconds: float = Field(
-        default=1.0,
-        description="Base delay in seconds between retry attempts (uses exponential backoff)",
-    )
     llm_request_timeout_seconds: float = Field(
         default=600.0,
         gt=0.0,

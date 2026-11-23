@@ -421,3 +421,61 @@ def test_resilience_settings_defaults_and_bounds() -> None:
             Settings(_env_file=None, **{field: value})
     assert Settings(_env_file=None, llm_max_retries=0).llm_max_retries == 0
     assert Settings(_env_file=None, llm_max_retries=10).llm_max_retries == 10
+
+
+# --- answer-stream guard ---------------------------------------------------
+
+
+def _guard_after_text(*, tags=None, metadata=None):
+    from uuid import uuid4
+
+    from app.ai.provider_resilience import AnswerStreamGuard
+
+    guard = AnswerStreamGuard()
+    run_id = uuid4()
+    guard.on_chat_model_start({}, [[]], run_id=run_id, tags=tags, metadata=metadata)
+    guard.on_stream_event(
+        {"event": "content-block-delta", "delta": {"type": "text-delta", "text": "Hel"}},
+        run_id=run_id,
+    )
+    return guard
+
+
+def test_answer_text_from_a_public_node_commits_the_guard():
+    guard = _guard_after_text(metadata={"langgraph_node": "chat_agent"})
+    assert guard.committed is True
+
+
+def test_unattributed_answer_text_commits_the_guard():
+    assert _guard_after_text().committed is True
+
+
+@pytest.mark.parametrize(
+    ("tags", "metadata"),
+    [
+        (["internal"], None),
+        (None, {"internal": True}),
+        (None, {"langgraph_node": "planning_actions"}),
+        (None, {"langgraph_node": "route"}),
+    ],
+    ids=["internal-tag", "internal-metadata", "private-node", "router-node"],
+)
+def test_text_that_can_never_be_published_leaves_retries_available(tags, metadata):
+    assert _guard_after_text(tags=tags, metadata=metadata).committed is False
+
+
+def test_reasoning_and_tool_fragments_do_not_commit_the_guard():
+    from uuid import uuid4
+
+    from app.ai.provider_resilience import AnswerStreamGuard
+
+    guard = AnswerStreamGuard()
+    run_id = uuid4()
+    guard.on_chat_model_start({}, [[]], run_id=run_id, metadata={"langgraph_node": "chat_agent"})
+    for event in (
+        {"event": "content-block-delta", "delta": {"type": "reasoning-delta", "reasoning": "x"}},
+        {"event": "content-block-start", "content": {"type": "tool_call_chunk", "args": "{"}},
+        {"event": "content-block-delta", "delta": {"type": "text-delta", "text": ""}},
+    ):
+        guard.on_stream_event(event, run_id=run_id)
+    assert guard.committed is False

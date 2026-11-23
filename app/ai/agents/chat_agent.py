@@ -13,6 +13,7 @@ from ...usage.types import UsageOperation
 from ..agent_config import build_gemini_generate_config
 from ..image_context import build_multimodal_content, normalize_image_attachment
 from ..prompts import CHAT_SYSTEM_PROMPT, build_chat_prompt
+from ..provider_resilience import is_provider_stream_interrupted
 from ..schemas import AgentMessage, AgentResponse, AgentType, MessageRole
 from ..utils import coerce_response_text
 from .base_agent import BaseAgent, has_tool_context
@@ -246,6 +247,8 @@ class ChatAgent(BaseAgent):
                         metadata,
                     )
                 except Exception as exc:
+                    if is_provider_stream_interrupted(exc):
+                        raise  # The answer already streamed; a fallback would replay it.
                     last_error = exc
                     attempted_providers.add(runtime_config.provider)
 
