@@ -46,7 +46,12 @@ data: [DONE]
 | `stream_incomplete` | Stream ended with no outcome (server dropped, or the turn was stopped). Read generation status and history. |
 | `stream_malformed` | The sidecar received a frame it could not parse. Show the error; refetch history. |
 | `stream_event_too_large` | One event exceeded 8 MiB and was not sent (`statusCode` 413). Show the error; refetch history. |
+| `provider_stream_interrupted` | The model provider failed after answer text had started (`statusCode` 503). The server does not restart the answer, because that would repeat text you already showed. Keep the partial text visible until history refetches, show the error, and offer Retry, which sends the question again as a new turn. The persisted message is the error, not the partial text. |
 | other | Domain error (for example the HITL codes in the main contract). |
+
+Before any answer text, the server retries transient provider failures and may switch to a
+configured fallback provider. A failure that ends the turn before text arrives uses the generic
+failure codes.
 
 ## 3. Progressive web answers (optional)
 

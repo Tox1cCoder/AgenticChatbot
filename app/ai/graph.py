@@ -63,6 +63,7 @@ from .image_generation import (
     use_media_delivery_service,
 )
 from .model_factory import ModelFactory
+from .provider_resilience import is_provider_stream_interrupted
 from .research_budget import reset_research_budget
 from .schemas import (
     AgentMessage,
@@ -138,6 +139,18 @@ def _stream_failure_event(exc: BaseException, *, operation: str):
     exception type leaves the process; the detail is logged.
     """
     logger.error("Workflow stream failed during %s", operation, exc_info=exc)
+    if is_provider_stream_interrupted(exc):
+        # Sanitized at construction; the status and code tell the client the
+        # answer can be retried.
+        return make_event(
+            "error",
+            sequence=0,
+            data={
+                "error": str(exc.detail),
+                "status_code": exc.status_code,
+                "error_code": exc.error_code,
+            },
+        )
     if isinstance(exc, WorkflowRoutingException):
         client_text = str(exc)
     else:

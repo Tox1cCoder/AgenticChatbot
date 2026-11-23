@@ -23,6 +23,7 @@ from langchain.agents.middleware import (
     ToolCallLimitMiddleware,
 )
 from langchain_core.messages import AIMessage, ToolMessage
+from langgraph.errors import GraphBubbleUp
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
@@ -32,6 +33,13 @@ from app.ai.hitl_config import (
     calls_requiring_approval,
     resolve_call_identity,
 )
+from app.ai.provider_resilience import (
+    AnswerStreamGuard,
+    call_with_retry,
+    is_retryable,
+    provider_stream_interrupted,
+)
+from app.ai.request_budget import ContextBudgetExceededError
 from app.ai.tool_context import tool_execution_context
 from app.ai.tool_execution import (
     build_rejected_tool_artifacts,
@@ -41,6 +49,8 @@ from app.ai.tool_execution import (
 )
 from app.ai.utils import apply_hitl_decisions, normalize_tool_call
 from app.ai.web_research.model_context import inject_latest_web_evidence
+from app.core.config import settings
+from app.core.exceptions.http import CustomHTTPException
 from app.core.runtime_modeling import ResolvedRuntimeModelConfig
 from app.services.tool_execution_receipt_service import (
     MutationExecutionScope,
@@ -87,6 +97,16 @@ def _stream_writer() -> Callable[[dict[str, Any]], None] | None:
         return get_stream_writer()
     except (RuntimeError, ImportError):  # pragma: no cover - outside a run
         return None
+
+
+def _is_control_flow(exc: BaseException) -> bool:
+    """Exceptions that steer the run or are already typed, not provider failures.
+
+    They are never retried and never relabelled as a broken provider stream.
+    Only an interrupt also skips recovery; a budget stop still reaches the
+    fallback, whose own preflight counts against the fallback's context window.
+    """
+    return isinstance(exc, (GraphBubbleUp, ContextBudgetExceededError, CustomHTTPException))
 
 
 def _provider_idempotency(tool_call: dict[str, Any], bound: dict[str, Any]) -> bool:
@@ -275,6 +295,7 @@ class RuntimeModelMiddleware(AgentMiddleware):
         self._user_id = user_id
         self._model_request = model_request
         self._compact_messages = compact_messages
+        self._max_retries = settings.llm_max_retries
         self._runtime_config: ResolvedRuntimeModelConfig | None = None
 
     @property
@@ -290,53 +311,88 @@ class RuntimeModelMiddleware(AgentMiddleware):
         return config
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        """Call the model, retrying and recovering only before answer text exists.
+
+        One guard covers every attempt in this call -- same-provider retries,
+        the compaction retry, and the fallback -- because each of them would
+        replay the answer from the start. Every attempt goes through
+        ``handler``, so the inner stack (preflight, usage recording, execution
+        accounting) runs once per provider attempt.
+        """
         config = self.resolve()
         model = self._model_factory.create_model_from_runtime(config)
         attempt = request.override(model=model)
+        guard = AnswerStreamGuard()
+        with guard.installed():
+            try:
+                return await self._call_with_retries(handler, attempt, guard)
+            except Exception as exc:
+                return await self._recover(request, handler, attempt, config, guard, exc)
+
+    async def _call_with_retries(self, handler: Any, request: Any, guard: AnswerStreamGuard):
+        def _retry_on(exc: BaseException) -> bool:
+            return not guard.committed and not _is_control_flow(exc) and is_retryable(exc)
 
         try:
-            return await handler(attempt)
+            return await call_with_retry(
+                lambda: handler(request),
+                max_retries=self._max_retries,
+                retry_on=_retry_on,
+            )
         except Exception as exc:
-            if self._compact_messages is not None and is_context_overflow_error(exc):
-                compacted = attempt.override(messages=self._compact_messages(attempt.messages))
-                return await handler(compacted)
+            if guard.committed and not _is_control_flow(exc):
+                raise provider_stream_interrupted() from exc
+            raise
 
-            fallback = getattr(config, "fallback_config", None)
-            if fallback is None or not (getattr(fallback, "api_key", "") or "").strip():
-                raise
+    async def _recover(
+        self,
+        request: Any,
+        handler: Any,
+        attempt: Any,
+        config: ResolvedRuntimeModelConfig,
+        guard: AnswerStreamGuard,
+        exc: Exception,
+    ) -> Any:
+        if guard.committed or isinstance(exc, GraphBubbleUp):
+            raise exc
+        if self._compact_messages is not None and is_context_overflow_error(exc):
+            compacted = attempt.override(messages=self._compact_messages(attempt.messages))
+            return await self._call_with_retries(handler, compacted, guard)
 
-            logger.warning(
-                "Specialist %s falling back from %s to %s after %s: %s",
-                self._agent_key,
-                config.provider,
-                fallback.provider,
-                type(exc).__name__,
-                exc,
-                exc_info=logger.isEnabledFor(logging.DEBUG),
-            )
-            fallback_config = ResolvedRuntimeModelConfig(
-                agent_key=config.agent_key,
-                provider=fallback.provider,
-                model=fallback.model,
-                temperature=fallback.temperature,
-                api_key=fallback.api_key,
-                key_source=fallback.key_source,
-                source="fallback",
-                warnings=list(config.warnings),
-                capabilities=dict(fallback.capabilities),
-                provider_fallback={
-                    "from": config.provider,
-                    "to": fallback.provider,
-                    "reason": "provider_error",
-                },
-                reasoning_effort=fallback.reasoning_effort,
-                context_window=(
-                    dict(fallback.context_window) if fallback.context_window else None
-                ),
-            )
-            self._runtime_config = fallback_config
-            fallback_model = self._model_factory.create_model_from_runtime(fallback_config)
-            return await handler(request.override(model=fallback_model))
+        fallback = getattr(config, "fallback_config", None)
+        if fallback is None or not (getattr(fallback, "api_key", "") or "").strip():
+            raise exc
+
+        logger.warning(
+            "Specialist %s falling back from %s to %s after %s: %s",
+            self._agent_key,
+            config.provider,
+            fallback.provider,
+            type(exc).__name__,
+            exc,
+            exc_info=logger.isEnabledFor(logging.DEBUG),
+        )
+        fallback_config = ResolvedRuntimeModelConfig(
+            agent_key=config.agent_key,
+            provider=fallback.provider,
+            model=fallback.model,
+            temperature=fallback.temperature,
+            api_key=fallback.api_key,
+            key_source=fallback.key_source,
+            source="fallback",
+            warnings=list(config.warnings),
+            capabilities=dict(fallback.capabilities),
+            provider_fallback={
+                "from": config.provider,
+                "to": fallback.provider,
+                "reason": "provider_error",
+            },
+            reasoning_effort=fallback.reasoning_effort,
+            context_window=(dict(fallback.context_window) if fallback.context_window else None),
+        )
+        self._runtime_config = fallback_config
+        fallback_model = self._model_factory.create_model_from_runtime(fallback_config)
+        return await self._call_with_retries(handler, request.override(model=fallback_model), guard)
 
 
 class UsageRecordingMiddleware(AgentMiddleware):

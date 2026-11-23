@@ -148,6 +148,26 @@ def _client_error_text(exc: Exception) -> str:
     return f"Response generation failed ({type(exc).__name__})."
 
 
+def _typed_stream_error(data: dict[str, Any]) -> CustomHTTPException | None:
+    """The typed error a workflow ``error`` event carries, if it carries one.
+
+    Only an event with both a status and a code is typed; an untyped error
+    keeps its established path (persisted as the answer).
+    """
+    status_code = data.get("status_code")
+    error_code = data.get("error_code")
+    if not (isinstance(status_code, int) and isinstance(error_code, str)):
+        return None
+    return CustomHTTPException(status_code, str(data.get("error") or UNKNOWN_ERROR), error_code)
+
+
+def _error_event_fields(exc: Exception) -> dict[str, Any]:
+    """Status and code a client can act on, when the failure is a typed one."""
+    if isinstance(exc, CustomHTTPException) and exc.error_code:
+        return {"status_code": exc.status_code, "error_code": exc.error_code}
+    return {}
+
+
 def _is_blank(value: Any) -> bool:
     return value in (None, "")
 
@@ -408,6 +428,10 @@ class _UserTurn:
     workflow_request: WorkflowExecutionRequest | None = None
     title_task: asyncio.Task | None = None
     bot_response: Any = None
+    #: A typed terminal error (with status and code) the workflow ended on.
+    #: Kept apart from ``bot_response`` so the turn settles as failed rather
+    #: than persisting the error text as a completed answer.
+    terminal_error: CustomHTTPException | None = None
     bot_message_persisted: bool = False
     #: A terminal path has taken the row over and settles it to completion
     #: itself; the cancellation cleanup must leave the row alone.
@@ -2241,6 +2265,12 @@ class MessageService(IMessageService):
             await self._astop_user_turn(turn)
             return
 
+        if turn.terminal_error is not None:
+            turn.cancel_title_task()
+            turn.row_settling = True
+            yield await await_to_completion(self._afail_user_turn(turn, turn.terminal_error))
+            return
+
         async for event in self._afinish_user_turn(turn, message_create_data):
             yield event
 
@@ -2260,6 +2290,8 @@ class MessageService(IMessageService):
         event = _service_event_from_ai_event(raw_event, sequence=turn.next_sequence())
         if await self._stop_requested_durably(turn, stop_watch, event.type):
             return None
+        if event.type == "error":
+            turn.terminal_error = _typed_stream_error(event.data)
         if event.type in ("complete", "error"):
             turn.bot_response = event.data.get("response")
             return None
@@ -2623,6 +2655,7 @@ class MessageService(IMessageService):
             data={
                 "error": error_text,
                 "message": error_message.model_dump(mode="json"),
+                **_error_event_fields(exc),
             },
         )
 
@@ -3314,6 +3347,7 @@ class MessageService(IMessageService):
         if event.type == "continuation_available":
             return await self._apause_resume(resume, event)
         error = event.data.get("error", UNKNOWN_ERROR)
+        typed = _typed_stream_error(event.data)
         return [
             await self._afail_resume(
                 resume,
@@ -3321,6 +3355,7 @@ class MessageService(IMessageService):
                 content=f"Error generating response: {error}",
                 source="stream_error",
                 message_id=resume.bot_message_id,
+                typed_error=typed,
             )
         ]
 
@@ -3534,6 +3569,7 @@ class MessageService(IMessageService):
         message_id: UUID | None,
         blocking: bool = False,
         announce_created_message: bool = False,
+        typed_error: CustomHTTPException | None = None,
     ) -> V3StreamEvent:
         """Fail the resume: release the claim, persist the error, fail the row.
 
@@ -3541,7 +3577,8 @@ class MessageService(IMessageService):
         await could be cancelled out from under the write (see
         :meth:`_create_bot_response_message`). ``announce_created_message``
         names the persisted error message in the event instead of the reserved
-        id, for the one caller that persists without one.
+        id, for the one caller that persists without one. ``typed_error``
+        replaces the generic resume status and code with the workflow's own.
         """
         self._release_resume_claim(resume, source)
         message_kwargs = {
@@ -3574,6 +3611,7 @@ class MessageService(IMessageService):
                 "message": error_message.model_dump(mode="json"),
                 "error_code": "INTERRUPT_FAILED",
                 "status_code": 500,
+                **(_error_event_fields(typed_error) if typed_error is not None else {}),
             },
         )
 

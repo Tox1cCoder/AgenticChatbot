@@ -975,9 +975,9 @@ async def test_stop_without_a_terminal_event_is_reported_as_incomplete():
     payloads, _ = await _collect_with_state(source)
 
     _assert_incomplete(payloads)
-    assert not any(
-        p != "[DONE]" and p["type"] == "data-generation" for p in payloads
-    ), "a transport outcome must not publish a lifecycle transition"
+    assert not any(p != "[DONE]" and p["type"] == "data-generation" for p in payloads), (
+        "a transport outcome must not publish a lifecycle transition"
+    )
 
 
 @pytest.mark.asyncio
@@ -1097,3 +1097,36 @@ async def test_cancellation_emits_no_frames_and_propagates():
     assert len(frames) == sent_before_cancel
     assert not any("[DONE]" in frame for frame in frames)
     assert cleaned.is_set()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_answer_keeps_partial_text_and_finishes_with_error():
+    async def source():
+        yield make_event("message_delta", sequence=1, data={"text": "Hel"})
+        yield make_event(
+            "error",
+            sequence=2,
+            data={
+                "error": "The provider connection was interrupted. Retry the answer.",
+                "status_code": 503,
+                "error_code": "provider_stream_interrupted",
+            },
+        )
+
+    payloads = await _collect_payloads(source)
+    wire = [p for p in payloads if p != "[DONE]"]
+    order = [p["type"] for p in wire]
+
+    assert [p["delta"] for p in wire if p["type"] == "text-delta"] == ["Hel"]
+    assert _stream_errors(payloads) == [
+        {
+            "type": "data-stream-error",
+            "data": {"statusCode": 503, "errorCode": "provider_stream_interrupted"},
+            "transient": True,
+        }
+    ]
+    assert _errors(payloads) == [
+        {"type": "error", "errorText": "The provider connection was interrupted. Retry the answer."}
+    ]
+    assert order.index("text-delta") < order.index("data-stream-error") < order.index("error")
+    assert _finish(payloads) == {"type": "finish", "finishReason": "error"}

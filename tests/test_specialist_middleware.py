@@ -27,6 +27,16 @@ from app.core.runtime_modeling import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _no_backoff(monkeypatch):
+    from app.ai import provider_resilience
+
+    async def _skip(_delay):
+        return None
+
+    monkeypatch.setattr(provider_resilience, "_sleep", _skip)
+
+
 def _runtime_config(provider="gemini", model="gemini-3-flash-preview", **overrides):
     payload = {
         "agent_key": "chat",
@@ -143,14 +153,16 @@ async def test_runtime_model_middleware_falls_back_after_a_provider_error(caplog
 
     async def handler(request):
         attempts.append(request.model.name)
-        if len(attempts) == 1:
+        if request.model.name.startswith("gemini"):
             raise ConnectionError("primary provider down")
         return AIMessage(content="recovered")
 
     result = await middleware.awrap_model_call(_model_request(), handler)
 
     assert result.content == "recovered"
-    assert attempts == ["gemini:gemini-3-flash-preview", "openai:gpt-5"]
+    # The primary exhausts its own retries (1 + llm_max_retries) before the
+    # fallback is tried.
+    assert attempts == ["gemini:gemini-3-flash-preview"] * 3 + ["openai:gpt-5"]
     assert "ConnectionError: primary provider down" in caplog.text
     assert middleware.runtime_config.capabilities == fallback_capabilities
     assert middleware.runtime_config.context_window == fallback_context
@@ -186,12 +198,9 @@ async def test_openai_failure_uses_gemini_fallback_metadata():
         user_id="user-1",
         model_request=None,
     )
-    calls = 0
 
     async def handler(request):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+        if request.model.name.startswith("openai"):
             raise ConnectionError("openai unavailable")
         return AIMessage(content="recovered")
 
@@ -264,6 +273,133 @@ async def test_usage_is_recorded_for_a_failed_provider_attempt():
         await middleware.awrap_model_call(_model_request(), handler)
 
     assert recorder.attempts == [("gemini", "gemini-3-flash-preview", "error")]
+
+
+def _fallback_config():
+    return _runtime_config(
+        fallback_config=RuntimeFallbackConfig(
+            provider="openai",
+            model="gpt-5",
+            temperature=1.0,
+            api_key="k2",
+            key_source="env",
+        )
+    )
+
+
+def _runtime_middleware(resolved=None, factory=None, compact_messages=None):
+    return RuntimeModelMiddleware(
+        runtime_model_resolver=FakeResolver(resolved or _fallback_config()),
+        model_factory=factory or FakeFactory(),
+        agent_key="chat",
+        user_id="user-1",
+        model_request=None,
+        compact_messages=compact_messages,
+    )
+
+
+async def test_usage_is_recorded_for_every_retried_provider_attempt():
+    recorder = SpyUsageRecorder()
+    runtime = _runtime_middleware(resolved=_runtime_config())
+    usage = UsageRecordingMiddleware(
+        usage_recorder=recorder,
+        agent_id="chat_agent",
+        runtime_config_provider=lambda: runtime.runtime_config,
+    )
+    calls = 0
+
+    async def provider(request):
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise ConnectionError("transient")
+        return AIMessage(content="ok")
+
+    result = await runtime.awrap_model_call(
+        _model_request(), lambda request: usage.awrap_model_call(request, provider)
+    )
+
+    assert result.content == "ok"
+    assert [outcome for *_, outcome in recorder.attempts] == ["error", "error", "success"]
+
+
+async def test_context_overflow_is_compacted_once_and_not_retried_as_transient():
+    compactions = 0
+
+    def compact(messages):
+        nonlocal compactions
+        compactions += 1
+        return messages[-1:]
+
+    seen: list[int] = []
+
+    async def handler(request):
+        seen.append(len(request.messages))
+        if len(seen) == 1:
+            raise RuntimeError("This model's maximum context length is 128000 tokens")
+        return AIMessage(content="ok")
+
+    request = _model_request(messages=[HumanMessage(content="old"), HumanMessage(content="new")])
+    result = await _runtime_middleware(compact_messages=compact).awrap_model_call(request, handler)
+
+    assert result.content == "ok"
+    assert compactions == 1
+    assert seen == [2, 1]
+
+
+async def test_a_permanent_error_skips_retries_and_goes_to_the_fallback():
+    import httpx
+    import openai
+
+    response = httpx.Response(401, request=httpx.Request("POST", "https://x.test"))
+    attempts: list[str] = []
+
+    async def handler(request):
+        attempts.append(request.model.name)
+        if request.model.name.startswith("gemini"):
+            raise openai.AuthenticationError("bad key", response=response, body=None)
+        return AIMessage(content="recovered")
+
+    result = await _runtime_middleware().awrap_model_call(_model_request(), handler)
+
+    assert result.content == "recovered"
+    assert attempts == ["gemini:gemini-3-flash-preview", "openai:gpt-5"]
+
+
+async def test_stop_triggers_neither_retry_nor_fallback():
+    import asyncio
+
+    factory = FakeFactory()
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await _runtime_middleware(factory=factory).awrap_model_call(_model_request(), handler)
+
+    assert calls == 1
+    assert factory.built == ["gemini:gemini-3-flash-preview"]
+
+
+async def test_an_interrupt_is_neither_retried_nor_recovered():
+    from langgraph.errors import GraphInterrupt
+
+    factory = FakeFactory()
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        raise GraphInterrupt(())
+
+    with pytest.raises(GraphInterrupt):
+        await _runtime_middleware(factory=factory).awrap_model_call(_model_request(), handler)
+
+    assert calls == 1
+    assert factory.built == ["gemini:gemini-3-flash-preview"]
 
 
 async def test_usage_recording_is_a_noop_without_a_recorder():

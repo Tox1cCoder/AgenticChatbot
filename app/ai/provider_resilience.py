@@ -10,17 +10,22 @@ once, never stacked on top of a transport-level retry.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import email.utils
 import math
 import random
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import Any, TypeVar
+from uuid import UUID
 
 import httpx
 import langchain_core.exceptions as _lc_exceptions
+from langchain_core.callbacks import BaseCallbackHandler, BaseCallbackManager
+from langchain_core.runnables.config import var_child_runnable_config
 
 from app.ai.context_overflow import is_context_overflow_error
+from app.core.exceptions.http import CustomHTTPException
 
 T = TypeVar("T")
 
@@ -249,3 +254,126 @@ async def call_with_retry(
             on_retry(attempt + 1, max_attempts, delay)
         await _sleep(delay)
     raise AssertionError("unreachable: the final attempt always returns or raises")
+
+
+# --- answer-stream guard -------------------------------------------------------
+
+PROVIDER_STREAM_INTERRUPTED = "provider_stream_interrupted"
+PROVIDER_STREAM_INTERRUPTED_TEXT = "The provider connection was interrupted. Retry the answer."
+
+
+def provider_stream_interrupted() -> CustomHTTPException:
+    """The sanitized, retryable terminal error for a stream that broke after text.
+
+    The provider's own message is not included: it can carry URLs or request
+    identifiers. Raise it ``from`` the provider error so the original is logged.
+    """
+    return CustomHTTPException(503, PROVIDER_STREAM_INTERRUPTED_TEXT, PROVIDER_STREAM_INTERRUPTED)
+
+
+def is_provider_stream_interrupted(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, CustomHTTPException)
+        and getattr(exc, "error_code", None) == PROVIDER_STREAM_INTERRUPTED
+    )
+
+
+def _is_internal(tags: Any, metadata: Any) -> bool:
+    if isinstance(tags, (list, tuple)) and "internal" in tags:
+        return True
+    return isinstance(metadata, Mapping) and metadata.get("internal") is True
+
+
+def _text_from_stream_event(event: Any) -> str:
+    """Answer-class text carried by one LangChain v3 protocol event."""
+    if not isinstance(event, Mapping):
+        return ""
+    kind = event.get("event")
+    if kind == "content-block-delta":
+        delta = event.get("delta")
+        if isinstance(delta, Mapping) and delta.get("type") == "text-delta":
+            return str(delta.get("text") or "")
+        return ""
+    if kind in ("content-block-start", "content-block-finish"):
+        block = event.get("content")
+        if isinstance(block, Mapping) and block.get("type") == "text":
+            return str(block.get("text") or "")
+    return ""
+
+
+def _text_from_chunk(token: Any, chunk: Any) -> str:
+    message = getattr(chunk, "message", None)
+    if message is not None:
+        text = getattr(message, "text", "")
+        return text if isinstance(text, str) else ""
+    return token if isinstance(token, str) else ""
+
+
+class AnswerStreamGuard(BaseCallbackHandler):
+    """Records, at the producer, whether a model call has emitted answer text.
+
+    Installed as an inherited callback around one logical model call (every
+    retry, compaction, and fallback attempt inside it). Once any non-internal
+    chat-model run under it emits non-empty text, replaying the call would show
+    the user a second answer, so ``committed`` turns true and stays true.
+    Reasoning, tool-call fragments, and empty chunks do not commit.
+
+    It runs inline (synchronously, in the producer's callback dispatch), so the
+    flag is set before the chunk can be scheduled to any consumer -- including
+    one that buffers text before publishing it.
+    """
+
+    run_inline = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.committed = False
+        self._active_runs: set[UUID] = set()
+
+    def on_chat_model_start(
+        self,
+        serialized: dict[str, Any],
+        messages: list[list[Any]],
+        *,
+        run_id: UUID,
+        tags: list[str] | None = None,
+        metadata: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if not _is_internal(tags, metadata):
+            self._active_runs.add(run_id)
+
+    def on_llm_new_token(self, token: str, *, chunk: Any = None, run_id: UUID, **kwargs: Any):
+        if run_id in self._active_runs and _text_from_chunk(token, chunk):
+            self.committed = True
+
+    def on_stream_event(self, event: Any, *, run_id: UUID, **kwargs: Any) -> None:
+        if run_id in self._active_runs and _text_from_stream_event(event):
+            self.committed = True
+
+    def on_llm_end(self, response: Any, *, run_id: UUID, **kwargs: Any) -> None:
+        self._active_runs.discard(run_id)
+
+    def on_llm_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
+        self._active_runs.discard(run_id)
+
+    @contextlib.contextmanager
+    def installed(self) -> Iterator[AnswerStreamGuard]:
+        """Attach this guard to every runnable started in the current context.
+
+        A model invoked without an explicit config inherits the child config
+        from LangChain's context variable, so extending that config's callbacks
+        reaches the provider call without changing what the caller passes.
+        """
+        parent = var_child_runnable_config.get() or {}
+        callbacks = parent.get("callbacks")
+        if isinstance(callbacks, BaseCallbackManager):
+            extended: Any = callbacks.copy()
+            extended.add_handler(self, inherit=True)
+        else:
+            extended = [*(callbacks or []), self]
+        token = var_child_runnable_config.set({**parent, "callbacks": extended})
+        try:
+            yield self
+        finally:
+            var_child_runnable_config.reset(token)
