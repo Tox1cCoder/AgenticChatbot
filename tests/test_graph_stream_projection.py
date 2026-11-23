@@ -503,3 +503,51 @@ def test_suppress_internal_stream_chunks_drops_internal_message_chunk():
     assert [(e.type, e.data) for e in passthrough_events] == [
         ("message_delta", {"text": "internal text"})
     ]
+
+
+# ----------------------------------------------------------------------
+# provider retry notices
+# ----------------------------------------------------------------------
+
+
+def _custom(data):
+    from app.services.event_streaming.langchain_v3 import V3ProtocolTranslator
+
+    raw = {"type": "event", "method": "custom", "params": {"namespace": [], "data": data}}
+    return list(V3ProtocolTranslator().translate(raw))
+
+
+def test_a_scheduled_retry_reaches_the_public_stream_with_allowlisted_fields():
+    events = _custom(
+        {
+            "type": "provider_retry",
+            "attempt": 2,
+            "max_attempts": 3,
+            "delay_seconds": 1.5,
+            "provider": "gemini",
+            "error": "503 from https://provider.example/v1?key=secret",
+        }
+    )
+    projector = _make_projector()
+    public = [
+        out for event in events for out in projector.map_event(event, StreamProjectionContext())
+    ]
+
+    assert [(event.type, event.data) for event in public] == [
+        ("provider_retry", {"attempt": 2, "max_attempts": 3, "delay_seconds": 1.5})
+    ]
+
+
+def test_a_malformed_retry_notice_is_dropped():
+    assert _custom({"type": "provider_retry", "attempt": "two", "max_attempts": 3}) == []
+
+
+def test_the_tuple_fallback_translates_retry_notices_too():
+    from app.services.event_streaming.langchain_v3 import _FALLBACK_TRANSLATOR
+
+    events = list(
+        _FALLBACK_TRANSLATOR._translate_custom(
+            {"type": "provider_retry", "attempt": 2, "max_attempts": 3, "delay_seconds": 0.5}, []
+        )
+    )
+    assert [(event.type, event.data["attempt"]) for event in events] == [("provider_retry", 2)]

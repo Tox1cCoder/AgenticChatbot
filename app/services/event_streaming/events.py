@@ -49,6 +49,9 @@ StreamEventType = Literal[
     "sources",
     "rich_items",
     "image_preview",
+    # A transient provider failure before any answer text; another attempt is
+    # scheduled after ``delay_seconds``. Status only, never answer content.
+    "provider_retry",
     "interrupt",
     # A turn that paused at its execution budget with a validated partial
     # answer. Deliberately not `interrupt`: that one means a human is being

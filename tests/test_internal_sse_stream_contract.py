@@ -182,3 +182,17 @@ def test_interrupted_answer_error_keeps_status_and_code():
     assert payload["status_code"] == 503
     assert payload["error_code"] == "provider_stream_interrupted"
     assert payload["message"]["id"] == "m-1"
+
+
+def test_provider_retry_maps_to_an_internal_status_event():
+    event = make_event(
+        "provider_retry",
+        sequence=5,
+        data={"attempt": 2, "max_attempts": 3, "delay_seconds": 1.5},
+    )
+    assert legacy_event_from_v3(event) == {
+        "type": "provider_retry",
+        "attempt": 2,
+        "max_attempts": 3,
+        "delay_seconds": 1.5,
+    }

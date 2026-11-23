@@ -95,8 +95,32 @@ def _stream_writer() -> Callable[[dict[str, Any]], None] | None:
         from langgraph.config import get_stream_writer
 
         return get_stream_writer()
-    except (RuntimeError, ImportError):  # pragma: no cover - outside a run
+    # Outside a run there is no config (RuntimeError), or only a callbacks-only
+    # child config with no ``configurable`` section (KeyError).
+    except (RuntimeError, ImportError, KeyError):
         return None
+
+
+def _publish_provider_retry(attempt: int, max_attempts: int, delay_seconds: float) -> None:
+    """Tell the client a retry is scheduled, so a wait does not look like a hang.
+
+    Only the counts and the delay are published; the provider's error stays in
+    the logs.
+    """
+    try:
+        writer = _stream_writer()
+        if writer is None:
+            return
+        writer(
+            {
+                "type": "provider_retry",
+                "attempt": attempt,
+                "max_attempts": max_attempts,
+                "delay_seconds": round(delay_seconds, 3),
+            }
+        )
+    except Exception as exc:  # noqa: BLE001 - a status notice never fails a turn
+        logger.debug("Dropped provider retry notice: %s", exc)
 
 
 def _is_control_flow(exc: BaseException) -> bool:
@@ -338,6 +362,7 @@ class RuntimeModelMiddleware(AgentMiddleware):
                 lambda: handler(request),
                 max_retries=self._max_retries,
                 retry_on=_retry_on,
+                on_retry=_publish_provider_retry,
             )
         except Exception as exc:
             if guard.committed and not _is_control_flow(exc):

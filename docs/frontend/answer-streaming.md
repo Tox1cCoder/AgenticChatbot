@@ -53,6 +53,18 @@ Before any answer text, the server retries transient provider failures and may s
 configured fallback provider. A failure that ends the turn before text arrives uses the generic
 failure codes.
 
+Each scheduled retry is announced with a transient part, so a wait does not look like a hang:
+
+```text
+data: {"type":"data-provider-retry","data":{"attempt":2,"maxAttempts":3,"delaySeconds":1.5},"transient":true}
+```
+
+`attempt` is the attempt about to start, `maxAttempts` counts the first attempt, and
+`delaySeconds` is the wait before it. Show it as a status line ("Retrying in 1.5s, attempt 2 of
+3") and replace it with the next one; it is never answer text. A fallback provider's retries
+count from 1 again. The internal SSE stream carries the same notice as
+`{"type":"provider_retry","attempt","max_attempts","delay_seconds"}`.
+
 ## 3. Progressive web answers (optional)
 
 Web answers can stream as a draft while sources are checked, then get replaced by the saved, cited

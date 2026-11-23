@@ -663,6 +663,20 @@ class AISDKV6StreamAdapter:
                 yield chunk
             return
 
+        if etype == "provider_retry":
+            yield _sse(
+                {
+                    "type": "data-provider-retry",
+                    "data": {
+                        "attempt": data.get("attempt"),
+                        "maxAttempts": data.get("max_attempts"),
+                        "delaySeconds": data.get("delay_seconds"),
+                    },
+                    "transient": True,
+                }
+            )
+            return
+
         if etype == "agent_selected":
             yield _sse(
                 {

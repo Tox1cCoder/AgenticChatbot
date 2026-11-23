@@ -829,3 +829,35 @@ def _stack(**overrides):
     }
     payload.update(overrides)
     return build_specialist_middleware(**payload)
+
+
+async def test_a_cancelled_backoff_announces_once_and_calls_no_further(monkeypatch):
+    import asyncio
+
+    from app.ai import provider_resilience
+
+    notices: list[dict] = []
+    sleeping = asyncio.Event()
+
+    async def _blocking_sleep(_delay):
+        sleeping.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(provider_resilience, "_sleep", _blocking_sleep)
+    monkeypatch.setattr("app.ai.workflow.middleware._stream_writer", lambda: notices.append)
+    calls = 0
+
+    async def handler(request):
+        nonlocal calls
+        calls += 1
+        raise ConnectionError("transient")
+
+    task = asyncio.create_task(_runtime_middleware().awrap_model_call(_model_request(), handler))
+    await asyncio.wait_for(sleeping.wait(), timeout=2.0)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert calls == 1
+    assert [notice["type"] for notice in notices] == ["provider_retry"]
+    assert notices[0]["attempt"] == 2

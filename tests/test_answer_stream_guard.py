@@ -272,3 +272,30 @@ async def test_fallback_failing_after_its_own_text_ends_the_turn():
     assert fallback.calls == 1
     assert _text(events) == "Reco"
     _assert_interrupted(events)
+
+
+def _retries(events: list) -> list[dict]:
+    return [dict(event.data) for event in events if event.type == "provider_retry"]
+
+
+async def test_a_scheduled_retry_is_announced_on_the_stream():
+    primary = ScriptedProvider(label="primary", scripts=[[_dropped()], ["Hello"]])
+    fallback = ScriptedProvider(label="fallback", scripts=[["Recovered"]])
+
+    events = await _run(_graph(primary, fallback))
+
+    assert _retries(events) == [
+        {"attempt": 2, "max_attempts": 3, "delay_seconds": pytest.approx(0.5, abs=0.13)}
+    ]
+    assert _text(events) == "Hello"
+
+
+async def test_retries_that_end_after_text_still_end_with_the_typed_error():
+    primary = ScriptedProvider(label="primary", scripts=[[_dropped()], ["Hel", _dropped()]])
+    fallback = ScriptedProvider(label="fallback", scripts=[["Recovered"]])
+
+    events = await _run(_graph(primary, fallback))
+
+    assert [notice["attempt"] for notice in _retries(events)] == [2]
+    assert fallback.calls == 0
+    _assert_interrupted(events)

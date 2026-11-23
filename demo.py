@@ -3172,7 +3172,7 @@ def _apply_continue_live_event(event_type: str, event: dict, renderer: Any) -> b
     return False
 
 
-def consume_continue_stream(events, renderer=None) -> dict[str, Any]:
+def consume_continue_stream(events, renderer=None, status=None) -> dict[str, Any]:
     """Fold a continued epoch's events into the state a rerun renders.
 
     Handles the same live vocabulary as the send path -- text, rich items,
@@ -3199,6 +3199,10 @@ def consume_continue_stream(events, renderer=None) -> dict[str, Any]:
         if event_type == "continuation_available":
             result["paused"] = True
         if _apply_continue_live_event(event_type, event, renderer):
+            continue
+        if event_type == "provider_retry":
+            if status is not None:
+                _update_stream_status(status, label=_provider_retry_status_label(event))
             continue
         if event_type == "token":
             accumulated += str(event.get("content") or "")
@@ -3279,7 +3283,7 @@ def _handle_continue(request_body: dict[str, Any], conversation_id: str) -> None
             message_key=f"continue::{conversation_id}",
         )
         outcome = consume_continue_stream(
-            make_streaming_request("/messages/continue", request_body), renderer
+            make_streaming_request("/messages/continue", request_body), renderer, status
         )
         if outcome["error"]:
             _update_stream_status(status, label="Continuation failed", state="error")
@@ -7219,6 +7223,16 @@ def _update_stream_status(
     status.update(label=label, state=state, expanded=True)
 
 
+def _provider_retry_status_label(event: dict[str, Any]) -> str:
+    """Status text for a scheduled provider retry, so the wait does not look stuck."""
+    delay = float(event.get("delay_seconds") or 0)
+    delay_text = f"{delay:g}s"
+    return (
+        f"Model provider busy. Retrying in {delay_text} "
+        f"(attempt {event.get('attempt')} of {event.get('max_attempts')})..."
+    )
+
+
 def _rebuild_stream_tool_index(trace_items: list[dict[str, Any]]) -> dict[str, int]:
     tool_index: dict[str, int] = {}
     for index, item in enumerate(trace_items):
@@ -11026,6 +11040,10 @@ def _submit_interrupt_decisions(thread_id, interrupt_id, action_requests, decisi
                 )
                 continue
 
+            if event_type == "provider_retry":
+                _update_stream_status(status, label=_provider_retry_status_label(event))
+                continue
+
             if event_type == "thinking":
                 content = event.get("content", "")
                 accumulated_thinking += content
@@ -11751,6 +11769,11 @@ def render_chat_view():
                             _update_stream_status(
                                 status,
                                 label=f"{display_name} is processing...",
+                            )
+
+                        elif event_type == "provider_retry":
+                            _update_stream_status(
+                                status, label=_provider_retry_status_label(event)
                             )
 
                         elif event_type == "thinking":
