@@ -156,7 +156,9 @@ class ModelFactory:
                 # nothing. `reasoning_effort` is the supported control and takes
                 # the same level names.
                 if "thinking_level" in runtime_kwargs and "thinking_budget" not in runtime_kwargs:
-                    runtime_kwargs.setdefault("reasoning_effort", runtime_kwargs["thinking_level"])
+                    runtime_kwargs.setdefault(
+                        "reasoning_effort", runtime_kwargs["thinking_level"]
+                    )
         elif provider == "openai":
             control = resolve_reasoning_control(
                 provider,

@@ -309,7 +309,6 @@ def _finish_reason(response: Any) -> str | None:
                 return str(value)
     return None
 
-
 #: Stop reasons that mean the provider failed to generate, rather than that it
 #: decided something. Only these are worth sending again.
 #:
@@ -957,10 +956,9 @@ class BaseAgent(ABC):
             f"Provider fallback applied: {from_provider} -> {fallback.provider} ({reason})."
         )
 
-        context_window = (
-            fallback.context_window
-            or resolve_model_context_window(fallback.provider, fallback.model).to_dict()
-        )
+        context_window = fallback.context_window or resolve_model_context_window(
+            fallback.provider, fallback.model
+        ).to_dict()
 
         return ResolvedRuntimeModelConfig(
             agent_key=self.agent_config_key,
@@ -1720,7 +1718,9 @@ class BaseAgent(ABC):
         # Convert and prepend conversation history (from database)
         history_messages_lc: list[BaseMessage] = []
         if conversation_history:
-            history_messages_lc = self._convert_history_to_langchain_messages(conversation_history)
+            history_messages_lc = self._convert_history_to_langchain_messages(
+                conversation_history
+            )
             langchain_messages.extend(history_messages_lc)
 
         langchain_messages.extend(messages)
@@ -1846,7 +1846,9 @@ class BaseAgent(ABC):
             fallback_runtime = self._provider_error_fallback(turn.runtime_config)
             if fallback_runtime is None:
                 raise
-            return await self._invoke_turn_on_fallback_provider(turn, fallback_runtime, call_model)
+            return await self._invoke_turn_on_fallback_provider(
+                turn, fallback_runtime, call_model
+            )
 
     async def _invoke_turn_with_overflow_retry(
         self,
@@ -1997,7 +1999,10 @@ class BaseAgent(ABC):
         token_breakdown.actual_total_tokens = actual_usage.get("total_tokens")
         token_breakdown.actual_reasoning_tokens = actual_usage.get("reasoning_tokens")
         logger.debug(
-            ("%s: Actual token usage - input=%s, output=%s, total=%s, reasoning=%s (estimated=%d)"),
+            (
+                "%s: Actual token usage - input=%s, output=%s, "
+                "total=%s, reasoning=%s (estimated=%d)"
+            ),
             self.agent_id,
             actual_usage["input_tokens"],
             actual_usage.get("output_tokens"),

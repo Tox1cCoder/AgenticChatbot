@@ -684,10 +684,9 @@ class RoutingService:
         self._metrics = metrics
         self._usage_recorder = usage_recorder
         self._timeout_seconds = float(getattr(settings, "routing_timeout_seconds", 15.0))
-        self._attempt_timeout_seconds = (
-            float(getattr(settings, "routing_attempt_timeout_seconds", 0.0) or 0.0)
-            or self._timeout_seconds
-        )
+        self._attempt_timeout_seconds = float(
+            getattr(settings, "routing_attempt_timeout_seconds", 0.0) or 0.0
+        ) or self._timeout_seconds
         self._max_attempts = int(getattr(settings, "routing_max_attempts", 2))
         self._max_retries = max(
             0, min(self._max_attempts - 1, int(getattr(settings, "llm_max_retries", 2)))
