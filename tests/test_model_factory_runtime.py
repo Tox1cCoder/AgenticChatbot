@@ -162,3 +162,130 @@ def test_gemini_runtime_reasoning_reaches_provider_constructor(monkeypatch):
     )
 
     assert captured["thinking_level"] == "high"
+
+
+# --- network timeouts reach the SDK request -------------------------------
+
+_OVERLOADED = {"error": {"code": 503, "message": "overloaded", "status": "UNAVAILABLE"}}
+
+
+def _recording_transport(requests: list[httpx.Request]) -> httpx.MockTransport:
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(503, json=_OVERLOADED)
+
+    return httpx.MockTransport(handle)
+
+
+@pytest.fixture
+def no_tracing(monkeypatch):
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
+
+
+async def test_openai_default_timeouts_reach_the_request_with_one_attempt(no_tracing):
+    import openai
+
+    requests: list[httpx.Request] = []
+    async with httpx.AsyncClient(transport=_recording_transport(requests)) as client:
+        model = ModelFactory.create_model_from_runtime(
+            _runtime(model="gpt-4o-mini", reasoning_effort="none"), http_async_client=client
+        )
+        with pytest.raises(openai.InternalServerError):
+            await model.ainvoke([HumanMessage(content="Hello")])
+
+    assert len(requests) == 1
+    assert requests[0].extensions["timeout"] == {
+        "connect": 5.0,
+        "read": 600.0,
+        "write": 600.0,
+        "pool": 600.0,
+    }
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [
+        (30, {"connect": 30.0, "read": 30.0, "write": 30.0, "pool": 30.0}),
+        (
+            httpx.Timeout(45.0, connect=2.0),
+            {"connect": 2.0, "read": 45.0, "write": 45.0, "pool": 45.0},
+        ),
+    ],
+)
+async def test_openai_caller_timeout_override_reaches_the_request(no_tracing, override, expected):
+    import openai
+
+    requests: list[httpx.Request] = []
+    async with httpx.AsyncClient(transport=_recording_transport(requests)) as client:
+        model = ModelFactory.create_model(
+            provider="openai",
+            model="gpt-4o-mini",
+            api_key="test-key",
+            timeout=override,
+            http_async_client=client,
+        )
+        with pytest.raises(openai.InternalServerError):
+            await model.ainvoke([HumanMessage(content="Hello")])
+
+    assert requests[0].extensions["timeout"] == expected
+
+
+def test_gemini_default_timeout_reaches_the_request_with_one_attempt(no_tracing):
+    requests: list[httpx.Request] = []
+    model = ModelFactory.create_model_from_runtime(
+        _runtime(provider="gemini", model="gemini-3-flash-preview"),
+        client_args={"transport": _recording_transport(requests)},
+    )
+    with pytest.raises(Exception, match="overloaded"):
+        model.invoke([HumanMessage(content="Hello")])
+
+    assert len(requests) == 1
+    # The adapter converts seconds to milliseconds; the SDK applies the value to
+    # every HTTPX phase and forwards it to the server in seconds.
+    assert requests[0].extensions["timeout"] == {
+        "connect": 600.0,
+        "read": 600.0,
+        "write": 600.0,
+        "pool": 600.0,
+    }
+    assert requests[0].headers["x-server-timeout"] == "600"
+
+
+def test_gemini_caller_timeout_override_reaches_the_request(no_tracing):
+    requests: list[httpx.Request] = []
+    model = ModelFactory.create_model(
+        provider="gemini",
+        model="gemini-3-flash-preview",
+        api_key="test-key",
+        timeout=42,
+        client_args={"transport": _recording_transport(requests)},
+    )
+    with pytest.raises(Exception, match="overloaded"):
+        model.invoke([HumanMessage(content="Hello")])
+
+    assert requests[0].extensions["timeout"]["read"] == 42.0
+    assert requests[0].headers["x-server-timeout"] == "42"
+
+
+async def test_legacy_gemini_factory_sends_the_default_timeout(monkeypatch, no_tracing):
+    from google.genai import types
+
+    from app.ai.agent_config import create_langchain_model
+
+    model = create_langchain_model("chat", api_key_override="test-key")
+    captured: dict = {}
+
+    async def generate_content(**kwargs):
+        captured.update(kwargs)
+        part = types.Part(text="hi")
+        content = types.Content(role="model", parts=[part])
+        candidate = types.Candidate(content=content, finish_reason="STOP")
+        return types.GenerateContentResponse(candidates=[candidate])
+
+    monkeypatch.setattr(model.client.aio.models, "generate_content", generate_content)
+    await model.ainvoke([HumanMessage(content="Hello")])
+
+    http_options = captured["config"].http_options
+    assert http_options.timeout == 600_000  # milliseconds on the SDK request
+    assert http_options.retry_options.attempts == 0  # SDK retries stay off

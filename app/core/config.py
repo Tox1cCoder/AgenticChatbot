@@ -405,10 +405,6 @@ class Settings(BaseSettings):
             "unless provider keys are already stored; set, it always wins."
         ),
     )
-    openai_request_timeout_seconds: int = Field(
-        default=60,
-        description="Timeout for OpenAI API requests in seconds",
-    )
     provider_retry_attempts: int = Field(
         default=3,
         description="Number of retry attempts for provider API calls before fallback",

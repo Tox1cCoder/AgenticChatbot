@@ -3,6 +3,7 @@
 import logging
 from typing import Any
 
+import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.tools import BaseTool
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -26,15 +27,21 @@ class ModelFactory:
         api_key: str,
         temperature: float = 1.0,
         thinking_config: dict[str, Any] | None = None,
-        timeout: int | None = None,
+        timeout: float | httpx.Timeout | None = None,
         **kwargs,
     ) -> BaseChatModel:
-        """Build a Gemini or OpenAI chat model."""
+        """Build a Gemini or OpenAI chat model.
+
+        ``timeout`` overrides the provider's default network timeout. OpenAI
+        takes seconds or an ``httpx.Timeout``; Gemini takes seconds.
+        """
         provider = provider.lower()
 
         if provider == "gemini":
+            if isinstance(timeout, httpx.Timeout):
+                raise ValueError("Gemini timeouts are numeric seconds, not httpx.Timeout")
             return ModelFactory._create_gemini_model(
-                model, api_key, temperature, thinking_config, **kwargs
+                model, api_key, temperature, thinking_config, timeout, **kwargs
             )
         if provider == "openai":
             return ModelFactory._create_openai_model(model, api_key, temperature, timeout, **kwargs)
@@ -46,12 +53,17 @@ class ModelFactory:
         api_key: str,
         temperature: float,
         thinking_config: dict[str, Any] | None = None,
+        timeout: float | None = None,
         **kwargs,
     ) -> ChatGoogleGenerativeAI:
         model_kwargs = {
             "model": model,
             "google_api_key": api_key,
             "temperature": temperature,
+            # Seconds; the adapter sends milliseconds and the SDK transport
+            # applies it to every phase of the request.
+            "timeout": settings.llm_request_timeout_seconds if timeout is None else timeout,
+            # app.ai.provider_resilience owns retries.
             "max_retries": 0,
         }
 
@@ -76,14 +88,22 @@ class ModelFactory:
         model: str,
         api_key: str,
         temperature: float,
-        timeout: int | None = None,
+        timeout: float | httpx.Timeout | None = None,
         **kwargs,
     ) -> ChatOpenAI:
+        if timeout is None:
+            # Read is the gap between bytes, so a long generation that keeps
+            # streaming is never cut off; connect fails fast on a dead host.
+            timeout = httpx.Timeout(
+                settings.llm_request_timeout_seconds,
+                connect=settings.llm_connect_timeout_seconds,
+            )
         model_kwargs = {
             "model": model,
             "openai_api_key": api_key,
             "temperature": temperature,
-            "timeout": timeout or settings.openai_request_timeout_seconds,
+            "timeout": timeout,
+            # app.ai.provider_resilience owns retries.
             "max_retries": 0,
         }
         model_kwargs.update(kwargs)
@@ -136,9 +156,7 @@ class ModelFactory:
                 # nothing. `reasoning_effort` is the supported control and takes
                 # the same level names.
                 if "thinking_level" in runtime_kwargs and "thinking_budget" not in runtime_kwargs:
-                    runtime_kwargs.setdefault(
-                        "reasoning_effort", runtime_kwargs["thinking_level"]
-                    )
+                    runtime_kwargs.setdefault("reasoning_effort", runtime_kwargs["thinking_level"])
         elif provider == "openai":
             control = resolve_reasoning_control(
                 provider,

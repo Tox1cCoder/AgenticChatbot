@@ -996,10 +996,7 @@ class BaseAgent(ABC):
         if user_key and user_key in _OPENAI_REASONING_SUMMARY_DISABLED_USERS:
             include_reasoning_summary = False
 
-        model_kwargs: dict[str, Any] = {
-            "timeout": settings.openai_request_timeout_seconds,
-            "streaming": True,
-        }
+        model_kwargs: dict[str, Any] = {"streaming": True}
 
         model_lower = runtime_config.model.lower()
         if not native_effort and include_reasoning_summary:
