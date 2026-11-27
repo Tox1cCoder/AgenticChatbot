@@ -288,6 +288,9 @@ class WebResearchSession:
         #: window moves on.
         self._candidate_targets: dict[tuple[str, str], ImageSearchTarget] = {}
         self._latest_image_targets: tuple[ImageSearchTarget, ...] = ()
+        #: The latest image search's ``include_domains``. A restriction bounds
+        #: the whole vision window, older retained candidates included.
+        self._image_domains: tuple[str, ...] = ()
         self._preferred_candidate_keys: set[tuple[str, str]] = set()
         #: Catalog keys that were attempted and did not yield a usable image.
         #: Session-scoped, not per-search: a candidate that cannot be fetched
@@ -687,12 +690,21 @@ class WebResearchSession:
         failure the model is told about.
         """
 
-        if request.visual_intent != "none":
+        allowed = tuple(
+            dict.fromkeys(host for host in map(bare_host, request.include_domains) if host)
+        )
+        visual = request.visual_intent != "none"
+        if visual:
             self._latest_image_targets = request.image_targets
             self._latest_image_query = request.image_query
             self._latest_image_objective = request.objective
+            self._image_domains = allowed
         populated = [(target, records) for target, records in cohorts if records]
         if not populated:
+            if visual:
+                # The previous search's candidates are not this search's
+                # results; left in place they would still rank as latest.
+                self._latest_candidate_slots.clear()
             return ()
         self._publish_active_image_sources = request.search_text
         targeted = bool(request.image_targets)
@@ -710,9 +722,6 @@ class WebResearchSession:
             for key, target in self._candidate_targets.items()
             if key in self._candidate_catalog
         }
-        allowed = tuple(
-            dict.fromkeys(host for host in map(bare_host, request.include_domains) if host)
-        )
 
         queues: list[tuple[ImageSearchTarget | None, tuple[ProviderImageCandidate, ...]]] = []
         for target, records in populated:
@@ -821,6 +830,9 @@ class WebResearchSession:
     ) -> list[tuple[tuple[str, str], ProviderImageCandidate]]:
         """Latest search first, in passes across its targets; then older images.
 
+        Under a domain-restricted latest search, only allowed-domain
+        candidates rank at all.
+
         Within one target, candidates are quality-ranked; pass ``n`` holds each
         target's ``n``-th best, in target order, so every target gets its first
         usable slot before any target gets a second. ``exclude`` drops keys
@@ -842,6 +854,10 @@ class WebResearchSession:
         older: list[tuple[tuple[str, str], ProviderImageCandidate]] = []
         for item in self._candidate_catalog.items():
             if item[0] in exclude:
+                continue
+            if self._image_domains and not _host_allowed(item[1], self._image_domains):
+                # A retained image from an earlier, wider search cannot answer
+                # a restricted one. It stays held, never active.
                 continue
             slot = self._latest_candidate_slots.get(item[0])
             if slot is None:

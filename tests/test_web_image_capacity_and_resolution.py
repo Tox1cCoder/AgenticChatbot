@@ -410,7 +410,9 @@ async def test_a_better_later_cohort_enters_a_full_window_and_evicts_the_weakest
     evicted_id = "I4"
     evicted_reference = before[evicted_id].reference_id
 
-    bundle = await _search(session, intent, query="the official subject", domains=("t1.gg",))
+    # Unrestricted: a restricted search shows only its own domain, so it would
+    # drop the older previews instead of rotating them.
+    bundle = await _search(session, intent, query="the official subject")
 
     assert (bundle.images[0].width, bundle.images[0].height) == (1920, 1080)
     # Retained candidates keep the IDs the model was already shown.
@@ -1187,7 +1189,8 @@ async def test_a_domain_restricted_follow_up_does_not_reuse_unrestricted_target_
     ]
     latest = [session._candidate_catalog[key] for key in session._latest_candidate_slots]
     assert {candidate.source_domain for candidate in latest} == {"official.test"}
-    assert _titles(restricted)[:2] == ["A-official", "B-official"]
+    # Nothing from the unrestricted batch fills a spare restricted slot.
+    assert _titles(restricted) == ["A-official", "B-official"]
 
 
 @pytest.mark.asyncio

@@ -23,6 +23,7 @@ from tests.test_web_image_capacity_and_resolution import (
     RecordingImageService,
     ScriptedImages,
     UnrelatedImages,
+    _candidate,
 )
 
 
@@ -562,4 +563,144 @@ async def test_a_blank_image_query_beside_targets_is_treated_as_absent(blank: st
     assert session.requests[0].image_query is None
     assert len(session.requests[0].image_targets) == 3
     assert "Omit" in create_web_search_tool().args_schema.model_fields["image_query"].description
+
+
+# -- a domain-restricted follow-up after an unrestricted image search --------
+
+_FAN_PAGES = tuple(
+    _candidate(f"fan-{rank}", width=1600, height=900, rank=rank, host="fan.test")
+    for rank in range(1, 5)
+)
+_OFFICIAL_PAGES = (_candidate("official-1", width=1000, height=700, host="official.test"),)
+
+
+def _image_session(*cohorts, text=None):
+    images = RecordingImageService()
+    service = WebResearchService(
+        resolver=ProviderResolver(
+            text=(text,) if text is not None else (), images=(ScriptedImages(*cohorts),)
+        ),
+        image_service=images,
+        now=lambda: datetime(2026, 9, 16, tzinfo=UTC),
+    )
+    scope = ResearchScope(
+        conversation_id=str(uuid4()), user_id=str(uuid4()), logical_turn_id=str(uuid4())
+    )
+    return service.new_session(scope, ResearchBudget(), mode="quick"), images
+
+
+def _image_search(query: str, *domains: str) -> dict:
+    return {
+        "query": query,
+        "objective": "show the subject",
+        "search_text": False,
+        "image_query": query,
+        "include_domains": list(domains),
+    }
+
+
+def _active_preview_ids(session) -> list[str]:
+    return [
+        block["text"].split(";")[0].removeprefix("Image candidate ")
+        for block in session.model_evidence_blocks()
+        if block["type"] == "text" and block["text"].startswith("Image candidate ")
+    ]
+
+
+def _image_domains(session) -> set[str]:
+    return {prepared.record.source_domain for prepared in session.prepared_images.values()}
+
+
+@pytest.mark.asyncio
+async def test_a_restricted_follow_up_previews_only_images_from_the_named_domain() -> None:
+    session, _images = _image_session(_FAN_PAGES, _OFFICIAL_PAGES)
+
+    with tool_execution_context(web_research_session=session):
+        tool = create_web_search_tool()
+        await tool.ainvoke(_image_search("Leon Kennedy portrait"))
+        assert _active_preview_ids(session) == ["I1", "I2", "I3", "I4"]
+
+        restricted = json.loads(
+            await tool.ainvoke(_image_search("Leon Kennedy official art", "official.test"))
+        )
+
+    assert restricted["image_candidate_count"] == 1
+    assert _image_domains(session) == {"official.test"}
+    assert _active_preview_ids(session) == ["I5"]
+    # The earlier inspection still holds, under the IDs the model was shown.
+    assert [session.known_image(f"I{n}").record.source_domain for n in range(1, 5)] == [
+        "fan.test"
+    ] * 4
+
+
+@pytest.mark.asyncio
+async def test_a_restricted_follow_up_with_no_eligible_image_offers_no_older_preview() -> None:
+    session, images = _image_session(_FAN_PAGES, ())
+
+    with tool_execution_context(web_research_session=session):
+        tool = create_web_search_tool()
+        await tool.ainvoke(_image_search("Leon Kennedy portrait"))
+        uninspected = [session.known_image(f"I{n}").reference_id for n in range(1, 5)]
+
+        restricted = json.loads(
+            await tool.ainvoke(_image_search("Leon Kennedy official art", "official.test"))
+        )
+
+    assert restricted["image_candidate_count"] == 0
+    assert session.prepared_images == {}
+    assert _active_preview_ids(session) == []
+    # Never shown to the model, so nothing can place them: released now.
+    assert images.released == uninspected
+    assert session.known_image("I1") is None
+
+
+@pytest.mark.asyncio
+async def test_older_inspected_off_domain_images_stay_held_but_are_not_restricted_previews():
+    session, images = _image_session(_FAN_PAGES, ())
+
+    with tool_execution_context(web_research_session=session):
+        tool = create_web_search_tool()
+        await tool.ainvoke(_image_search("Leon Kennedy portrait"))
+        session.model_evidence_blocks()
+        await tool.ainvoke(_image_search("Leon Kennedy official art", "official.test"))
+
+    blocks = session.model_evidence_blocks()
+    assert _active_preview_ids(session) == []
+    assert not any(block["type"] == "image_url" for block in blocks)
+    retained = [block["text"] for block in blocks if block["type"] == "text"]
+    assert [text.split(";")[0] for text in retained] == [
+        f"Previously inspected image I{n}" for n in range(1, 5)
+    ]
+    assert images.released == []
+
+
+@pytest.mark.asyncio
+async def test_selection_after_a_restricted_follow_up_publishes_the_named_domain_image() -> None:
+    text = _SequenceText(("https://wiki.test/leon",), ("https://official.test/leon-profile",))
+    session, images = _image_session(_FAN_PAGES, _OFFICIAL_PAGES, text=text)
+
+    with tool_execution_context(web_research_session=session):
+        tool = create_web_search_tool()
+        await tool.ainvoke({**_image_search("Leon Kennedy portrait"), "search_text": True})
+        await tool.ainvoke(
+            {**_image_search("Leon Kennedy official art", "official.test"), "search_text": True}
+        )
+    # The uninspected fan images left with the restricted search.
+    assert len(images.released) == 4
+
+    session.model_evidence_blocks()
+    official = session.known_image("I5")
+    resolved = GroundingParser(session).resolve("Leon in his official art. [[image:I5]]")
+
+    assert resolved.selected_image_ids == ("I5",)
+    assert resolved.rich_items[0]["payload"]["source_url"] == "https://official.test/official-1"
+    published = {str(source.url) for source in session.published_sources(resolved.source_ids)}
+    assert not any("fan.test" in url for url in published)
+
+    closeout = await session.finish(resolved.selected_image_ids)
+
+    assert closeout.selected_candidate_ids == ("I5",)
+    assert official.reference_id not in images.released
+    # Nothing else is held, so closeout has nothing more to release.
+    assert len(images.released) == 4
 
