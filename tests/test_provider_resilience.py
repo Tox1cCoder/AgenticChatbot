@@ -106,7 +106,8 @@ async def _gemini_in_stream_error(code: int) -> BaseException:
     """The error the adapter raises when an error arrives inside a 200 stream.
 
     google-genai attaches an ``HttpResponse`` whose ``status_code`` is fixed at
-    200; the real status is only on the exception's ``code``.
+    200; the real status is only on the exception's ``code``. Adapters from
+    4.4 classify the stream; the frozen 4.3.1 lets the SDK error through raw.
     """
     from google.genai._api_client import HttpResponse
 
@@ -117,8 +118,10 @@ async def _gemini_in_stream_error(code: int) -> BaseException:
         )
         yield None
 
+    classified = getattr(gemini_chat_models, "_aclassified_stream", None)
+    stream = classified(_stream(), {"model": "gemini-x"}) if classified else _stream()
     try:
-        async for _ in gemini_chat_models._aclassified_stream(_stream(), {"model": "gemini-x"}):
+        async for _ in stream:
             pass
     except Exception as exc:  # noqa: BLE001 - capturing the adapter's own raise
         return exc
@@ -220,6 +223,10 @@ def test_cyclic_exception_chain_terminates() -> None:
     assert is_retryable(first) is False
 
 
+@pytest.mark.skipif(
+    not hasattr(lc_exceptions, "ModelRateLimitError"),
+    reason="langchain-core before 1.6 has no ModelError classification to apply",
+)
 def test_langchain_classification_applies_without_http_metadata() -> None:
     assert is_retryable(lc_exceptions.ModelRateLimitError("slow down")) is True
     assert is_retryable(lc_exceptions.ModelAuthenticationError("bad key")) is False
@@ -228,7 +235,8 @@ def test_langchain_classification_applies_without_http_metadata() -> None:
 def test_classification_works_on_langchain_core_without_model_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delattr(lc_exceptions, "ModelError")
+    # Absent already on the frozen langchain-core 1.5.0; removed here on newer ones.
+    monkeypatch.delattr(lc_exceptions, "ModelError", raising=False)
     monkeypatch.delattr(lc_exceptions, "ContextOverflowError")
     assert is_retryable(_openai_error(503)) is True
     assert is_retryable(_openai_error(401)) is False
