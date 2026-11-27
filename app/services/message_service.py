@@ -3885,7 +3885,7 @@ class MessageService(IMessageService):
                 sequence=_next_sequence(),
                 conversation_id=str(conversation_id),
                 message_id=str(bot_message_id),
-                data={"error": _client_error_text(exc)},
+                data={"error": _client_error_text(exc), **_error_event_fields(exc)},
             )
             return
 
