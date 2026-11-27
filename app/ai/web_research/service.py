@@ -701,9 +701,11 @@ class WebResearchSession:
             self._image_domains = allowed
         populated = [(target, records) for target, records in cohorts if records]
         if not populated:
-            if visual:
-                # The previous search's candidates are not this search's
-                # results; left in place they would still rank as latest.
+            if visual and allowed:
+                # A restricted search that found nothing: the previous search's
+                # candidates are not its results, and left in place they would
+                # still rank as latest. An unrestricted empty search keeps them,
+                # so a batch window keeps its per-target order.
                 self._latest_candidate_slots.clear()
             return ()
         self._publish_active_image_sources = request.search_text

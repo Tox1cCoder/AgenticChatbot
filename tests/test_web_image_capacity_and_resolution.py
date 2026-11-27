@@ -1194,6 +1194,38 @@ async def test_a_domain_restricted_follow_up_does_not_reuse_unrestricted_target_
 
 
 @pytest.mark.asyncio
+async def test_an_unrestricted_empty_image_search_keeps_the_batch_window() -> None:
+    """Only a restriction retires the previous search's slots.
+
+    Ranked as older, the batch would lose its per-target order: A's larger
+    extras would push B-F out of the window and cost fresh downloads.
+    """
+
+    cohorts = _six_subject_cohorts()
+    cohorts.update(
+        {subject: (_subject_candidate(subject, 0, width=600, height=400),) for subject in "BCDEF"}
+    )
+    images = RecordingImageService()
+    session, _provider = _batch_session(cohorts, image_service=images)
+    batch = await session.search(_batch_request(*SUBJECTS))
+    fetched = len(images.fetched)
+
+    empty = await session.search(
+        ResearchRequest(
+            query="an unrelated subject",
+            objective="show it",
+            mode="quick",
+            visual_intent="figure",
+            image_query="nothing matches this",
+        )
+    )
+
+    assert _titles(empty) == _titles(batch)
+    assert len(images.fetched) == fetched
+    assert images.released == []
+
+
+@pytest.mark.asyncio
 async def test_a_different_locale_searches_the_targets_again() -> None:
     session, images = _batch_session(_mixed_host_cohorts(), images_class=DomainFilteringTargets)
     await session.search(_batch_request("A", "B"))
