@@ -36,14 +36,16 @@ If a command reports missing Python packages, relay the install command it print
 Any step can run alone — the user may only want one of them.
 
 ## Step A — Attendance (read-only)
-Current time-checking page: [VT Check Attendance](https://cffe-120-72-106-114.ngrok-free.app/admin/attendance).
+Current attendance server: [VT Check Attendance](http://192.168.2.50:3333/). The attendance page is at `/admin/attendance` after sign-in.
 
 ```json
-{"argv": ["scripts/attendance.py", "--base-url", "https://cffe-120-72-106-114.ngrok-free.app"], "cwd": "skill"}
+{"argv": ["scripts/attendance.py", "--base-url", "http://192.168.2.50:3333"], "cwd": "skill"}
 ```
 Extra argv: `"--from", "2026-09-21", "--to", "2026-10-20"` (only when the user asks for another period), `"--employee", "VT0123"` (someone else; no application comparison).
 
-The panel is behind an **ngrok tunnel whose URL changes**; use the URL above unless the user supplies a newer one. The command remembers the last one that worked. If it reports the tunnel offline or unreachable, ask the user for the current URL and re-run with `--base-url` (a pasted `.../login` or `.../admin/attendance` URL is fine). The Mã NV is read from take100 automatically — do not ask for it unless the command says so.
+Use the server URL above unless the user supplies a newer one. This is a **local network address**; the machine running the command must be able to reach `192.168.2.50:3333` through the same network or a configured VPN. Keep the `http://` scheme and port `3333`. Pass the origin as `--base-url`; a pasted `.../login` or `.../admin/attendance` URL is also accepted and reduced to its origin.
+
+URL precedence: `--base-url` → `ATTENDANCE_BASE_URL` → the last successfully authenticated URL in `~/.cache/attendance/session.json`. The explicit URL above overrides a stale environment value or cached ngrok address. Cookies from a different server are not reused; the command signs in again and remembers the new URL after a successful login. If the server is unreachable, check network/VPN access and whether the server is running; if its address changed, ask for the current URL and re-run with `--base-url`. The Mã NV is read from take100 automatically — do not ask for it unless the command says so.
 
 Output: `days`, `missing_workdays`, `suggested_applications`, `totals`, `warnings`. Per day:
 | Field | Meaning |
@@ -94,8 +96,8 @@ Only when the user asks. Submitted applications usually cannot be deleted; the s
 
 ## Step C — Timesheets
 ### Default content
-- **Morning warm-up** (5 min): `"Tập thể dục, báo cáo buổi sáng"`, project=**K202201**, work_item_id=**122**. **TUESDAY: 25 min** with `"Tập thể dục, báo cáo buổi sáng, Trực nhật vệ sinh"`.
-- The warm-up starts at `time_in` (08:00, or the late start such as 08:51) and keeps its duration.
+- **Morning warm-up** runs from **08:00 to 08:05** only. Add `"Tập thể dục, báo cáo buổi sáng"` (project=**K202201**, work_item_id=**122**) when the working window covers the full slot. Use the effective `time_in`, including any late-start override. If `time_in` is after 08:00, omit the warm-up and start the first applicable activity at `time_in`.
+- **Tuesday cleaning** is a separate 20-minute entry, `"Trực nhật vệ sinh"` (project=**K202201**, work_item_id=**122**). Start it at 08:05 or the effective `time_in`, whichever is later.
 - Main tasks: project=**F131**, `work_item_id` by the work described: 125 Requirement analysis | 126 Database design | 127 UI Design | 128 Logic Handle | 129 Geological data Input and Check.
 - **K202201** (管理・その他): 122=その他, 121=会議参加, 120=面談, 119=活動管理, 118=法務業務, 117=総務業務, 116=経理業務.
 
@@ -109,14 +111,13 @@ Returns `timesheets` (date, status, `id`, `no`) and `weekdays_without_timesheet`
 ```json
 {"argv": ["scripts/take100.py", "--action", "check-day", "--date", "2026-10-16"], "cwd": "skill"}
 ```
-`recommended_time_in` / `recommended_time_out` come from the filed late/early/OT applications; `is_all_day_leave: true` → do not file; `ot_reason` is a good start for the OT entry's `work_content`; `data_available: false` → outside both periods, ask for times. Always surface `warnings`. An application saved only as a draft may not be visible here — if the window looks wrong, check `list-applications` and pass `--time-in`/`--time-out`.
+`recommended_time_in` / `recommended_time_out` come from the filed late/early/OT applications; `is_all_day_leave: true` → do not file; `ot_reason` is a good start for the OT entry's `work_content`; `data_available: false` → outside both periods, ask for times. Always surface `warnings`. An application saved only as a draft may not be visible here. If the recommendation misses a confirmed late arrival, use the confirmed start for the entries and pass it as `--time-in` for a single day or `time_in` in the `save-many` day object. For other discrepancies, check `list-applications` and override the window as needed.
 
 ### Entries
-Each entry: `from`, `to`, `project_id`, `work_item_id`, `work_content`. Entries must **tile the window** `recommended_time_in` → `recommended_time_out` exactly: no overlaps, no gaps except 12:00–13:00. Late until 08:51, OT to 18:00:
+Each entry: `from`, `to`, `project_id`, `work_item_id`, `work_content`. Entries must **tile the effective window** `time_in` → `time_out` exactly: no overlaps, no gaps except 12:00–13:00. Example for a Wednesday with late leave until 08:09 and OT until 18:00:
 ```json
 [
-  {"from": "08:51", "to": "08:56", "project_id": "K202201", "work_item_id": 122, "work_content": "Tập thể dục, báo cáo buổi sáng"},
-  {"from": "08:56", "to": "12:00", "project_id": "F131", "work_item_id": 128, "work_content": "Task A"},
+  {"from": "08:09", "to": "12:00", "project_id": "F131", "work_item_id": 128, "work_content": "Task A"},
   {"from": "13:00", "to": "18:00", "project_id": "F131", "work_item_id": 128, "work_content": "Task B"}
 ]
 ```
@@ -151,7 +152,7 @@ Say what was detected and done, one line per day/application with its number: *"
 Every command prints `{"success": false, "error": ...}` and exits 1 on failure; `problems`/`on_file` mean nothing was sent.
 | Error | Action |
 |---|---|
-| Attendance tunnel offline / unreachable | Ask for the current ngrok URL, re-run with `--base-url` |
+| Attendance server unreachable | Check access to the local network/VPN and whether the server is running; if its address changed, ask for the current attendance URL and re-run with `--base-url` |
 | Login failed | Tell the user which bindings (TAKE100_* or ATTENDANCE_*) are wrong; don't retry in a loop |
 | Missing credentials | Ask the user to set them in this skill's secret settings, or as environment variables (`README.md`) |
 | Missing Python packages | Relay the printed `pip install` command; do not install anything yourself unless the user asks |

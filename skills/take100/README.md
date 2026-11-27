@@ -39,9 +39,22 @@ The values never go into the skill folder. To log out, delete `~/.cache/take100/
 `~/.cache/attendance/`.
 
 ## 4. Attendance panel address
-The panel sits behind an ngrok tunnel whose URL changes. The first run needs it: give
-the agent the current URL (it passes `--base-url`), or set `ATTENDANCE_BASE_URL`. The
-last URL that worked is remembered.
+The current server is `http://192.168.2.50:3333/`; after signing in, the attendance
+page is at `/admin/attendance`. The machine running the skill must have access to
+that local network, either directly or through a configured VPN.
+
+`SKILL.md` passes the current origin explicitly:
+
+```
+python scripts/attendance.py --base-url http://192.168.2.50:3333
+```
+
+URL precedence is `--base-url`, then `ATTENDANCE_BASE_URL`, then the URL cached in
+`~/.cache/attendance/session.json`. Keep the `http://` scheme and port `3333`.
+Pasted `/login` or `/admin/attendance` paths are stripped automatically. When moving
+from the old ngrok server, the client signs in again instead of reusing its cookies;
+the new URL is cached after successful authentication. If the address changes again,
+update the command in `SKILL.md` or give the agent the new URL.
 
 ## 5. Adjust to your own work
 `SKILL.md` carries the company rules (shift, payroll period, late/OT conventions) and

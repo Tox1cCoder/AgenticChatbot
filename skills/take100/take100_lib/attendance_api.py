@@ -5,7 +5,7 @@ Reads real check-in / check-out punches over HTTP instead of driving a browser, 
 compares them with the late / early-leave / overtime applications filed on
 take100dot.com, so late arrivals and unclaimed overtime surface per day.
 
-The panel is a Next.js app behind an ngrok tunnel. It authenticates with a NextAuth
+The panel is a Next.js app on a local server or tunnel. It authenticates with a NextAuth
 credentials provider (identifier = email or Mã NV) and serves
 ``GET /api/attendance?fromDate=&toDate=&maNhanVien=`` as ``{"data": [...]}``.
 
@@ -13,7 +13,7 @@ Usage, from the skill folder:
     python scripts/attendance.py
     python scripts/attendance.py --from 2026-09-21 --to 2026-10-12
     python scripts/attendance.py --employee VT0123
-    python scripts/attendance.py --base-url https://xxxx.ngrok-free.app
+    python scripts/attendance.py --base-url http://192.168.2.50:3333
 """
 
 import argparse
@@ -45,7 +45,7 @@ NGROK_HEADERS = {"ngrok-skip-browser-warning": "1"}
 
 
 class AttendanceUnavailableError(RuntimeError):
-    """The tunnel is offline or the panel did not answer like the attendance app."""
+    """The server is unreachable or the panel did not answer like the attendance app."""
 
 
 class AttendanceLoginError(RuntimeError):
@@ -53,7 +53,7 @@ class AttendanceLoginError(RuntimeError):
 
 
 def normalize_base_url(url: str) -> str:
-    """Reduce a pasted URL such as 'https://x.ngrok-free.app/login' to its origin."""
+    """Reduce a pasted login/attendance URL to its HTTP(S) origin, preserving its port."""
     parsed = urllib.parse.urlparse(url.strip())
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError(f"Not an http(s) URL: {url!r}")
@@ -71,7 +71,7 @@ def payroll_cycle(today: date) -> tuple[date, date]:
 
 
 def read_cached_base_url(session_cache_path: str | os.PathLike[str]) -> str | None:
-    """The tunnel URL that last worked, so a new URL only has to be given once."""
+    """The last authenticated server URL, so a new URL only has to be given once."""
     with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError):
         data = json.loads(Path(session_cache_path).read_text(encoding="utf-8"))
         return data.get("base_url") or None
@@ -97,7 +97,7 @@ class AttendanceClient:
         self._load_session_cache()
 
     def _load_session_cache(self) -> None:
-        """Restore cookies only if they were issued to the same tunnel and account."""
+        """Restore cookies only if they were issued to the same origin and account."""
         with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
             data = json.loads(self.session_cache_path.read_text(encoding="utf-8"))
             if data.get("base_url") != self.base_url or data.get("username") != self.username:
@@ -130,8 +130,8 @@ class AttendanceClient:
         if error_code or "ERR_NGROK" in response.text[:5000]:
             raise AttendanceUnavailableError(
                 f"The attendance tunnel {self.base_url} is offline "
-                f"({error_code or 'ngrok error page'}). Ask the user for the current ngrok "
-                f"URL and pass it with --base-url."
+                f"({error_code or 'ngrok error page'}). Ask the user for the current "
+                f"attendance panel URL and pass it with --base-url."
             )
 
     def _get(self, path: str, **kwargs) -> requests.Response:
@@ -154,8 +154,8 @@ class AttendanceClient:
                 "json": "true",
             },
             timeout=REQUEST_TIMEOUT,
-            # NextAuth answers with a redirect to its configured NEXTAUTH_URL, which
-            # points at an older tunnel; the session cookie is all that matters.
+            # NextAuth may redirect to a configured NEXTAUTH_URL on an older host;
+            # verify the session on the requested origin instead of following it.
             allow_redirects=False,
         )
         self._check_tunnel(response)
@@ -471,15 +471,15 @@ def main():
               "take100 skill's secret settings or as environment variables.")
 
     session_cache_path = os.getenv("ATTENDANCE_SESSION_CACHE_PATH") or DEFAULT_SESSION_CACHE_PATH
-    # The panel's address is an ngrok tunnel that changes; it is never baked in here.
+    # The address may be a local server or tunnel; keep it configurable.
     base_url = (
         args.base_url
         or os.getenv("ATTENDANCE_BASE_URL")
         or read_cached_base_url(session_cache_path)
     )
     if not base_url:
-        _fail("The attendance panel URL is unknown. Ask the user for the current ngrok URL "
-              "and pass it with --base-url.")
+        _fail("The attendance panel URL is unknown. Ask the user for the current "
+              "attendance panel URL and pass it with --base-url.")
 
     try:
         date_from, date_to = _resolve_range(args)
@@ -504,5 +504,6 @@ def main():
         _fail(f"HTTP {exc.response.status_code}", details=exc.response.text[:500],
               base_url=base_url)
     except requests.RequestException as exc:
-        _fail(f"Could not reach {base_url}: {exc}. If the tunnel moved, ask the user for "
-              f"the current ngrok URL and pass --base-url.", base_url=base_url)
+        _fail(f"Could not reach {base_url}: {exc}. Check access to the server's network "
+              f"or VPN and whether the server is running. If its address changed, ask "
+              f"for the current attendance panel URL and pass --base-url.", base_url=base_url)
