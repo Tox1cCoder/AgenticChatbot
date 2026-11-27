@@ -217,7 +217,7 @@ provider or model id containing a dot cannot break a scrape.
 
 | Signal | Metric | What a spike means |
 |---|---|---|
-| Router failures | `routing.failed.*` by code | `routing_provider_unavailable` = credentials or adapter; `routing_invalid_output` = the model stopped honouring the schema; `routing_timeout` = provider latency past 8s |
+| Router failures | `routing.failed.*` by code | `routing_provider_unavailable` = credentials or adapter; `routing_invalid_output` = the model stopped honouring the schema; `routing_timeout` = the router used its whole `routing_timeout_seconds` budget (default 15 s, each attempt capped at 6 s); with an eligible Chat the turn degrades to Chat instead of failing |
 | Router latency | `latencies_ms` p95 (a list on the recorder's `export()`, not a counter) | Routing is on the pre-first-token path; regression here is felt as a slow start |
 | Schema retries | `routing.attempts.2` share | Rising = the model needs a second call routinely; the bound is 2, so the next step is failure |
 | Schema rejects | `routing.schema.invalid` vs `routing.schema.ok` | The structured-output contract is being violated outright |

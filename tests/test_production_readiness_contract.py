@@ -226,6 +226,29 @@ def test_model_env_example_matches_runtime_defaults() -> None:
         assert example_values.get(env_name) == Settings.model_fields[setting_name].default
 
 
+def test_provider_resilience_settings_are_documented_and_retired_ones_are_gone() -> None:
+    example_values = _env_example_values()
+
+    for setting_name in (
+        "llm_request_timeout_seconds",
+        "llm_connect_timeout_seconds",
+        "llm_max_retries",
+        "routing_timeout_seconds",
+        "routing_attempt_timeout_seconds",
+        "routing_max_attempts",
+    ):
+        expected = _env_default(Settings.model_fields[setting_name].default)
+        assert example_values.get(setting_name.upper()) == expected, setting_name
+    # Read by nothing since the shared retry policy replaced them.
+    for retired in (
+        "OPENAI_REQUEST_TIMEOUT_SECONDS",
+        "PROVIDER_RETRY_ATTEMPTS",
+        "PROVIDER_RETRY_DELAY_SECONDS",
+    ):
+        assert retired not in example_values, retired
+        assert retired.lower() not in Settings.model_fields, retired
+
+
 def test_every_model_usage_setting_is_discoverable_with_accurate_default() -> None:
     usage_fields = {
         name: field
