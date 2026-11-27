@@ -74,7 +74,11 @@ class SourceRegistry:
         return tuple(self._by_url.values())
 
     def admit(
-        self, candidates: Sequence[ProviderSource], *, max_new_sources: int | None = None
+        self,
+        candidates: Sequence[ProviderSource],
+        *,
+        max_new_sources: int | None = None,
+        refresh_existing: bool = False,
     ) -> tuple[SourceRecord, ...]:
         """Admit unknown candidates and return only what this call created.
 
@@ -87,7 +91,21 @@ class SourceRegistry:
         admitted: list[SourceRecord] = []
         for candidate in candidates:
             url = canonicalize_public_url(candidate.url)
-            if url is None or url in self._by_url:
+            if url is None:
+                continue
+            existing = self._by_url.get(url)
+            if existing is not None:
+                # A page first discovered with an image has attribution, not
+                # factual text. Its later text result must replace that metadata
+                # without changing the citation identity or downgrading a read.
+                if refresh_existing and existing.status != "opened":
+                    self._by_url[url] = existing.model_copy(update={
+                        "title": candidate.title or existing.title,
+                        "snippet": candidate.snippet,
+                        "provider": candidate.provider,
+                        "query_index": candidate.query_index,
+                        "published_at": candidate.published_at or existing.published_at,
+                    })
                 continue
             if len(self._by_url) >= self._max_sources:
                 break

@@ -38,7 +38,8 @@ COMPOSE_SOURCE_FIGURE_DESCRIPTION = (
     "caption claims with caption_evidence [{kind:'web', id:'S#'}]. Each cell keeps "
     "its own source automatically.\n\n"
     "Place the returned marker on its own line beside the prose it supports instead "
-    "of writing [[image:I#]] for those images, and keep the conclusion in prose."
+    "of writing [[image:I#]] for those images. Cite a supporting [[source:S#]] "
+    "beside the figure if its caption has no evidence. Keep the conclusion in prose."
 )
 
 

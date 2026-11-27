@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, model_validator
 
@@ -24,7 +24,7 @@ _DELIVERY_PATTERN = (
 #: Text results requested per search, by research depth.
 _TEXT_SOURCE_LIMITS: dict[str, int] = {"none": 0, "quick": 5, "agentic": 8}
 #: Images the answer model may be shown, by the visual evidence it asked for.
-_IMAGE_LIMITS: dict[str, int] = {"none": 0, "figure": 4, "comparison": 4, "gallery": 6}
+_IMAGE_LIMITS: dict[str, int] = {"none": 0, "figure": 4, "comparison": 4, "gallery": 8}
 
 
 def image_capacity(mode: ResearchMode, visual_intent: VisualIntent) -> int:
@@ -58,6 +58,55 @@ class ResearchScope(FrozenModel):
     device_id: str | None = Field(default=None, max_length=160)
 
 
+#: Entries one batched image request may name. One target is a waste of a batch
+#: (``image_query`` already covers it); more than six outruns the gallery window.
+MIN_IMAGE_TARGETS = 2
+MAX_IMAGE_TARGETS = 6
+TextQuery = Annotated[str, Field(min_length=3, max_length=400)]
+
+
+class ImageSearchTarget(FrozenModel):
+    """One answer entry that deserves its own image, and the search to find it."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, str_strip_whitespace=True)
+
+    label: str = Field(min_length=1, max_length=100)
+    query: str = Field(min_length=2, max_length=300)
+
+
+def normalize_target_text(value: str) -> str:
+    """Case-folded, whitespace-collapsed form used to compare target entries."""
+
+    return " ".join(str(value).casefold().split())
+
+
+def validate_image_request(
+    targets: tuple[ImageSearchTarget, ...],
+    image_query: str | None,
+    *,
+    visual_intent: VisualIntent,
+    search_text: bool,
+) -> None:
+    """Shared by the research contract and the model-facing tool schema."""
+
+    has_image_query = bool(str(image_query or "").strip())
+    if not search_text and not (targets or has_image_query or visual_intent != "none"):
+        raise ValueError("search_text=false requires image_query, image_targets, or visual_intent")
+    if not targets:
+        return
+    if not MIN_IMAGE_TARGETS <= len(targets) <= MAX_IMAGE_TARGETS:
+        raise ValueError(
+            f"image_targets must hold {MIN_IMAGE_TARGETS} to {MAX_IMAGE_TARGETS} entries; "
+            "use image_query for a single subject"
+        )
+    if has_image_query:
+        raise ValueError("set image_query or image_targets, not both")
+    for field in ("label", "query"):
+        values = [normalize_target_text(getattr(target, field)) for target in targets]
+        if len(values) != len(set(values)):
+            raise ValueError(f"image_targets contains a duplicate {field}")
+
+
 class ResearchRequest(FrozenModel):
     query: str = Field(min_length=3, max_length=400)
     objective: str = Field(min_length=3, max_length=500)
@@ -69,8 +118,30 @@ class ResearchRequest(FrozenModel):
     end_date: date | None = None
     locale: str | None = Field(default=None, max_length=32)
     include_domains: tuple[str, ...] = ()
+    search_text: bool = True
+    text_queries: tuple[TextQuery, ...] = Field(default=(), max_length=4)
     visual_intent: VisualIntent = "none"
     image_query: str | None = Field(default=None, max_length=300)
+    image_targets: tuple[ImageSearchTarget, ...] = ()
+    #: Server-internal. A batched target request is one provider attempt per
+    #: target, so the image adapter's supplemental ``site:`` probe is skipped.
+    allow_image_domain_probe: bool = True
+
+    @model_validator(mode="after")
+    def validate_images(self) -> ResearchRequest:
+        if self.text_queries and not self.search_text:
+            raise ValueError("text_queries requires search_text=true")
+        if len({normalize_target_text(query) for query in self.text_queries}) != len(
+            self.text_queries
+        ):
+            raise ValueError("text_queries must be distinct")
+        validate_image_request(
+            self.image_targets,
+            self.image_query,
+            visual_intent=self.visual_intent,
+            search_text=self.search_text,
+        )
+        return self
 
 
 class ProviderSource(FrozenModel):
@@ -139,6 +210,7 @@ class ResearchFailure(FrozenModel):
     provider: str = Field(min_length=1, max_length=64)
     code: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
     retryable: bool = False
+    retry_after_seconds: int | None = Field(default=None, ge=0, exclude=True)
     source_id: str | None = Field(default=None, pattern=r"^S[1-9][0-9]*$")
 
 
@@ -190,6 +262,9 @@ class WebEvidenceBundle(FrozenModel):
 __all__ = [
     "EvidenceStatus",
     "ImageCandidateRecord",
+    "ImageSearchTarget",
+    "MAX_IMAGE_TARGETS",
+    "MIN_IMAGE_TARGETS",
     "ProviderImageCandidate",
     "ProviderSource",
     "ResearchFailure",
@@ -201,5 +276,7 @@ __all__ = [
     "VisualIntent",
     "WebEvidenceBundle",
     "image_capacity",
+    "normalize_target_text",
     "source_capacity",
+    "validate_image_request",
 ]

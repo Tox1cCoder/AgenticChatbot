@@ -31,6 +31,7 @@ class _Session:
 
     def __init__(self, *, records=(), images=True) -> None:
         self.source_registry = SimpleNamespace(records=records)
+        self.answer_sources = records
         self.images = images
 
     def model_evidence_blocks(self):
@@ -46,6 +47,17 @@ class _Session:
                 "image_url": {"url": "data:image/png;base64,Ymx1ZQ==", "detail": "low"},
             },
         ]
+
+
+def test_image_only_evidence_does_not_request_factual_research() -> None:
+    session = _Session(records=(_source("S1", status="snippet_only", snippet="image"),))
+    session.answer_sources = ()
+
+    text = _content_text(inject_latest_web_evidence([HumanMessage(content="q")], session))
+
+    assert "illustration-only lookup" in text
+    assert "they do not establish the explanation's factual claims" in text
+    assert "source attribution automatically" in text
 
 
 def _request(**overrides):
@@ -261,3 +273,59 @@ def test_no_image_target_line_without_image_blocks() -> None:
     )
 
     assert "IMAGE TARGET" not in text
+
+
+class _BatchedSession(_Session):
+    latest_image_query = None
+    latest_image_targets = (
+        SimpleNamespace(label="Leon S. Kennedy", query="RE4 remake Leon portrait"),
+        SimpleNamespace(label="Jill Valentine", query="RE3 remake Jill portrait"),
+    )
+
+    def model_evidence_blocks(self):
+        return [
+            {
+                "type": "text",
+                "text": (
+                    "Image candidate I4; source S9; 760x1000; domain example.test.\n"
+                    "Requested subject: Jill Valentine. "
+                    "Requested visual: RE3 remake Jill portrait."
+                ),
+            },
+            {
+                "type": "image_url",
+                "image_url": {"url": "data:image/png;base64,amlsbA==", "detail": "low"},
+            },
+        ]
+
+
+def test_batched_evidence_names_targets_per_candidate_not_one_image_target() -> None:
+    session = _BatchedSession(records=(_source("S9", status="search_result", snippet="x"),))
+
+    messages = inject_latest_web_evidence([HumanMessage(content="q")], session)
+    text = _content_text(messages)
+
+    assert "IMAGE TARGET:" not in text
+    assert "IMAGE TARGETS: Leon S. Kennedy, Jill Valentine." in text
+    assert "Requested subject: Jill Valentine." in text
+    assert "check that its pixels show that subject" in text
+    assert "search wording is a discovery hint" in text
+    assert "distinct useful views across the answer" in text
+    assert "omit that entry's image" in text
+    assert _image_urls(messages) == ["data:image/png;base64,amlsbA=="]
+
+
+def test_a_replaced_batched_window_keeps_each_label_with_its_pixels() -> None:
+    session = _BatchedSession()
+    once = inject_latest_web_evidence([HumanMessage(content="q")], session)
+    twice = inject_latest_web_evidence(once, session)
+
+    content = twice[-1].content
+    label_index = next(
+        index
+        for index, part in enumerate(content)
+        if part.get("type") == "text" and part["text"].startswith("Image candidate I4")
+    )
+
+    assert len(twice) == 2
+    assert content[label_index + 1]["image_url"]["url"] == "data:image/png;base64,amlsbA=="

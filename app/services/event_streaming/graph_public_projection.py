@@ -90,15 +90,16 @@ class StreamProjectionContext:
     rich_marker_filter: RichMarkerStreamFilter = field(default_factory=RichMarkerStreamFilter)
 
 
-def _publish_answer_text(
-    delta: str, ctx: StreamProjectionContext, *, run_id: str | None = None
-):
+def _publish_answer_text(delta: str, ctx: StreamProjectionContext, *, run_id: str | None = None):
     """Emit answer text once both marker rules can be applied to it.
 
     A marker split across chunks would otherwise reach the reader half-judged,
     so the filters may hold a few characters back. Whatever they hold is
     released by ``flush_answer_text`` when the stream ends.
     """
+    delta = ctx.rich_marker_filter.feed(delta)
+    if not delta:
+        return
     if ctx.requires_web:
         if ctx.web_tool_completed:
             operation = (
@@ -112,7 +113,7 @@ def _publish_answer_text(
                 "answer_preview", sequence=0, data={"operation": operation, "text": delta}
             )
         return
-    publishable = ctx.citation_filter.feed(ctx.rich_marker_filter.feed(delta))
+    publishable = ctx.citation_filter.feed(delta)
     if publishable:
         yield make_event("message_delta", sequence=0, data={"text": publishable})
 
@@ -271,15 +272,12 @@ class GraphPublicStreamProjector:
             ctx.internal_content_only = False
             text = data.get("text", "")
             if text:
-                if (
-                    ctx.accumulated_thinking
-                    and (
-                        ctx.reasoning_break_pending
-                        or (
-                            ctx.last_reasoning_run_id is not None
-                            and event.run_id is not None
-                            and event.run_id != ctx.last_reasoning_run_id
-                        )
+                if ctx.accumulated_thinking and (
+                    ctx.reasoning_break_pending
+                    or (
+                        ctx.last_reasoning_run_id is not None
+                        and event.run_id is not None
+                        and event.run_id != ctx.last_reasoning_run_id
                     )
                 ):
                     text = "\n\n" + text.lstrip("\n")

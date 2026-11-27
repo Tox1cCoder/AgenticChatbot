@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +19,10 @@ def _session():
                 "id": f"image:web:{candidate_id.lower()}",
                 "type": "image",
                 "source": "image_search",
-                "payload": {"url": f"/web-images/{candidate_id.lower()}"},
+                "payload": {
+                    "url": f"/web-images/{candidate_id.lower()}",
+                    "source_url": "https://example.test/two",
+                },
             }
         )
         for candidate_id in ("I1", "I2", "I3")
@@ -30,6 +34,7 @@ def _session():
         )
 
     return SimpleNamespace(
+        scope=SimpleNamespace(logical_turn_id="turn-1"),
         source_registry=SimpleNamespace(
             records=tuple(sources.values()),
             resolve=resolve_source,
@@ -61,13 +66,54 @@ def test_no_image_token_selects_no_image() -> None:
     assert resolution.rich_items == ()
 
 
-def test_image_without_a_grounded_source_is_not_selected() -> None:
+def test_inline_visual_is_validated_and_placed_without_an_authoring_tool_round():
+    session = _session()
+    session.scope = SimpleNamespace(logical_turn_id="turn-1")
+    spec = {
+        "variant": "steps",
+        "title": "How the worlds connect",
+        "steps": [
+            {"title": "Experiment", "evidence": [{"kind": "web", "id": "S1"}]},
+            {"title": "Separate worlds"},
+            {"title": "Reunion"},
+        ],
+    }
+    content = "The worlds share an origin.\n<!--rich:visual:" + json.dumps(spec) + "-->"
+    result = GroundingParser(session, answer_visuals=True).resolve(content)
+
+    assert len(result.rich_items) == 1
+    item = result.rich_items[0]
+    assert item["payload"]["variant"] == "steps"
+    assert item["payload"]["steps"][0]["citations"] == [1]
+    assert result.source_ids == ("S1",)
+    assert result.text.endswith(f"<!--rich:{item['id']}-->")
+    assert result.warnings == ()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        '<!--rich:visual:{"variant":"steps","title":"Invalid"}-->',
+        '<!--rich:visual:{"variant":"steps","title":"Unfinished"',
+    ],
+)
+def test_invalid_or_unavailable_inline_visuals_never_publish_the_declaration(enabled, declaration):
+    result = GroundingParser(_session(), answer_visuals=enabled).resolve("Answer. " + declaration)
+
+    assert result.text == "Answer. "
+    assert result.rich_items == ()
+    assert result.warnings
+
+
+def test_inspected_image_keeps_its_attribution_without_a_prose_citation() -> None:
     resolution = GroundingParser(_session()).resolve("Uncited image [[image:I2]].")
 
-    assert resolution.selected_image_ids == ()
-    assert resolution.rich_items == ()
-    assert "rich:image" not in resolution.text
-    assert resolution.warnings[-1]["code"] == "image_without_source"
+    assert resolution.source_ids == ()
+    assert resolution.selected_image_ids == ("I2",)
+    assert resolution.rich_items[0]["payload"]["source_url"] == "https://example.test/two"
+    assert "<!--rich:image:web:i2-->" in resolution.text
+    assert resolution.warnings == ()
 
 
 def test_admitted_markdown_citation_grounds_a_selected_image() -> None:
@@ -83,15 +129,14 @@ def test_admitted_markdown_citation_grounds_a_selected_image() -> None:
     assert not any(warning["code"] == "image_without_source" for warning in resolution.warnings)
 
 
-def test_unadmitted_markdown_link_does_not_ground_a_selected_image() -> None:
+def test_unadmitted_link_is_not_factual_evidence_for_an_inspected_image() -> None:
     resolution = GroundingParser(_session()).resolve(
         "Untrusted [page](https://other.test/page). [[image:I2]]"
     )
 
     assert resolution.source_ids == ()
-    assert resolution.selected_image_ids == ()
-    assert resolution.rich_items == ()
-    assert resolution.warnings[-1]["code"] == "image_without_source"
+    assert resolution.selected_image_ids == ("I2",)
+    assert resolution.rich_items[0]["payload"]["source_url"] == "https://example.test/two"
 
 
 def test_unknown_and_malformed_tokens_are_removed_with_bounded_warnings() -> None:

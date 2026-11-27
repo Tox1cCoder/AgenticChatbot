@@ -404,3 +404,344 @@ async def test_a_saturated_text_quota_still_lets_an_image_search_run() -> None:
     assert "source_quota_exhausted" in [failure.code for failure in visual.failures]
     assert visual.operation_source_ids == ("S65",), "the image page still gets admitted"
     assert text.calls == 13, "a saturated text store must not make another text-provider call"
+
+
+# -- batched image targets ---------------------------------------------------
+
+
+class FakeClock:
+    """Monotonic seconds that only move when a test or a sleep moves them."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class RecordingTargetImages:
+    """One candidate per query; a behaviour per query stages failures and hangs."""
+
+    name = "brave"
+    health_key = "brave:targets"
+
+    def __init__(self, clock: FakeClock, behaviours: dict | None = None) -> None:
+        self.clock = clock
+        self.behaviours = behaviours or {}
+        self.requests: list[ResearchRequest] = []
+        self.starts: list[float] = []
+        self.cancelled = 0
+
+    async def search(self, request):
+        self.requests.append(request)
+        self.starts.append(self.clock.now)
+        behaviour = self.behaviours.get(request.image_query, 0.2)
+        if isinstance(behaviour, BaseException):
+            raise behaviour
+        if behaviour == "hang":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                self.cancelled += 1
+                raise
+        self.clock.now += behaviour
+        slug = request.image_query.replace(" ", "-")
+        return (
+            ProviderImageCandidate(
+                provider="brave",
+                image_url=f"https://cdn.test/{slug}.png",
+                source_url=f"https://pages.test/{slug}",
+                rank=1,
+            ),
+        )
+
+
+def _target_request(*queries: str) -> ResearchRequest:
+    return ResearchRequest(
+        query="Resident Evil iconic characters",
+        objective="illustrate distinct character profiles",
+        visual_intent="gallery",
+        include_domains=("pages.test",),
+        locale="vi-VN",
+        image_targets=[
+            {"label": f"Subject {query}", "query": query} for query in queries
+        ],
+    )
+
+
+def _target_session(provider: RecordingTargetImages, clock: FakeClock):
+    service = WebResearchService(
+        resolver=ProviderResolver(images=(provider,)),
+        now=lambda: datetime(2026, 11, 20, tzinfo=UTC),
+        retry_backoff=lambda _attempt: None,
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    return service.new_session(SCOPE, ResearchBudget(), mode="quick")
+
+
+QUERIES = tuple(f"character {index} portrait" for index in range(1, 7))
+
+
+@pytest.mark.asyncio
+async def test_six_targets_make_six_spaced_single_attempts_in_order() -> None:
+    clock = FakeClock()
+    provider = RecordingTargetImages(clock)
+    session = _target_session(provider, clock)
+
+    cohorts, failures, providers = await session._search_image_targets(
+        _target_request(*QUERIES)
+    )
+
+    assert [request.image_query for request in provider.requests] == list(QUERIES)
+    assert all(request.image_targets == () for request in provider.requests)
+    assert not any(request.allow_image_domain_probe for request in provider.requests)
+    assert all(request.include_domains == ("pages.test",) for request in provider.requests)
+    assert all(request.locale == "vi-VN" for request in provider.requests)
+    assert [target.query for target, _candidates in cohorts] == list(QUERIES)
+    assert all(len(candidates) == 1 for _target, candidates in cohorts)
+    assert failures == ()
+    assert providers == ("brave",)
+    gaps = [
+        later - earlier
+        for earlier, later in zip(provider.starts, provider.starts[1:], strict=False)
+    ]
+    assert all(gap >= 1.0 for gap in gaps), gaps
+
+
+@pytest.mark.asyncio
+async def test_a_second_batch_only_uses_the_remaining_attempt_slots() -> None:
+    clock = FakeClock()
+    failing = QUERIES[1]
+    provider = RecordingTargetImages(
+        clock,
+        {failing: ProviderFailure("invalid_response", provider="brave", retryable=False)},
+    )
+    session = _target_session(provider, clock)
+
+    await session._search_image_targets(_target_request(*QUERIES[:4]))
+    cohorts, failures, _providers = await session._search_image_targets(
+        _target_request(QUERIES[0], "fresh one portrait", "fresh two portrait", "fresh three")
+    )
+
+    # Four attempts, the failed one included, then two more: six in total.
+    assert [request.image_query for request in provider.requests] == [
+        *QUERIES[:4],
+        "fresh one portrait",
+        "fresh two portrait",
+    ]
+    assert [target.query for target, _candidates in cohorts] == [
+        QUERIES[0],
+        "fresh one portrait",
+        "fresh two portrait",
+    ]
+    assert cohorts[0][1][0].image_url.endswith("character-1-portrait.png"), (
+        "an already-attempted query reuses its held result"
+    )
+    assert [failure.code for failure in failures] == ["image_target_limit"]
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_stops_the_batch_and_keeps_completed_cohorts() -> None:
+    clock = FakeClock()
+    provider = RecordingTargetImages(
+        clock,
+        {QUERIES[1]: ProviderFailure("rate_limit", provider="brave", retryable=True)},
+    )
+    session = _target_session(provider, clock)
+
+    cohorts, failures, _providers = await session._search_image_targets(
+        _target_request(*QUERIES[:4])
+    )
+
+    assert len(provider.requests) == 2, "one attempt per target, then stop"
+    assert [target.query for target, _candidates in cohorts] == [QUERIES[0]]
+    assert [failure.code for failure in failures] == ["rate_limit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset_seconds", [1, 3600])
+async def test_target_batch_recovers_only_when_the_provider_reset_fits(reset_seconds) -> None:
+    import json
+
+    from app.ai.web_research.providers import BraveImageSearchProvider
+
+    class Tool:
+        def __init__(self):
+            self.queries = []
+
+        async def ainvoke(self, args):
+            query = args["query"]
+            self.queries.append(query)
+            if self.queries == [QUERIES[0], QUERIES[1]]:
+                return json.dumps(
+                    {
+                        "error": "rate limited",
+                        "error_type": "rate_limit",
+                        "retryable": True,
+                        "retry_after_seconds": reset_seconds,
+                    }
+                )
+            return json.dumps(
+                {
+                    "images": [
+                        {
+                            "url": "https://pages.test/art.png",
+                            "source_url": "https://pages.test/source",
+                        }
+                    ]
+                }
+            )
+
+    clock = FakeClock()
+    tool = Tool()
+    session = _target_session(BraveImageSearchProvider(tool), clock)
+
+    cohorts, failures, _providers = await session._search_image_targets(
+        _target_request(*QUERIES[:3])
+    )
+
+    if reset_seconds == 1:
+        assert tool.queries == [QUERIES[0], QUERIES[1], QUERIES[1], QUERIES[2]]
+        assert [target.query for target, _candidates in cohorts] == list(QUERIES[:3])
+        assert len(clock.sleeps) == 3
+        assert failures == ()
+    else:
+        assert tool.queries == list(QUERIES[:2])
+        assert [target.query for target, _candidates in cohorts] == [QUERIES[0]]
+        assert len(clock.sleeps) == 1
+        assert [failure.code for failure in failures] == ["rate_limit"]
+
+
+@pytest.mark.asyncio
+async def test_the_deadline_stops_new_starts_and_keeps_completed_cohorts() -> None:
+    clock = FakeClock()
+    provider = RecordingTargetImages(clock, {query: 5.0 for query in QUERIES})
+    session = _target_session(provider, clock)
+
+    cohorts, failures, _providers = await session._search_image_targets(
+        _target_request(*QUERIES)
+    )
+
+    assert len(provider.requests) == 3
+    assert [target.query for target, _candidates in cohorts] == list(QUERIES[:3])
+    assert [failure.code for failure in failures] == ["image_target_deadline"]
+
+
+@pytest.mark.asyncio
+async def test_the_deadline_cuts_an_in_flight_call_short() -> None:
+    clock = FakeClock()
+    provider = RecordingTargetImages(clock, {QUERIES[0]: 11.95, QUERIES[1]: "hang"})
+    session = _target_session(provider, clock)
+
+    cohorts, failures, _providers = await asyncio.wait_for(
+        session._search_image_targets(_target_request(*QUERIES[:3])), timeout=5
+    )
+
+    assert [target.query for target, _candidates in cohorts] == [QUERIES[0]]
+    assert [failure.code for failure in failures] == ["image_target_deadline"]
+    assert provider.cancelled == 1
+    assert len(provider.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_cancellation_propagates_out_of_a_target_batch() -> None:
+    clock = FakeClock()
+    provider = RecordingTargetImages(clock, {QUERIES[0]: "hang"})
+    session = _target_session(provider, clock)
+
+    task = asyncio.create_task(session._search_image_targets(_target_request(*QUERIES[:2])))
+    while not provider.requests:
+        await asyncio.sleep(0)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert provider.cancelled == 1
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_target_cut_off_by_the_deadline_can_be_asked_again() -> None:
+    """A deadline is not the provider's answer; a silent skip would lose the subject."""
+
+    clock = FakeClock()
+    provider = RecordingTargetImages(clock, {QUERIES[0]: 11.95, QUERIES[1]: "hang"})
+    session = _target_session(provider, clock)
+    await asyncio.wait_for(
+        session._search_image_targets(_target_request(*QUERIES[:2])), timeout=5
+    )
+    provider.behaviours[QUERIES[1]] = 0.2
+
+    cohorts, failures, _providers = await session._search_image_targets(
+        _target_request(QUERIES[0], QUERIES[1])
+    )
+
+    assert [request.image_query for request in provider.requests] == [
+        QUERIES[0],
+        QUERIES[1],
+        QUERIES[1],
+    ]
+    assert [target.query for target, _candidates in cohorts] == [QUERIES[0], QUERIES[1]]
+    assert failures == ()
+    assert session._image_target_attempts == 3, "the cut-off attempt stays charged"
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_target_can_be_asked_again() -> None:
+    clock = FakeClock()
+    provider = RecordingTargetImages(
+        clock,
+        {QUERIES[1]: ProviderFailure("rate_limit", provider="brave", retryable=True)},
+    )
+    session = _target_session(provider, clock)
+    await session._search_image_targets(_target_request(*QUERIES[:3]))
+    del provider.behaviours[QUERIES[1]]
+
+    cohorts, _failures, _providers = await session._search_image_targets(
+        _target_request(QUERIES[1], QUERIES[2])
+    )
+
+    assert [target.query for target, _candidates in cohorts] == [QUERIES[1], QUERIES[2]]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_target_can_be_asked_again() -> None:
+    clock = FakeClock()
+    provider = RecordingTargetImages(clock, {QUERIES[0]: "hang"})
+    session = _target_session(provider, clock)
+    task = asyncio.create_task(session._search_image_targets(_target_request(*QUERIES[:2])))
+    while not provider.requests:
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    provider.behaviours[QUERIES[0]] = 0.2
+
+    cohorts, _failures, _providers = await session._search_image_targets(
+        _target_request(*QUERIES[:2])
+    )
+
+    assert [target.query for target, _candidates in cohorts] == list(QUERIES[:2])
+
+
+@pytest.mark.asyncio
+async def test_a_target_the_provider_answered_is_not_asked_again() -> None:
+    """A definitive answer -- empty or a non-retryable error -- stays settled."""
+
+    clock = FakeClock()
+    provider = RecordingTargetImages(
+        clock,
+        {QUERIES[1]: ProviderFailure("invalid_response", provider="brave", retryable=False)},
+    )
+    session = _target_session(provider, clock)
+    await session._search_image_targets(_target_request(*QUERIES[:2]))
+
+    await session._search_image_targets(_target_request(*QUERIES[:2]))
+
+    assert len(provider.requests) == 2

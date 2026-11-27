@@ -307,12 +307,70 @@ def test_live_renderer_renders_finalized_visuals_natively(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def test_web_preview_renders_then_is_replaced_by_authoritative_text(monkeypatch):
+    demo, stub = _import_demo(monkeypatch)
+    displayed = []
+
+    class _Slot:
+        def markdown(self, text):
+            displayed.append(text)
+
+    class _Root:
+        def container(self):
+            return nullcontext()
+
+    stub.empty = lambda: _Slot()
+    renderer = demo._StreamingRichResponseRenderer(_Root(), message_key="preview")
+    for content in ("A useful explanation [[sou", "rce:S1]] continues."):
+        demo._apply_continue_live_event(
+            "answer_preview", {"content": content, "operation": "append"}, renderer
+        )
+    assert displayed[-1] == "A useful explanation  continues."
+    assert all("[[" not in text for text in displayed)
+
+    renderer.append_text("Revised", preview=True, operation="replace")
+    assert renderer.state.accumulated_text == "Revised"
+    renderer.append_text("Final ")
+    renderer.append_text("answer")
+    renderer.append_text("late draft", preview=True)
+    assert renderer.state.accumulated_text == "Final answer"
+    renderer.finalize({"content": "Saved answer"})
+    renderer.append_text("another late draft", preview=True)
+    assert renderer.state.accumulated_text == "Saved answer"
+
+
+def test_continuation_error_clears_preview_without_persisting_it(monkeypatch):
+    demo, stub = _import_demo(monkeypatch)
+
+    class _Slot:
+        def markdown(self, _text):
+            pass
+
+    class _Root:
+        def container(self):
+            return nullcontext()
+
+    stub.empty = lambda: _Slot()
+    renderer = demo._StreamingRichResponseRenderer(_Root(), message_key="preview-error")
+    result = demo.consume_continue_stream(iter([
+        {"type": "answer_preview", "content": "Unvalidated draft", "operation": "replace"},
+        {"type": "error", "error": "failed"},
+    ]), renderer)
+
+    assert result["text"] == ""
+    assert result["error"] == "failed"
+    assert renderer.state.accumulated_text == ""
+
+
 class _RecordingRenderer:
     def __init__(self) -> None:
         self.calls: list[tuple[str, Any]] = []
 
-    def append_text(self, delta: str) -> None:
-        self.calls.append(("text", delta))
+    def append_text(self, delta: str, **kwargs) -> None:
+        if kwargs.get("preview"):
+            self.calls.append(("preview", (delta, kwargs.get("operation"))))
+        else:
+            self.calls.append(("text", delta))
 
     def apply_rich_items_upsert(self, items: list[dict[str, Any]]) -> None:
         self.calls.append(("rich_items", items))

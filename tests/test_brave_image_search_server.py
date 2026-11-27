@@ -160,6 +160,34 @@ def test_count_is_clamped_to_config_maximum(monkeypatch):
     assert calls[0]["params"]["count"] == 10
 
 
+@pytest.mark.parametrize(
+    ("code", "remaining", "retry_after", "retryable"),
+    [
+        ("RATE_LIMITED", "0, 14523", 1, True),
+        ("QUOTA_LIMITED", "0, 0", None, False),
+    ],
+)
+def test_rate_limit_preserves_a_short_reset_but_does_not_retry_quota(
+    monkeypatch, code, remaining, retry_after, retryable
+):
+    monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test-key")
+    request = httpx.Request("GET", srv.BRAVE_IMAGE_SEARCH_URL)
+    response = httpx.Response(
+        429,
+        request=request,
+        json={"error": {"code": code}},
+        headers={"X-RateLimit-Remaining": remaining, "X-RateLimit-Reset": "1, 3600"},
+    )
+    _install_fake_httpx(
+        monkeypatch, exc=httpx.HTTPStatusError("rate limited", request=request, response=response)
+    )
+
+    result = json.loads(srv.brave_image_search("Alrest landscape"))
+
+    assert result.get("retry_after_seconds") == retry_after
+    assert result["retryable"] is retryable
+
+
 def test_only_supported_safesearch_values_are_sent(monkeypatch):
     monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test-key")
     calls = _install_fake_httpx(monkeypatch, payload=_representative_brave_payload())

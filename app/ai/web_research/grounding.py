@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
+
+from app.core.answer_visuals import (
+    ANSWER_VISUAL_MAX_ITEM_BYTES,
+    ANSWER_VISUAL_MAX_PER_ANSWER,
+    ResolvedEvidence,
+    build_answer_visual,
+)
 
 _SEGMENT = re.compile(
     r"(?P<fence>^ {0,3}(?P<fence_mark>`{3,}|~{3,})[^\n]*\n.*?"
     r"^ {0,3}(?P=fence_mark)[ \t]*(?:\n|$))"
     r"|(?P<inline>(?P<tick>`+)[^\n]*?(?P=tick))"
     r"|(?P<indent>^(?: {4}|\t).*?$)"
+    r"|(?P<visual><!--rich:visual:(?P<spec>\{.*?)(?:-->|\Z))"
     r"|(?P<token>\[\[(?P<kind>source|image):(?P<identifier>[^\]]*)\]\])",
     re.MULTILINE | re.DOTALL,
 )
@@ -30,8 +39,11 @@ class GroundingResolution:
 class GroundingParser:
     """One parser for terminal text and arbitrarily split streamed chunks."""
 
-    def __init__(self, session: Any, *, max_warnings: int = 20) -> None:
+    def __init__(
+        self, session: Any, *, max_warnings: int = 20, answer_visuals: bool = False
+    ) -> None:
         self._session = session
+        self._answer_visuals = answer_visuals
         self._max_warnings = max(1, int(max_warnings))
         self._chunks: list[str] = []
 
@@ -49,12 +61,46 @@ class GroundingParser:
         image_ids: list[str] = []
         rich_items: list[dict[str, Any]] = []
         warnings: list[dict[str, str]] = []
+        evidence = (
+            {
+                source.source_id: ResolvedEvidence(title=source.title, url=str(source.url))
+                for source in self._session.source_registry.records
+            }
+            if self._answer_visuals
+            else {}
+        )
 
         def warn(code: str, identifier: str) -> None:
             if len(warnings) < self._max_warnings:
                 warnings.append({"code": code, "id": identifier[:64]})
 
         def replace(match: re.Match[str]) -> str:
+            if match.group("visual") is not None:
+                declaration = match.group("spec")
+                if (
+                    not self._answer_visuals
+                    or len(declaration.encode("utf-8")) > ANSWER_VISUAL_MAX_ITEM_BYTES
+                    or sum(item["type"] == "answer_visual" for item in rich_items)
+                    >= ANSWER_VISUAL_MAX_PER_ANSWER
+                ):
+                    warn("inline_visual_unavailable", "")
+                    return ""
+                try:
+                    item = build_answer_visual(
+                        json.loads(declaration),
+                        resolve_evidence=lambda ref: evidence.get(ref.id),
+                        turn_key=self._session.scope.logical_turn_id,
+                    )
+                except ValueError:
+                    warn("invalid_inline_visual", "")
+                    return ""
+                if any(existing["id"] == item["id"] for existing in rich_items):
+                    return ""
+                rich_items.append(item)
+                for source_id in item["_internal"]["cited_source_ids"]:
+                    if source_id not in source_ids:
+                        source_ids.append(source_id)
+                return f"<!--rich:{item['id']}-->"
             token = match.group("token")
             if token is None:
                 return match.group(0)
@@ -96,12 +142,6 @@ class GroundingParser:
             source_id = str(getattr(source, "source_id", "") or "")
             if source_id and source_id not in source_ids:
                 source_ids.append(source_id)
-        if image_ids and not source_ids:
-            for item in rich_items:
-                resolved = resolved.replace(f"<!--rich:{item['id']}-->", "")
-            warn("image_without_source", image_ids[0])
-            image_ids.clear()
-            rich_items.clear()
         return GroundingResolution(
             text=resolved,
             source_ids=tuple(source_ids),

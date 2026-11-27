@@ -374,7 +374,7 @@ class AISDKV6StreamAdapter:
             _sse({"type": "data-answer-preview", "data": {"operation": "clear"}, "transient": True})
         ]
 
-    def _settle_answer(self, content: str | None) -> list[str]:
+    def _settle_answer(self, content: str | None, *, visual_content: bool = False) -> list[str]:
         """Retire provisional answer text: the one path every terminal takes.
 
         Clears any preview overlay, then -- once per stream, and only when a
@@ -390,8 +390,15 @@ class AISDKV6StreamAdapter:
         if held and not state.text_ended:
             # Text that only looked like the start of a visual marker.
             state.any_text_delta = True
+            state.streamed_draft += held
             frames.append(_sse({"type": "text-delta", "id": state.text_id, "delta": held}))
-        needs_reconcile = state.web_answer_streamed or state.visual_markers_withheld
+        # Inline declarations are private upstream. Their compiled placement
+        # first exists in the persisted answer, even when no web tool ran.
+        needs_reconcile = (
+            state.web_answer_streamed
+            or state.visual_markers_withheld
+            or (visual_content and state.any_text_delta and content != state.streamed_draft)
+        )
         if needs_reconcile and not state.web_reconciled:
             state.web_reconciled = True
             self._metrics.record_reconcile(changed=(content or "") != state.streamed_draft)
@@ -420,7 +427,10 @@ class AISDKV6StreamAdapter:
         """A paused turn's persisted partial replaces whatever was provisional."""
         state = self._state
         content = self._authoritative_content(message)
-        for frame in self._settle_answer(content):
+        for frame in self._settle_answer(
+            content,
+            visual_content=bool(_VISUAL_MARKER_RE.search(str(message.get("content") or ""))),
+        ):
             yield frame
         if not state.any_text_delta and content.strip():
             # Web previews are not text: a client without the draft capability
@@ -616,6 +626,7 @@ class AISDKV6StreamAdapter:
             delta = state.answer_text(data.get("text") or "")
             if delta:
                 state.any_text_delta = True
+                state.streamed_draft += delta
                 yield _sse({"type": "text-delta", "id": state.text_id, "delta": delta})
             return
 
@@ -920,7 +931,8 @@ class AISDKV6StreamAdapter:
 
     async def _interrupt(self, data: dict[str, Any]) -> AsyncGenerator[str, None]:
         state = self._state
-        message = data.get("message")
+        original_message = data.get("message")
+        message = original_message
         saved: str | None = None
         if isinstance(message, dict):
             # The paused partial is projected exactly as a completed message
@@ -934,7 +946,13 @@ class AISDKV6StreamAdapter:
             saved = self._authoritative_content(message)
         elif isinstance(message, str):
             saved = message.strip()
-        for frame in self._settle_answer(saved):
+        for frame in self._settle_answer(
+            saved,
+            visual_content=bool(
+                isinstance(original_message, dict)
+                and _VISUAL_MARKER_RE.search(str(original_message.get("content") or ""))
+            ),
+        ):
             yield frame
         if isinstance(message, str) and message.strip():
             yield _sse({"type": "text-delta", "id": state.text_id, "delta": message.strip()})
@@ -1006,7 +1024,13 @@ class AISDKV6StreamAdapter:
 
         # ``message`` is already capability-projected, as history projects it.
         saved = str(message.get("content") or "") if isinstance(message, dict) else None
-        for frame in self._settle_answer(saved):
+        for frame in self._settle_answer(
+            saved,
+            visual_content=bool(
+                isinstance(original_message, dict)
+                and _VISUAL_MARKER_RE.search(str(original_message.get("content") or ""))
+            ),
+        ):
             yield frame
 
         if not state.any_text_delta:

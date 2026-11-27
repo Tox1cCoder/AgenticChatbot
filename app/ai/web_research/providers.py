@@ -38,10 +38,13 @@ _RETRYABLE_CODES = frozenset(
 
 
 class ProviderFailure(RuntimeError):
-    def __init__(self, code: str, *, provider: str, retryable: bool) -> None:
+    def __init__(
+        self, code: str, *, provider: str, retryable: bool, retry_after_seconds: int | None = None
+    ) -> None:
         self.code = code
         self.provider = provider
         self.retryable = retryable
+        self.retry_after_seconds = retry_after_seconds
         super().__init__(code)
 
 
@@ -117,7 +120,13 @@ async def _payload(tool: Any, args: dict[str, Any], *, provider: str) -> dict[st
         # fixed code list; the declared flag is the authoritative signal.
         declared = payload.get("retryable")
         retryable = declared if isinstance(declared, bool) else code in _RETRYABLE_CODES
-        raise ProviderFailure(code, provider=provider, retryable=retryable)
+        reset = payload.get("retry_after_seconds")
+        raise ProviderFailure(
+            code,
+            provider=provider,
+            retryable=retryable,
+            retry_after_seconds=reset if type(reset) is int and reset >= 0 else None,
+        )
     return payload
 
 
@@ -227,7 +236,7 @@ class BraveImageSearchProvider:
         )
         records = self._candidates(payload, allowed=allowed)
 
-        if allowed and len(records) < _BRAVE_IMAGE_COUNT:
+        if allowed and request.allow_image_domain_probe and len(records) < _BRAVE_IMAGE_COUNT:
             # The bare host, because ``host_matches`` accepts the apex and every
             # subdomain: probing ``site:www.t1.gg`` would ask Brave for strictly
             # less than the restriction actually allows.

@@ -7,41 +7,64 @@ import logging
 from typing import Any, Literal
 
 from langchain_core.tools import StructuredTool
-from pydantic import AnyHttpUrl, BaseModel, Field
+from pydantic import AnyHttpUrl, BaseModel, Field, field_validator, model_validator
 
 from .tool_context import get_tool_context
 from .tool_scope import is_client_only_scope
 from .web_query_contract import WebSearchRequest
-from .web_research.contracts import ResearchRequest
+from .web_research.contracts import (
+    MAX_IMAGE_TARGETS,
+    MIN_IMAGE_TARGETS,
+    ImageSearchTarget,
+    ResearchRequest,
+    TextQuery,
+    validate_image_request,
+)
 
 logger = logging.getLogger(__name__)
 
 WEB_SEARCH_DESCRIPTION = (
-    "Search the web for source evidence. State a concrete query and objective. "
+    "Retrieve text evidence and images together in one call. Plan the answer's "
+    "factual questions and visual subjects before retrieval. State a concrete query "
+    "and objective. "
+    "For independent factual questions, batch short text_queries in one call. "
+    "They run concurrently with image discovery. "
     "Use freshness='recent' for current information and freshness='as_of' with "
     "end_date for a historical cutoff. Use the runtime year for current event seasons. "
     "Use topic='general' for results pages, facts and documentation, and topic='news' "
     "for news reporting; freshness does not select a category. Results "
     "have stable S# IDs: cite supported claims with [[source:S#]].\n\n"
+    "Keep search_text=true when explaining facts that need support, and include "
+    "image_targets in that same call. Set search_text=false for a purely visual "
+    "lookup when the explanation needs no factual research. Image source pages "
+    "remain citable. "
     "Proactively set visual_intent when seeing the subject would help the reader "
     "recognize it, understand its layout, or compare visible differences; the user "
     "need not ask for images. Use figure for one useful image, comparison for distinct "
-    "views, and gallery when several images are requested. Respect text-only requests "
+    "views, and gallery for several useful images across an answer. Respect text-only requests "
     "and skip decorative images. Provide image_query naming the exact part, screen, "
     "identity art, photo, diagram, map, or chart to inspect. Resolve pronouns "
     "from the conversation and add a version or year when appearance changes. "
+    "Keep image queries short and focus on the named subject. Add site: or official "
+    "asset restrictions when required by the user. "
+    "For a setting or event, seek a screenshot or photograph that illustrates that passage. "
+    "For several useful visual subjects, pass image_targets instead of image_query. "
+    "Target concrete settings, people, objects, or scenes across the answer. A broad "
+    "topic can need several targets. Each query should name one subject and visual "
+    "form; avoid combining a cast, location, and theme into one query. "
     "Validated candidates are shown privately on the next model call; no image "
     "is published unless selected with [[image:I#]]. This tool also performs "
     "image search; do not look for a separate image-search tool. The result "
     "reports image_candidate_count; inspect the labeled pixels on the next "
     "model call before selecting a candidate. Include a helpful inspected candidate "
-    "with its image token beside the explanation and a supporting source token; "
-    "a source-page link alone does not display the image.\n\n"
+    "with its image token beside the explanation. Its source attribution is "
+    "automatic; cite retrieved text for factual claims. A source-page link alone "
+    "does not display the image.\n\n"
     "Each result lists only the sources that search newly admitted, with "
     "new_source_count and total_source_count. An empty list with a non-zero "
     "total means this search added nothing to evidence you already hold, not "
-    "that the web is empty. If results do not answer the objective, open a promising "
-    "page or make a targeted search for the missing evidence. max_results controls "
+    "that the web is empty. Open a promising page or make a targeted search only "
+    "for a specific requested fact that still needs support. max_results controls "
     "this search, not the turn's total evidence capacity. If failures reports "
     "source_quota_exhausted, the turn's total text-source capacity is full: use "
     "web_open on promising sources or answer the supported portion with limitations."
@@ -51,7 +74,8 @@ WEB_OPEN_DESCRIPTION = (
     "Read specific sources to answer one exact question. Pass S# IDs returned by "
     "web_search, or public page URLs, plus the question to extract. Returns "
     "bounded source-addressed evidence. Open only pages whose search snippets "
-    "were insufficient."
+    "were insufficient. Check page_opens_remaining in the last web result. "
+    "Prioritize that many URLs and skip web_open when it is zero."
 )
 
 
@@ -60,11 +84,27 @@ class ProductWebSearchInput(WebSearchRequest):
         default="quick",
         description="Requested depth; server policy owns the actual turn mode.",
     )
+    search_text: bool = Field(
+        default=True,
+        description=(
+            "Set false when retrieving only source images. Keep true when factual "
+            "evidence is needed. Image sources remain available for citation."
+        ),
+    )
+    text_queries: tuple[TextQuery, ...] = Field(
+        default=(),
+        max_length=4,
+        description=(
+            "Independent factual queries to run together, replacing query for text retrieval. "
+            "Use one short query per question or subject, instead of joining unrelated "
+            "facts into one long query. Omit for image-only retrieval."
+        ),
+    )
     visual_intent: Literal["none", "figure", "comparison", "gallery"] = Field(
         default="none",
         description=(
-            "Use figure for a useful reference image, comparison for distinct views, or gallery "
-            "when several images are requested, even without an explicit image request. "
+            "Use figure for a reference image, comparison for distinct views, or gallery "
+            "for several helpful images across the answer, even without an explicit image request. "
             "Use none when images add no value or the user requests text only."
         ),
     )
@@ -72,8 +112,42 @@ class ProductWebSearchInput(WebSearchRequest):
         default=None,
         min_length=2,
         max_length=300,
-        description="Concrete visual subject when visual_intent is not 'none'.",
+        description=(
+            "Concrete visual subject for one image, or one targeted or group image. "
+            "Omit when image_targets is set."
+        ),
     )
+
+    image_targets: tuple[ImageSearchTarget, ...] = Field(
+        default=(),
+        max_length=MAX_IMAGE_TARGETS,
+        description=(
+            f"{MIN_IMAGE_TARGETS}-{MAX_IMAGE_TARGETS} distinct visual subjects across "
+            "the answer, such as a setting and a character from the same topic. "
+            "label names the visual subject; query names "
+            "one exact subject or scene, its version or edition, and visual form, e.g. "
+            "'Resident Evil 3 remake Jill Valentine in-game portrait'. Use instead of image_query."
+        ),
+    )
+
+    @field_validator("image_query", mode="before")
+    @classmethod
+    def blank_image_query_is_absent(cls, value: Any) -> Any:
+        # Some models fill every optional string; "" would fail min_length and
+        # cost a tool round for a value that means "no single image query".
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def validate_images(self) -> ProductWebSearchInput:
+        validate_image_request(
+            self.image_targets,
+            self.image_query,
+            visual_intent=self.visual_intent,
+            search_text=self.search_text,
+        )
+        return self
 
 
 class WebOpenInput(BaseModel):
@@ -101,8 +175,11 @@ def create_web_search_tool(*, tool_scope: str | None = None) -> StructuredTool:
         include_domains: list[str] | None = None,
         max_results: int = 5,
         mode: str = "quick",
+        search_text: bool = True,
+        text_queries: Any = (),
         visual_intent: str = "none",
         image_query: str | None = None,
+        image_targets: Any = (),
     ) -> str:
         denied = _denied_in_client_only("web_search", tool_scope)
         if denied is not None:
@@ -121,12 +198,15 @@ def create_web_search_tool(*, tool_scope: str | None = None) -> StructuredTool:
             end_date=end_date,
             locale=locale,
             include_domains=tuple(include_domains or ()),
+            search_text=search_text,
+            text_queries=tuple(text_queries or ()),
             visual_intent=visual_intent,
             image_query=image_query,
+            image_targets=tuple(image_targets or ()),
         )
         bundle = await session.search(request)
         log_web_tool_call("web_search", outcome=bundle.status)
-        return _project(bundle, searches_used=session.budget.search_calls)
+        return _project(bundle, session)
 
     return _internal_tool(
         search,
@@ -147,7 +227,7 @@ def create_web_open_tool(*, tool_scope: str | None = None) -> StructuredTool:
             return _unavailable("web_open")
         bundle = await session.open([str(value) for value in urls], question)
         log_web_tool_call("web_open", outcome=bundle.status)
-        return _project(bundle, searches_used=session.budget.search_calls)
+        return _project(bundle, session)
 
     return _internal_tool(
         open_sources,
@@ -158,35 +238,40 @@ def create_web_open_tool(*, tool_scope: str | None = None) -> StructuredTool:
     )
 
 
-#: Snippet ceilings by source status. A triage snippet is bounded hard, but
-#: ``web_open`` exists to read pages "whose search snippets were insufficient",
-#: so capping a deliberate read at the same bound would gut the deep-read path.
-#: Worst case for one operation is an agentic open of 4 pages at 3,000 = 12,000
-#: characters, under ``tool_result_offload_threshold_chars`` (16,000), so the
-#: deep read stays in the transcript instead of being offloaded to a blob.
-_SNIPPET_BOUNDS = {"opened": 3000}
-_DEFAULT_SNIPPET_BOUND = 1200
+# Preserve relevant search passages instead of forcing a page-open round to
+# recover a prematurely clipped sentence. The shared budget keeps the evidence
+# inline, below the normal tool-result offload threshold with metadata headroom.
+_SOURCE_EXCERPT_CHARS = 3000
+_TOTAL_EXCERPT_CHARS = 12000
 
 
-def _project(bundle: Any, *, searches_used: int) -> str:
+def _project(bundle: Any, session: Any) -> str:
     """Expose public source evidence; candidate metadata remains session-private."""
 
     operation_ids = set(bundle.operation_source_ids)
     public_sources = [source for source in bundle.sources if source.source_id in operation_ids]
+    excerpt_room = _TOTAL_EXCERPT_CHARS
+    excerpt_limits = {}
+    for index, source in enumerate(sorted(public_sources, key=lambda s: len(s.snippet or ""))):
+        limit = min(
+            len(source.snippet or ""),
+            _SOURCE_EXCERPT_CHARS,
+            excerpt_room // (len(public_sources) - index),
+        )
+        excerpt_limits[source.source_id] = limit
+        excerpt_room -= limit
     payload = {
         "status": bundle.status,
         "mode": bundle.mode,
         "operation_index": bundle.operation_index,
-        "searches_used": max(0, int(searches_used)),
+        "searches_used": max(0, int(session.budget.search_calls)),
+        "page_opens_remaining": session.page_opens_remaining,
         "sources": [
             {
                 "source_id": source.source_id,
                 "title": source.title,
                 "url": str(source.url),
-                "snippet": (source.snippet or "")[
-                    : _SNIPPET_BOUNDS.get(source.status, _DEFAULT_SNIPPET_BOUND)
-                ]
-                or None,
+                "snippet": (source.snippet or "")[: excerpt_limits[source.source_id]] or None,
                 "published_at": source.published_at.isoformat() if source.published_at else None,
                 "status": source.status,
             }

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import uuid4
@@ -226,3 +227,184 @@ async def test_abort_releases_all_pending_references() -> None:
     await session.abort()
 
     assert service.released == reference_ids
+
+
+# -- named targets through the real tool, evidence, grounding and publication --
+
+
+class _TargetPipelineImages:
+    """One valid candidate per target query; a missing key returns nothing."""
+
+    name = "brave"
+    health_key = "brave:pipeline"
+
+    def __init__(self, supported: set[str]) -> None:
+        self.supported = supported
+
+    async def search(self, request):
+        query = request.image_query
+        if query not in self.supported:
+            return ()
+        slug = query.replace(" ", "-")
+        return (
+            ProviderImageCandidate(
+                provider="brave",
+                image_url=f"https://cdn.test/{slug}-800x600.png",
+                source_url=f"https://pages.test/{slug}",
+                title=f"Raw provider title for {query}",
+                width=800,
+                height=600,
+                rank=1,
+            ),
+        )
+
+
+class _PipelineClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+PIPELINE_SUBJECTS = ("Leon", "Jill", "Claire", "Chris", "Ada", "Wesker")
+
+
+def _pipeline_query(subject: str) -> str:
+    return f"{subject} in-game portrait"
+
+
+async def _run_target_pipeline(supported: set[str], selected: set[str], monkeypatch):
+    from langchain_core.messages import HumanMessage
+
+    from app.ai.tool_context import tool_execution_context
+    from app.ai.web_research.model_context import inject_latest_web_evidence
+    from app.ai.web_tools import create_web_search_tool
+    from app.services.event_streaming.ai_sdk_projection import (
+        project_ai_sdk_message_for_capability,
+    )
+    from tests.test_web_image_capacity_and_resolution import RecordingImageService
+
+    monkeypatch.setattr(settings, "inline_rich_response_enabled", True)
+    clock = _PipelineClock()
+    image_service = RecordingImageService()
+    service = WebResearchService(
+        resolver=ProviderResolver(
+            text=(TextProvider(),),
+            images=(_TargetPipelineImages({_pipeline_query(s) for s in supported}),),
+        ),
+        image_service=image_service,
+        now=lambda: datetime(2026, 11, 20, tzinfo=UTC),
+        clock=clock,
+        sleep=clock.sleep,
+    )
+    session = service.new_session(_scope(), ResearchBudget(), mode="quick")
+
+    with tool_execution_context(web_research_session=session):
+        raw = await create_web_search_tool().ainvoke(
+            {
+                "query": "Resident Evil iconic characters",
+                "objective": "illustrate each character profile",
+                "visual_intent": "gallery",
+                "image_targets": [
+                    {"label": subject, "query": _pipeline_query(subject)}
+                    for subject in PIPELINE_SUBJECTS
+                ],
+            }
+        )
+
+    # What the model sees: labels that name a subject, each before its pixels.
+    evidence = inject_latest_web_evidence([HumanMessage(content="q")], session)[-1]
+    labels = [
+        part["text"]
+        for part in evidence.content[1:]
+        if part["type"] == "text" and part["text"].startswith("Image candidate")
+    ]
+    by_subject: dict[str, tuple[str, str]] = {}
+    for label in labels:
+        head, _, rest = label.partition("\nRequested subject: ")
+        candidate_id = head.split(";")[0].removeprefix("Image candidate ")
+        source_id = head.split(";")[1].strip().removeprefix("source ")
+        by_subject[rest.split(".")[0]] = (candidate_id, source_id)
+
+    # The scripted answer a model would write from that evidence.
+    sections = []
+    for subject in PIPELINE_SUBJECTS:
+        section = f"## {subject}\n{subject} profile [[source:S1]]."
+        if subject in by_subject and subject in selected:
+            candidate_id, source_id = by_subject[subject]
+            section += f"\n\n[[image:{candidate_id}]] [[source:{source_id}]]"
+        sections.append(section)
+    resolution = GroundingParser(session).resolve("\n\n".join(sections))
+    response = AgentResponse(
+        agent_type=AgentType.CHAT,
+        agent_id="chat_agent",
+        message=AgentMessage(role=MessageRole.ASSISTANT, content=resolution.text),
+        metadata={
+            "_rich_item_candidates": list(resolution.rich_items),
+            "_inline_rich_response_v1": True,
+        },
+    )
+    metadata = build_bot_metadata(response)
+    held_before = dict(session._held_images())
+    closeout = await session.finish(resolution.selected_image_ids)
+    message = {"role": "assistant", "content": response.message.content, "metadata": metadata}
+    return SimpleNamespace(
+        raw=raw,
+        by_subject=by_subject,
+        resolution=resolution,
+        content=response.message.content,
+        metadata=metadata,
+        closeout=closeout,
+        held=held_before,
+        released=image_service.released,
+        rich=project_ai_sdk_message_for_capability(message, inline_rich_response_v1=True),
+        plain=project_ai_sdk_message_for_capability(message, inline_rich_response_v1=False),
+    )
+
+
+@pytest.mark.asyncio
+async def test_six_named_targets_publish_six_placed_images(monkeypatch) -> None:
+    result = await _run_target_pipeline(
+        set(PIPELINE_SUBJECTS), set(PIPELINE_SUBJECTS), monkeypatch
+    )
+
+    assert list(result.by_subject) == list(PIPELINE_SUBJECTS)
+    assert len(result.resolution.selected_image_ids) == 6
+    assert len(set(result.resolution.selected_image_ids)) == 6
+    assert result.resolution.warnings == ()
+    for subject, (_candidate_id, source_id) in result.by_subject.items():
+        assert source_id in result.resolution.source_ids
+        section = result.content.split(f"## {subject}\n", 1)[1].split("## ", 1)[0]
+        assert section.count("<!--rich:image:web:") == 1
+    assert len(result.metadata["rich_items"]) == 6
+    assert len({item["payload"]["url"] for item in result.metadata["rich_items"]}) == 6
+    assert result.rich["content"].count("<!--rich:image:web:") == 6
+    assert "<!--rich:" not in result.plain["content"]
+    assert "rich_items" not in result.plain["metadata"]
+    assert result.released == []
+
+
+@pytest.mark.asyncio
+async def test_unselected_and_unsupported_targets_still_render_as_text(monkeypatch) -> None:
+    supported = set(PIPELINE_SUBJECTS) - {"Wesker"}
+    selected = set(PIPELINE_SUBJECTS) - {"Ada"}
+
+    result = await _run_target_pipeline(supported, selected, monkeypatch)
+
+    assert "Wesker" not in result.by_subject, "an unsupported target gets no candidate"
+    assert len(result.resolution.selected_image_ids) == 4
+    for subject in ("Ada", "Wesker"):
+        section = result.content.split(f"## {subject}\n", 1)[1].split("## ", 1)[0]
+        assert f"{subject} profile" in section
+        assert "<!--rich:" not in section
+    unselected = result.held[result.by_subject["Ada"][0]].reference_id
+    assert result.released == [unselected]
+    # Raw candidates, delivery URLs, and the target list never reach the tool
+    # transcript. Image *pages* are ordinary S# sources by the existing contract.
+    for private in ("cdn.test", "/web-images/", '"image_targets"', '"label"', "Requested"):
+        assert private not in result.raw
+    assert json.loads(result.raw)["image_candidate_count"] == 5
