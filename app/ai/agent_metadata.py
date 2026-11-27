@@ -20,8 +20,9 @@ BASE_AGENT_CAPABILITIES = {
     "chat_agent": (
         "General conversation, explanations, advice, Q&A, coding help, answers "
         "with compact inline static visuals (steps, bar charts, comparison tables, "
-        "labelled source figures), and tool-backed work in external integrations, "
-        "accounts, and apps."
+        "labelled source figures), direct web search and page reading for factual "
+        "checks and illustrations within those explanations, and tool-backed work "
+        "in external integrations, accounts, and apps."
     ),
     "rag_agent": (
         "Questions about uploaded documents: document analysis and summaries of uploaded content."

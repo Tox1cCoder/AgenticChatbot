@@ -114,7 +114,8 @@ async def widget_create(
     supported experience is HTML. Reach for it when a concept is easier to
     *show* than to describe: motion, changing variables, systems, physics, math,
     processes, or any "show how it works" explanation. Build something the reader
-    can poke at:
+    can poke at, or use a static diagram for branching relationships a linear
+    timeline cannot express:
 
     - animation or manipulable visual state
     - sliders or controls for the key parameters

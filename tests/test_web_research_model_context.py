@@ -31,6 +31,7 @@ class _Session:
 
     def __init__(self, *, records=(), images=True) -> None:
         self.source_registry = SimpleNamespace(records=records)
+        self.answer_sources = records
         self.images = images
 
     def model_evidence_blocks(self):
@@ -46,6 +47,17 @@ class _Session:
                 "image_url": {"url": "data:image/png;base64,Ymx1ZQ==", "detail": "low"},
             },
         ]
+
+
+def test_image_only_evidence_does_not_request_factual_research() -> None:
+    session = _Session(records=(_source("S1", status="snippet_only", snippet="image"),))
+    session.answer_sources = ()
+
+    text = _content_text(inject_latest_web_evidence([HumanMessage(content="q")], session))
+
+    assert "illustration-only lookup" in text
+    assert "they do not establish the explanation's factual claims" in text
+    assert "source attribution automatically" in text
 
 
 def _request(**overrides):
@@ -294,9 +306,11 @@ def test_batched_evidence_names_targets_per_candidate_not_one_image_target() -> 
     text = _content_text(messages)
 
     assert "IMAGE TARGET:" not in text
+    assert "IMAGE TARGETS: Leon S. Kennedy, Jill Valentine." in text
     assert "Requested subject: Jill Valentine." in text
     assert "check that its pixels show that subject" in text
-    assert "one verified image per entry" in text
+    assert "search wording is a discovery hint" in text
+    assert "distinct useful views across the answer" in text
     assert "omit that entry's image" in text
     assert _image_urls(messages) == ["data:image/png;base64,amlsbA=="]
 

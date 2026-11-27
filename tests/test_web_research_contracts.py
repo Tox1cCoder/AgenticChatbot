@@ -41,7 +41,7 @@ def _image(index: int, source_id: str = "S1") -> ImageCandidateRecord:
 
 
 def test_gallery_limit_is_derived_from_bundle_visual_intent() -> None:
-    images = tuple(_image(index) for index in range(1, 7))
+    images = tuple(_image(index) for index in range(1, 9))
 
     gallery = WebEvidenceBundle(
         status="success",
@@ -52,7 +52,7 @@ def test_gallery_limit_is_derived_from_bundle_visual_intent() -> None:
         images=images,
     )
 
-    assert len(gallery.images) == 6
+    assert len(gallery.images) == 8
     with pytest.raises(ValidationError, match="image limit"):
         WebEvidenceBundle(
             status="success",

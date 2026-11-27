@@ -20,6 +20,55 @@ def _projector():
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capable", [True, False])
+@pytest.mark.parametrize("terminal", ["complete", "message_end", "interrupt"])
+async def test_inline_visual_in_a_chat_without_web_reconciles_into_the_live_answer(
+    capable, terminal
+):
+    from app.ai.web_research.grounding import GroundingParser
+    from app.services.event_streaming.graph_public_projection import flush_answer_text
+    from tests.test_web_grounding import _session
+
+    raw = ('Before.\n<!--rich:visual:{"variant":"steps","title":"Flow",'
+           '"steps":[{"title":"First"},{"title":"Next"}]}-->\nAfter.')
+    resolution = GroundingParser(_session(), answer_visuals=True).resolve(raw)
+    message = {
+        "id": "m-1", "content": resolution.text,
+        "messageMetadata": {"rich_items_version": 1, "rich_items": list(resolution.rich_items)},
+    }
+    context = StreamProjectionContext()
+    projector = _projector()
+
+    async def source():
+        for start in range(0, len(raw), 7):
+            for event in projector.map_event(make_event(
+                "message_delta", sequence=1, data={"text": raw[start:start + 7]}
+            ), context):
+                yield event
+        for event in flush_answer_text(context):
+            yield event
+        yield make_event(terminal, sequence=2, data={"message": message})
+
+    adapter = AISDKV6StreamAdapter(lambda: source(), AISDKV6StreamState(
+        message_id="m-1", text_id="t-1", reasoning_id="r-1",
+        inline_rich_response_v1=True, answer_visuals_v1=capable
+    ))
+    frames = [json.loads(line[6:]) async for line in adapter.iter_sse()
+              if line.startswith("data: ") and line.strip() != "data: [DONE]"]
+    deltas = "".join(frame["delta"] for frame in frames if frame["type"] == "text-delta")
+    assert deltas == "Before.\n\nAfter."
+    assert "rich:visual:{" not in json.dumps(frames)
+    reconciles = [frame["data"]["content"] for frame in frames
+                  if frame["type"] == "data-answer-reconcile"]
+    assert len(reconciles) == 1
+    if capable:
+        assert reconciles == [resolution.text]
+    else:
+        assert "First" in reconciles[0] and "Next" in reconciles[0]
+        assert "<!--rich:visual:" not in reconciles[0]
+
+
 def test_web_answer_chunks_are_previewed_and_a_repair_replaces_the_draft():
     projector = _projector()
     context = StreamProjectionContext()

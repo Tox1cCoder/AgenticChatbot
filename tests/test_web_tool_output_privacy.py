@@ -32,6 +32,7 @@ async def test_public_web_tool_output_contains_no_candidate_descriptor() -> None
 
     class Session:
         mode = "quick"
+        page_opens_remaining = 2
         budget = SimpleNamespace(search_calls=1)
 
         async def search(self, request):

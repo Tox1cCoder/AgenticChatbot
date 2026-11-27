@@ -3162,6 +3162,14 @@ def _apply_continue_live_event(event_type: str, event: dict, renderer: Any) -> b
     if event_type in {"generation_start", "generation_status", "continuation_available"}:
         _apply_generation_event(event)
         return True
+    if event_type == "answer_preview":
+        if renderer is not None:
+            renderer.append_text(
+                str(event.get("content") or ""),
+                preview=True,
+                operation=event.get("operation", "append"),
+            )
+        return True
     if event_type == "rich_items":
         if renderer is not None:
             renderer.apply_rich_items_upsert(event.get("items") or [])
@@ -3219,6 +3227,8 @@ def consume_continue_stream(events, renderer=None) -> dict[str, Any]:
             break
         elif event_type == "error":
             result["error"] = str(event.get("error") or "The continuation failed.")
+            if renderer is not None:
+                renderer.append_text("", preview=True, operation="clear")
 
     result["text"] = accumulated
     return result
@@ -8781,9 +8791,35 @@ class _StreamingRichResponseRenderer:
         self._layout_signature: tuple[Any, ...] | None = None
         self._markdown_slots: dict[int, Any] = {}
         self._finalized = False
+        self._preview_text: str | None = None
+        self._preview_settled = False
 
-    def append_text(self, delta: str) -> None:
-        self.state.append_text(delta)
+    def append_text(self, delta: str, *, preview: bool = False, operation: str = "append") -> None:
+        if preview:
+            if self._finalized or self._preview_settled:
+                return
+            if operation == "clear":
+                if self._preview_text is None:
+                    return
+                self._preview_text = None
+                self.state.accumulated_text = ""
+            elif operation in {"append", "replace"}:
+                self._preview_text = (
+                    delta if operation == "replace" else (self._preview_text or "") + delta
+                )
+                # Preview citations have not been resolved yet. Buffer their syntax
+                # across chunks without putting the draft into persisted UI state.
+                self.state.accumulated_text = re.sub(
+                    r"\[\[[^\]]*(?:\]\]?|$)", "", self._preview_text
+                )
+            else:
+                return
+        else:
+            if self._preview_text is not None:
+                self._preview_text = None
+                self._preview_settled = True
+                self.state.accumulated_text = ""
+            self.state.append_text(delta)
         self.render()
 
     def apply_rich_items_upsert(self, items: list[dict[str, Any]]) -> None:
@@ -11056,6 +11092,15 @@ def _submit_interrupt_decisions(thread_id, interrupt_id, action_requests, decisi
                     _update_stream_status(status, label="Subagents: working...")
                 continue
 
+            if event_type == "answer_preview":
+                stream_renderer.append_text(
+                    str(event.get("content") or ""),
+                    preview=True,
+                    operation=event.get("operation", "append"),
+                )
+                _update_stream_status(status, label="Resuming response...")
+                continue
+
             if event_type == "token":
                 content = event.get("content", "")
                 accumulated_content += content
@@ -11094,6 +11139,7 @@ def _submit_interrupt_decisions(thread_id, interrupt_id, action_requests, decisi
                 break
 
             if event_type == "error":
+                stream_renderer.append_text("", preview=True, operation="clear")
                 resume_error_event = event
                 resume_error = event.get("error") or "Failed to resume execution"
                 _update_stream_status(status, label=f"Error: {resume_error}", state="error")
@@ -11761,6 +11807,14 @@ def render_chat_view():
                             _refresh_live_trace_panel(trace_placeholder)
                             _update_stream_status(status, label="Working...")
 
+                        elif event_type == "answer_preview":
+                            stream_renderer.append_text(
+                                str(event.get("content") or ""),
+                                preview=True,
+                                operation=event.get("operation", "append"),
+                            )
+                            _update_stream_status(status, label="Writing response...")
+
                         elif event_type == "token":
                             content = event.get("content", "")
                             accumulated_content += content  # Append each token chunk
@@ -11834,6 +11888,7 @@ def render_chat_view():
 
                         elif event_type == "error":
                             # Handle error
+                            stream_renderer.append_text("", preview=True, operation="clear")
                             error_msg = event.get("error", "Unknown error")
                             _update_stream_status(
                                 status,

@@ -30,7 +30,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
-from .answer_visuals import AnswerVisualPayload, PublicEvidence
+from .answer_visuals import ANSWER_VISUAL_MAX_ITEM_BYTES, AnswerVisualPayload, PublicEvidence
 
 # ---------------------------------------------------------------------------
 # Public constants
@@ -609,12 +609,21 @@ class RichMarkerStreamFilter:
 
     def __init__(self) -> None:
         self._pending = ""
+        self._discarding_declaration = False
 
     def feed(self, text: str) -> str:
         """Return the part of ``text`` that is safe to publish now."""
         self._pending += str(text or "")
         out: list[str] = []
         while self._pending:
+            if self._discarding_declaration:
+                close = self._pending.find(_MARKER_CLOSE)
+                if close == -1:
+                    self._pending = self._pending[-2:]
+                    break
+                self._pending = self._pending[close + len(_MARKER_CLOSE) :]
+                self._discarding_declaration = False
+                continue
             index = _first_marker_candidate(self._pending)
             if index == -1:
                 out.append(self._pending)
@@ -627,21 +636,31 @@ class RichMarkerStreamFilter:
                 self._pending = rest
                 break
             close = rest.find(_MARKER_CLOSE, len(_MARKER_OPEN))
+            declaration = rest.startswith("<!--rich:visual:{")
             if close == -1:
-                if len(rest) > _MAX_HELD_MARKER_CHARS:
+                if declaration and len(rest) > ANSWER_VISUAL_MAX_ITEM_BYTES:
+                    self._discarding_declaration = True
+                    self._pending = rest[-2:]
+                elif declaration:
+                    self._pending = rest
+                elif len(rest) > _MAX_HELD_MARKER_CHARS:
                     out.append(rest)
                     self._pending = ""
                 else:
                     self._pending = rest
                 break
             end = close + len(_MARKER_CLOSE)
-            out.append(strip_malformed_rich_markers(rest[:end]))
+            if not declaration:
+                out.append(strip_malformed_rich_markers(rest[:end]))
             self._pending = rest[end:]
         return "".join(out)
 
     def flush(self) -> str:
         """Release whatever is still held, at end of stream."""
         remainder, self._pending = self._pending, ""
+        if self._discarding_declaration or remainder.startswith("<!--rich:visual:{"):
+            self._discarding_declaration = False
+            return ""
         return strip_malformed_rich_markers(remainder) if remainder else ""
 
 
@@ -869,9 +888,7 @@ def expand_inline_rich_references(markdown: str, blocks: dict[str, str]) -> str:
             output.append(line)
             continue
         matches = [
-            match
-            for match in _iter_inline_rich_marker_matches(line)
-            if match.group(1) in blocks
+            match for match in _iter_inline_rich_marker_matches(line) if match.group(1) in blocks
         ]
         if not matches:
             output.append(line)

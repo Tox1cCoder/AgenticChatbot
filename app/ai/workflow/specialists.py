@@ -457,7 +457,16 @@ class SpecialistFactory:
             produced = self._produced_messages(request, result)
             grounding = None
             if build.web_research_session is not None:
-                parser = GroundingParser(build.web_research_session)
+                context = request.state.get("context") or {}
+                parser = GroundingParser(
+                    build.web_research_session,
+                    answer_visuals=bool(
+                        getattr(self._settings, "inline_rich_response_enabled", False)
+                        and rich_response_capable_from_context(context)
+                        and context.get("answer_visuals_v1")
+                        and definition.model_config_key in _ANSWER_VISUAL_AGENT_KEYS
+                    ),
+                )
                 grounding = parser.resolve(_final_text(produced))
                 cites_a_source = bool(grounding.source_ids) or bool(
                     placed_descriptor_citations(
@@ -470,9 +479,9 @@ class SpecialistFactory:
                             "Your previous draft cannot be published because it did not cite an "
                             "admitted web source. Rewrite the complete answer now using at least "
                             "one [[source:S#]] token from WEB EVIDENCE. If you show an image, use "
-                            "[[image:I#]] only for an image you inspected and include its "
-                            "supporting [[source:S#]]. Do not call tools or mention this "
-                            "correction."
+                            "[[image:I#]] only for an image you inspected. The image's "
+                            "attribution does not replace a factual citation. Do not call tools "
+                            "or mention this correction."
                         )
                     )
                     repair_input = [*invocation_messages, *produced, correction]
@@ -731,6 +740,23 @@ class SpecialistFactory:
                         logger.warning("Ignored invalid carried web source")
                 web_research_session.import_sources(parsed_sources)
 
+        if web_research_session is not None and any(
+            getattr(tool, "name", None) == CREATE_ANSWER_VISUAL_TOOL_NAME for tool in tools
+        ):
+            system_prompt += (
+                "\n\nAuthor compact static visuals directly in the final answer, beside the "
+                "passage they explain. Write a single-line declaration "
+                '<!--rich:visual:{"variant":"steps","title":"Short title","steps":'
+                '[{"title":"First event","note":"Short explanation"},{"title":"Next event"}]}-->'
+                ". The server validates it and creates the visual. Use the same content "
+                "fields as create_answer_visual for steps, bars, or comparison_table. "
+                "Evidence is optional for established explanatory content. Cite factual "
+                'data with evidence [{"kind":"web","id":"S1"}] on the relevant '
+                "entry. Keep declarations on one line and keep important conclusions "
+                "in prose. Use this inline form for static visuals to finish in the same "
+                "model call as the answer. Use tool calls for source-figure composition."
+            )
+
         scope = SpecialistToolScope(
             agent=definition.agent,
             agent_key=_tool_state_key(definition),
@@ -919,7 +945,9 @@ class SpecialistFactory:
                 metadata["_inline_rich_response_v1"] = True
                 # Web grounding selects from the specialist's private image
                 # evidence, independently of the earlier tool inventory.
-                metadata["_presented_rich_image_ids"] = [item["id"] for item in rich_items]
+                metadata["_presented_rich_image_ids"] = [
+                    item["id"] for item in rich_items if item["type"] in {"image", "image_group"}
+                ]
             if grounding.warnings:
                 metadata["web_grounding_warnings"] = list(grounding.warnings)
         response = AgentResponse(

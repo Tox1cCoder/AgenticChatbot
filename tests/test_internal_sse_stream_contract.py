@@ -12,6 +12,17 @@ def test_message_delta_maps_to_streamlit_token_event():
     assert legacy == {"type": "token", "content": "hello"}
 
 
+def test_web_answer_previews_reach_streamlit_without_becoming_persistable_tokens():
+    for operation in ("replace", "append", "clear"):
+        event = make_event(
+            "answer_preview", sequence=1, data={"operation": operation, "text": "draft"}
+        )
+
+        assert legacy_event_from_v3(event) == {
+            "type": "answer_preview", "operation": operation, "content": "draft"
+        }
+
+
 def test_reasoning_delta_maps_to_streamlit_thinking_event():
     event = make_event("reasoning_delta", sequence=1, data={"text": "plan"})
 

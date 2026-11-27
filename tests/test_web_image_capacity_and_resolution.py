@@ -459,10 +459,10 @@ async def test_agentic_mode_also_reserves_image_capacity() -> None:
 
 
 @pytest.mark.asyncio
-async def test_gallery_intent_admits_six_image_pages() -> None:
+async def test_gallery_intent_admits_eight_image_pages() -> None:
     _session, bundle = await _run(text_count=5, visual_intent="gallery", image_count=8)
 
-    assert len(bundle.images) == 6
+    assert len(bundle.images) == 8
 
 
 @pytest.mark.asyncio
@@ -881,6 +881,25 @@ def _titles(bundle) -> list[str]:
 
 
 @pytest.mark.asyncio
+async def test_two_visual_subjects_can_offer_the_fourth_usable_result_without_another_search():
+    cohorts = {
+        subject: (
+            _subject_candidate(subject, 0, width=120, height=80),
+            *(_subject_candidate(subject, n, width=1280, height=720) for n in range(1, 5)),
+        )
+        for subject in ("A", "B")
+    }
+    session, images = _batch_session(cohorts)
+
+    bundle = await session.search(_batch_request("A", "B"))
+
+    assert images.queries == [_subject_query("A"), _subject_query("B")]
+    assert len(bundle.images) == 8
+    assert {"A-4", "B-4"} <= set(_titles(bundle))
+    assert len(session.service.image_service.fetched) <= session.service.max_candidate_pool
+
+
+@pytest.mark.asyncio
 async def test_six_targets_each_get_the_first_six_preview_slots_in_order() -> None:
     """The coverage defect: eight large A images used to take every slot."""
 
@@ -890,7 +909,7 @@ async def test_six_targets_each_get_the_first_six_preview_slots_in_order() -> No
     bundle = await session.search(_batch_request(*SUBJECTS))
 
     assert images.queries == [_subject_query(subject) for subject in SUBJECTS]
-    assert _titles(bundle) == [f"{subject}-0" for subject in SUBJECTS]
+    assert _titles(bundle)[:6] == [f"{subject}-0" for subject in SUBJECTS]
     assert bundle.visual_intent == "gallery"
     assert bundle.failures == ()
     # The existing bounds still hold.
@@ -900,6 +919,24 @@ async def test_six_targets_each_get_the_first_six_preview_slots_in_order() -> No
     assert session._model_image_bytes <= session.service.max_model_bytes
     assert session._downloaded_image_bytes <= session.service.max_download_bytes
     assert session._admitted_image_sources <= session._image_catalog_capacity
+
+
+@pytest.mark.asyncio
+async def test_each_target_prefers_relevant_results_and_varied_sources_at_usable_resolution():
+    cohorts = {
+        "A": (
+            _candidate("scene", width=900, height=600, rank=1, host="studio.test"),
+            _candidate("studio-copy", width=1000, height=800, rank=2, host="www.studio.test"),
+            _candidate("independent", width=800, height=500, rank=3, host="museum.test"),
+            _candidate("large-repost", width=1800, height=1200, rank=7, host="studio.test"),
+        ),
+        "B": (_subject_candidate("B", 0, width=900, height=500),),
+    }
+    session, _images = _batch_session(cohorts)
+
+    bundle = await session.search(_batch_request("A", "B"))
+
+    assert _titles(bundle)[:4] == ["scene", "B-0", "independent", "studio-copy"]
 
 
 @pytest.mark.asyncio
@@ -913,7 +950,7 @@ async def test_a_target_whose_first_url_fails_is_filled_by_its_next_candidate() 
 
     bundle = await session.search(_batch_request(*SUBJECTS))
 
-    assert _titles(bundle) == ["A-0", "B-1", "C-0", "D-0", "E-0", "F-0"]
+    assert _titles(bundle)[:6] == ["A-0", "B-1", "C-0", "D-0", "E-0", "F-0"]
     assert [failure.code for failure in bundle.failures] == ["upstream_status"]
 
 
@@ -928,7 +965,7 @@ async def test_a_target_without_a_valid_candidate_cedes_its_slot_to_an_alternati
 
     bundle = await session.search(_batch_request(*SUBJECTS))
 
-    assert _titles(bundle) == ["A-0", "C-0", "D-0", "E-0", "F-0", "A-1"]
+    assert _titles(bundle)[:6] == ["A-0", "C-0", "D-0", "E-0", "F-0", "A-1"]
 
 
 @pytest.mark.asyncio
@@ -952,7 +989,7 @@ async def test_identical_bytes_from_two_targets_register_one_reference() -> None
     bundle = await session.search(_batch_request(*SUBJECTS))
 
     assert image_service.registered.count(shared_image) == 1
-    assert _titles(bundle) == ["A-0", "B-0", "C-0", "D-1", "E-0", "F-0"]
+    assert _titles(bundle)[:6] == ["A-0", "B-0", "C-0", "D-1", "E-0", "F-0"]
     assert len({image.digest for image in bundle.images}) == len(bundle.images)
 
 
@@ -965,7 +1002,7 @@ async def test_a_candidate_shared_by_two_targets_is_allocated_once() -> None:
 
     bundle = await session.search(_batch_request(*SUBJECTS))
 
-    assert _titles(bundle) == ["A-0", "B-0", "C-0", "D-1", "E-0", "F-0"]
+    assert _titles(bundle)[:6] == ["A-0", "B-0", "C-0", "D-1", "E-0", "F-0"]
     blocks = session.model_evidence_blocks()
     labels = [block["text"] for block in blocks if block["type"] == "text"]
     assert "Requested subject: Subject C." in labels[2]
@@ -980,9 +1017,9 @@ async def test_each_label_names_the_target_of_the_pixels_that_follow_it() -> Non
     blocks = session.model_evidence_blocks()
 
     pairs = list(zip(blocks[::2], blocks[1::2], strict=True))
-    assert len(pairs) == 6
+    assert len(pairs) == 8
     for (label, pixels), (candidate_id, prepared), subject in zip(
-        pairs, session.prepared_images.items(), SUBJECTS, strict=True
+        pairs, session.prepared_images.items(), (*SUBJECTS, "A", "A"), strict=True
     ):
         assert pixels["type"] == "image_url"
         assert label["text"].startswith(f"Image candidate {candidate_id}; source ")
@@ -990,7 +1027,7 @@ async def test_each_label_names_the_target_of_the_pixels_that_follow_it() -> Non
             f"Requested subject: Subject {subject}. "
             f"Requested visual: {_subject_query(subject)}." in label["text"]
         )
-        assert prepared.record.title == f"{subject}-0"
+        assert prepared.record.title.startswith(f"{subject}-")
 
 
 @pytest.mark.asyncio
@@ -1014,7 +1051,7 @@ async def test_an_inspected_target_image_keeps_its_id_and_target_after_a_later_s
     blocks = session.model_evidence_blocks()
     texts = [block["text"] for block in blocks if block["type"] == "text"]
 
-    assert first_ids == ["I1", "I2", "I3", "I4", "I5", "I6"]
+    assert first_ids == [f"I{index}" for index in range(1, 9)]
     assert later.visual_intent == "gallery"
     held = {
         candidate_id: text
@@ -1024,7 +1061,7 @@ async def test_an_inspected_target_image_keeps_its_id_and_target_after_a_later_s
     }
     assert set(held) == set(first_ids)
     assert sum(text.startswith("Previously inspected image") for text in held.values()) == 4
-    for candidate_id, subject in zip(first_ids, SUBJECTS, strict=True):
+    for candidate_id, subject in zip(first_ids, (*SUBJECTS, "A", "A"), strict=True):
         assert f"Requested subject: Subject {subject}." in held[candidate_id]
 
 

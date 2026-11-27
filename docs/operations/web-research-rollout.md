@@ -8,7 +8,10 @@ The answer model receives only MIME-validated, dimension-checked image bytes,
 downscaled to a 512px preview for selection; the full-size rendition is what
 gets published. Candidate metadata is private. A web image is published only
 when the model selects its `I#` token; no token means no image. Web-answer text
-is buffered until a citation resolves to a source admitted in that turn.
+remains buffered until completion validation, with transient draft text visible during generation.
+Selected images retain their source-page attribution without requiring a
+separate prose citation. Factual research still requires a citation to admitted
+text evidence; image attribution does not satisfy that policy.
 
 Prepared image labels and pixels are sent on every answer-model attempt,
 including fallback. Model-name rules and cached `supports_vision` flags do not
@@ -17,10 +20,34 @@ provider error handling.
 
 Chat and search proactively request visual evidence when seeing the subject
 helps with recognition, layout, or visible differences, even when the factual
-answer is already known. Prefer one useful image and select it inline after
-inspecting its pixels; a source-page link alone does not display an image.
+answer is already known. Select distinct useful views beside the passages they
+explain after inspecting their pixels. A source-page link alone does not display an image.
 Text-only requests, irrelevant candidates, and answers without a useful visual
 remain text-only.
+
+Chat and Search can author static visuals in the final model call using a
+single-line `<!--rich:visual:{...}-->` declaration. The content uses the existing
+`AnswerVisualSpec` schema. Grounding validates the content, resolves admitted
+evidence, and replaces it with a server-issued marker and the usual public
+descriptor. Stream filters withhold the declaration. Invalid or unavailable
+declarations are removed. Terminal reconciliation replaces the streamed prose
+with the compiled placement, including Chat turns that never searched the web
+and clients receiving Markdown fallbacks. The existing authoring tool remains
+executable for checkpointed calls. Requests retain the existing capability flags.
+
+Use `text_queries` for up to four independent factual questions on one
+`web_search` call. Retrieval runs concurrently with image discovery. Source
+admission alternates among the text result sets within the existing per-search
+source limit, keeping partial results when one query fails. The original
+`query` field continues to support single searches. Image-only requests use
+`search_text=false`.
+
+Search and opened excerpts share a 12,000-character budget, with at most 3,000
+characters per source. Short image descriptions leave their unused share for
+the factual passages. If a text result matches an image page already in the
+registry, its factual excerpt replaces the attribution description under the
+same source ID and is returned in that operation's evidence. Opened passages
+are retained rather than overwritten by a subsequent search snippet.
 
 ## Image discovery
 
@@ -44,23 +71,27 @@ request (below) never makes the probe.
 
 ## Named image targets
 
-For a list or comparison whose entries each gain from their own picture, the
+For an answer with several entries that each gain from their own picture, the
 model passes `image_targets` to `web_search` instead of `image_query`: 2-6
 `{label, query}` entries in answer order. Labels and queries are trimmed and
 must be distinct after case folding and whitespace collapsing; a single
-subject or one group image stays on `image_query`. The server runs one Tavily
-text search and, alongside it, one Brave Image Search per target.
+subject or one group image uses `image_query`. The server runs one Brave
+Image Search per target and runs the optional Tavily text search alongside
+them. Pass `search_text=false` when the tool is only gathering illustrations.
+Image pages still receive source IDs, and a later factual search can use the
+same query. A turn that leaves the illustrations unused can finish without
+inventing a reason to cite them.
 
 | Limit | Value | Outcome when hit |
 |---|---|---|
 | Targets per batch | 2-6 | Tool input rejected before any provider call |
 | Batched Brave attempts per research session | 6, failed attempts included | `image_search`/`image_target_limit`; completed cohorts kept |
-| Start spacing | 1 request in flight, >= 1s between starts | Waits; counts toward the deadline |
+| Start spacing | 1 request in flight with 1.2 seconds between starts | Waits count toward the deadline |
 | Discovery deadline | 12s from the image branch start | `image_search`/`image_target_deadline`; an in-flight call is cancelled, completed cohorts kept |
-| Rate limit | Brave `rate_limit` | Batch stops after that attempt (no retry); completed cohorts kept |
-| Active vision window | `gallery` (6) | Batches always use the gallery window |
+| Rate limit | Brave `rate_limit` | Retry that target once if the reported reset fits the remaining time and attempts. Keep completed cohorts when the batch ends. |
+| Active vision window | `gallery` (8) | Batches always use the gallery window; existing download, byte, and fetch limits still apply |
 
-Each target is one attempt with no retry. A target the session already sent
+Each target normally takes one attempt. A target the session already sent
 with the same allowed domains and locale is not sent again; its held cohort is
 reused. A change of `include_domains` or `locale` searches the target afresh,
 because Brave filters on both and a cached unrestricted cohort would carry
@@ -88,7 +119,7 @@ Each candidate label carries `Requested subject` and `Requested visual`, and
 retained images keep the subject they were first shown under together with
 their original `I#` and `S#`. A batch replaces the single `IMAGE TARGET` line
 with an `IMAGE TARGETS` instruction: check the pixels against the label,
-place one verified image beside its entry, and omit an entry's image when none
+place distinct useful images beside the passages they explain, and omit an entry's image when none
 matches. Target labels, queries, candidate URLs and previews stay in the
 private evidence message; the tool result reports only aggregate counts and
 failure codes.
@@ -169,6 +200,9 @@ trimming or summarisation.
 
 ### When a search adds nothing
 
+Both web tools report `page_opens_remaining` for the current turn. Use it
+to prioritize pages that address gaps in the search evidence.
+
 The text quota is **per turn**, not per search. Once it is full, a further
 `web_search` cannot admit anything, so the session refuses it before spending a
 provider round trip and reports
@@ -186,8 +220,10 @@ answered citing nothing, which `WebEvidencePolicy` rejects as
 
 ## Ordering within a search cohort
 
-Within a cohort, candidate ordering uses resolution adequacy (640px longest edge), provider
-confidence, requested-domain provenance, pixel area, then provider rank.
+Within a cohort, candidate ordering starts with resolution adequacy (640px longest
+edge), provider confidence, and requested-domain provenance. For named targets,
+preview slots also favor different source domains and higher provider rank over
+additional pixels. Single-query searches use pixel area before provider rank.
 Adequacy leads and provenance sits below it, so a small logo from the named
 site cannot displace a large photo from elsewhere.
 
@@ -202,6 +238,12 @@ fails if one is introduced.
 
 There is no answer-time fallback that publishes provider links as images.
 Publication still requires a validated, model-selected candidate.
+
+The Streamlit transport forwards `answer_preview` operations to the active rich
+renderer. Draft text appears while a web answer is being generated, then the
+validated text replaces it. Previews never enter the saved partial answer or
+approval context. Send, resume, and Continue use the same replacement behavior;
+an error clears a visible draft.
 
 ## What to inspect when images look wrong
 

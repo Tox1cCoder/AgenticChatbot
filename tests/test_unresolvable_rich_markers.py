@@ -26,6 +26,34 @@ from app.core.rich_response import (
     strip_malformed_rich_markers,
 )
 
+
+def test_streamed_inline_visual_data_stays_private_at_every_chunk_boundary():
+    content = (
+        'Before <!--rich:visual:{"variant":"steps","title":"A","steps":[{"title":"B"}]}--> after'
+    )
+    for split in range(len(content)):
+        stream_filter = RichMarkerStreamFilter()
+        output = stream_filter.feed(content[:split])
+        output += stream_filter.feed(content[split:]) + stream_filter.flush()
+        assert output == "Before  after"
+
+
+def test_long_and_unfinished_visual_declarations_never_escape_the_stream_filter():
+    for size in (1500, 20000):
+        declaration = '<!--rich:visual:{"title":"' + "x" * size + '"}-->'
+        stream_filter = RichMarkerStreamFilter()
+        result = "".join(
+            stream_filter.feed(declaration[index : index + 31])
+            for index in range(0, len(declaration), 31)
+        )
+        result += stream_filter.feed("After") + stream_filter.flush()
+        assert result == "After"
+
+    stream_filter = RichMarkerStreamFilter()
+    assert stream_filter.feed('Before <!--rich:visual:{"title":"unfinished') == "Before "
+    assert stream_filter.flush() == ""
+
+
 MALFORMED = (
     "<!--rich:image:Franz Kafka Die Verwandlung 1915 Kurt Wolff cover:"
     "f3170e70-65ba-411a-8c59-bfad1e8fa9f7-->"

@@ -27,6 +27,7 @@ def _error(
     error_type: str,
     retryable: bool = False,
     status_code: int | None = None,
+    retry_after_seconds: int | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "error": message[:300],
@@ -38,6 +39,8 @@ def _error(
     }
     if status_code is not None:
         payload["status_code"] = status_code
+    if retry_after_seconds is not None:
+        payload["retry_after_seconds"] = retry_after_seconds
     return json.dumps(payload)
 
 
@@ -265,11 +268,26 @@ def brave_image_search(
     except httpx.HTTPStatusError as exc:
         status_code = exc.response.status_code
         error_type, retryable = _classify_http_status(status_code)
+        retry_after_seconds = None
+        if status_code == 429:
+            with contextlib.suppress(ValueError, AttributeError):
+                if (exc.response.json().get("error") or {}).get("code") == "QUOTA_LIMITED":
+                    retryable = False
+            if retryable:
+                headers = exc.response.headers
+                with contextlib.suppress(KeyError, ValueError):
+                    remaining = map(int, headers["X-RateLimit-Remaining"].split(","))
+                    resets = map(int, headers["X-RateLimit-Reset"].split(","))
+                    retry_after_seconds = max(
+                        (reset for left, reset in zip(remaining, resets, strict=True) if left <= 0),
+                        default=None,
+                    )
         return _error(
             f"Brave image search returned HTTP {status_code}.",
             error_type=error_type,
             retryable=retryable,
             status_code=status_code,
+            retry_after_seconds=retry_after_seconds,
         )
     except httpx.TransportError as exc:
         return _error(

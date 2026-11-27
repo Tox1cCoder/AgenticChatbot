@@ -20,7 +20,7 @@ def test_gallery_only_raises_the_model_image_limit() -> None:
     gallery = ResearchLimits.for_mode("agentic", visual_intent="gallery")
 
     assert normal.max_model_images == 4
-    assert gallery.max_model_images == 6
+    assert gallery.max_model_images == 8
     assert gallery.max_sources == normal.max_sources
     assert gallery.max_page_opens == normal.max_page_opens
 

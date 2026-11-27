@@ -9,14 +9,26 @@ import pytest
 
 from app.ai.research_budget import ResearchBudget
 from app.ai.tool_context import get_tool_context, tool_execution_context
-from app.ai.web_research.contracts import ProviderSource, ResearchRequest, ResearchScope
+from app.ai.web_research.contracts import (
+    ProviderImageCandidate,
+    ProviderSource,
+    ResearchRequest,
+    ResearchScope,
+)
+from app.ai.web_research.grounding import GroundingParser
 from app.ai.web_research.providers import ProviderResolver
 from app.ai.web_research.service import WebResearchService
 from app.ai.web_tools import create_web_open_tool, create_web_search_tool
+from tests.test_web_image_capacity_and_resolution import (
+    RecordingImageService,
+    ScriptedImages,
+    UnrelatedImages,
+)
 
 
 class _Session:
     mode = "quick"
+    page_opens_remaining = 2
 
     def __init__(self, bundle) -> None:
         self.bundle = bundle
@@ -101,6 +113,171 @@ def _search_args(query: str) -> dict:
 
 
 @pytest.mark.asyncio
+async def test_image_only_web_search_preserves_image_sources_and_skips_text_retrieval() -> None:
+    text = _SequenceText(("https://docs.test/plot",))
+    service = WebResearchService(
+        resolver=ProviderResolver(text=(text,), images=(UnrelatedImages(count=1),)),
+        image_service=RecordingImageService(),
+    )
+    scope = ResearchScope(
+        conversation_id=str(uuid4()), user_id=str(uuid4()), logical_turn_id=str(uuid4())
+    )
+    session = service.new_session(scope, ResearchBudget(), mode="quick")
+    args = {**_search_args("Alrest setting"), "image_query": "Alrest Cloud Sea screenshot"}
+
+    with tool_execution_context(web_research_session=session):
+        tool = create_web_search_tool()
+        visual = json.loads(await tool.ainvoke({**args, "search_text": False}))
+        assert text.calls == 0
+        assert visual["image_candidate_count"] == 1
+        assert [source["url"] for source in visual["sources"]] == ["https://gallery1.test/page"]
+        assert visual["failures"] == []
+
+        combined = json.loads(await tool.ainvoke(args))
+
+    assert text.calls == 1
+    assert [source["url"] for source in combined["sources"]] == ["https://docs.test/plot"]
+
+
+@pytest.mark.asyncio
+async def test_unused_illustrations_do_not_require_citations() -> None:
+    service = WebResearchService(
+        resolver=ProviderResolver(images=(UnrelatedImages(count=1),)),
+        image_service=RecordingImageService(),
+    )
+    scope = ResearchScope(
+        conversation_id=str(uuid4()), user_id=str(uuid4()), logical_turn_id=str(uuid4())
+    )
+    session = service.new_session(scope, ResearchBudget(), mode="quick")
+
+    await session.search(
+        ResearchRequest(
+            query="Alrest setting",
+            objective="illustrate the Cloud Sea",
+            search_text=False,
+            image_query="Alrest Cloud Sea screenshot",
+        )
+    )
+
+    assert session.source_registry.resolve("S1") is not None
+    assert session.answer_sources == ()
+    assert session.published_sources(("S1",)) == (session.source_registry.resolve("S1"),)
+
+    session.model_evidence_blocks()
+    selected = GroundingParser(session).resolve("A known explanation. [[image:I1]]")
+    assert selected.selected_image_ids == ("I1",)
+    assert selected.rich_items[0]["payload"]["source_url"] == str(
+        session.source_registry.resolve("S1").url
+    )
+    assert selected.source_ids == ()
+    assert session.published_sources(selected.source_ids) == ()
+
+
+@pytest.mark.asyncio
+async def test_independent_factual_queries_share_one_search_round_and_source_window():
+    import asyncio
+
+    from app.ai.web_research.providers import ProviderFailure
+
+    class Text:
+        name = "tavily"
+        health_key = "tavily:batch"
+
+        def __init__(self):
+            self.queries = []
+            self.ready = asyncio.Event()
+
+        async def search(self, request, *, query_index):
+            self.queries.append(request.query)
+            if len(self.queries) == 3:
+                self.ready.set()
+            await asyncio.wait_for(self.ready.wait(), timeout=2)
+            if request.query == "missing detail":
+                raise ProviderFailure("not_found", provider="tavily", retryable=False)
+            return tuple(
+                ProviderSource(
+                    provider="tavily",
+                    url=f"https://docs.test/{request.query.replace(' ', '-')}/{index}",
+                    rank=index + 1,
+                    query_index=query_index,
+                )
+                for index in range(4)
+            )
+
+    text = Text()
+    service = WebResearchService(resolver=ProviderResolver(text=(text,)))
+    scope = ResearchScope(
+        conversation_id=str(uuid4()), user_id=str(uuid4()), logical_turn_id=str(uuid4())
+    )
+    session = service.new_session(scope, ResearchBudget(), mode="quick")
+    with tool_execution_context(web_research_session=session):
+        result = json.loads(
+            await create_web_search_tool().ainvoke(
+                {
+                    **_search_args("two related stories"),
+                    "text_queries": ["first story", "second story", "missing detail"],
+                }
+            )
+        )
+
+    assert set(text.queries) == {"first story", "second story", "missing detail"}
+    assert result["searches_used"] == 1
+    assert [source["url"] for source in result["sources"][:4]] == [
+        "https://docs.test/first-story/0",
+        "https://docs.test/second-story/0",
+        "https://docs.test/first-story/1",
+        "https://docs.test/second-story/1",
+    ]
+    assert [failure["code"] for failure in result["failures"]] == ["not_found"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("combined", [True, False])
+@pytest.mark.parametrize("page", ["https://gallery1.test/page", "https://gallery1.test/wiki/กรุงเทพ"])
+async def test_text_evidence_replaces_an_image_page_description_and_reaches_the_model(
+    combined, page
+):
+    service = WebResearchService(
+        resolver=ProviderResolver(
+            text=(_SequenceText((page,)),),
+            images=(ScriptedImages((ProviderImageCandidate(
+                provider="brave", image_url="https://cdn.test/picture.png",
+                source_url=page, rank=1,
+            ),)),),
+        ),
+        image_service=RecordingImageService(),
+    )
+    scope = ResearchScope(
+        conversation_id=str(uuid4()), user_id=str(uuid4()), logical_turn_id=str(uuid4())
+    )
+    session = service.new_session(scope, ResearchBudget(), mode="quick")
+    with tool_execution_context(web_research_session=session):
+        tool = create_web_search_tool()
+        result = json.loads(await tool.ainvoke({
+            **_search_args("a visual subject"), "search_text": combined,
+            "image_query": "a subject picture", "visual_intent": "figure",
+        }))
+        if not combined:
+            result = json.loads(await tool.ainvoke(_search_args("the central factual question")))
+
+    assert result["sources"][0]["source_id"] == "S1"
+    assert result["sources"][0]["snippet"] == "evidence " * 200
+    assert session.source_registry.resolve("S1").snippet == "evidence " * 200
+    assert session.source_registry.resolve("S1").status == "search_result"
+    assert session.prepared_images["I1"].record.source_id == "S1"
+
+
+@pytest.mark.asyncio
+async def test_skipping_text_requires_a_visual_request() -> None:
+    session = _real_session()
+
+    with tool_execution_context(web_research_session=session), pytest.raises(ValueError):
+        await create_web_search_tool().ainvoke(
+            {**_search_args("Alrest setting"), "search_text": False}
+        )
+
+
+@pytest.mark.asyncio
 async def test_each_search_returns_only_the_sources_it_newly_admitted() -> None:
     """A tool result used to repeat the whole accumulated registry."""
 
@@ -136,6 +313,24 @@ async def test_open_reports_the_page_it_opened_even_though_it_was_already_known(
 
 
 @pytest.mark.asyncio
+async def test_web_tools_report_remaining_page_opens_before_another_model_call() -> None:
+    session = _real_session()
+
+    with tool_execution_context(web_research_session=session):
+        searched = json.loads(
+            await create_web_search_tool().ainvoke(_search_args("first distinct subject"))
+        )
+        opened = json.loads(
+            await create_web_open_tool().ainvoke(
+                {"urls": ["S1", "S2"], "question": "What do the pages say?"}
+            )
+        )
+
+    assert searched["page_opens_remaining"] == 2
+    assert opened["page_opens_remaining"] == 0
+
+
+@pytest.mark.asyncio
 async def test_snippets_are_bounded_by_status_so_a_deep_read_survives() -> None:
     session = _real_session()
 
@@ -149,8 +344,28 @@ async def test_snippets_are_bounded_by_status_so_a_deep_read_survives() -> None:
             )
         )
 
-    assert len(searched["sources"][0]["snippet"]) == 1200
+    assert len(searched["sources"][0]["snippet"]) == 1800
     assert len(opened["sources"][0]["snippet"]) == 3000
+
+
+@pytest.mark.asyncio
+async def test_long_search_excerpts_share_the_existing_inline_payload_budget() -> None:
+    service = WebResearchService(resolver=ProviderResolver(text=(
+        _SequenceText(tuple(f"https://evidence.test/{index}" for index in range(8))),
+    )))
+    scope = ResearchScope(
+        conversation_id=str(uuid4()), user_id=str(uuid4()), logical_turn_id=str(uuid4())
+    )
+    session = service.new_session(scope, ResearchBudget(), mode="agentic")
+    with tool_execution_context(web_research_session=session):
+        raw = await create_web_search_tool().ainvoke({
+            **_search_args("eight supporting sources"), "max_results": 8,
+        })
+
+    sources = json.loads(raw)["sources"]
+    assert len(sources) == 8
+    assert sum(len(source["snippet"]) for source in sources) == 12000
+    assert len(raw) < 16000
 
 
 @pytest.mark.asyncio
@@ -347,3 +562,4 @@ async def test_a_blank_image_query_beside_targets_is_treated_as_absent(blank: st
     assert session.requests[0].image_query is None
     assert len(session.requests[0].image_targets) == 3
     assert "Omit" in create_web_search_tool().args_schema.model_fields["image_query"].description
+

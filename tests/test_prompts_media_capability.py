@@ -72,17 +72,16 @@ def test_non_answer_prompts_stay_free_of_media_instructions() -> None:
         assert "Media and visuals:" not in prompt
 
 
-def test_list_entries_request_one_image_target_each_in_answer_order() -> None:
-    """Implicit visual needs in a list are per entry, not one picture for the topic."""
+def test_image_targets_cover_concrete_visual_subjects_across_a_broad_answer() -> None:
 
     snippet = prompts.MEDIA_CAPABILITY_SNIPPET
     description = WEB_SEARCH_DESCRIPTION
 
     for text in (snippet, description):
         assert "image_targets" in text
-        assert "answer order" in text
-        assert "one target per useful entry" in text
-    assert "beside that entry" in snippet
-    assert "omit" in snippet
+        assert "distinct visual subjects" in text or "several useful visual subjects" in text
+        assert "broad topic can need several targets" in text.lower()
+    assert "beside the passages they explain" in snippet
+    assert "Selecting none is normal" in snippet
     assert "image_query" in snippet, "one subject or a group image stays on image_query"
-    assert "beside that entry" in description
+    assert "avoid combining a cast, location, and theme into one query" in description

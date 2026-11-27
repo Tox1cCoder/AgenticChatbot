@@ -93,3 +93,17 @@ def test_admit_returns_nothing_when_every_candidate_is_already_known() -> None:
     registry.admit((_provider_source("https://example.com/a"),))
 
     assert registry.admit((_provider_source("https://example.com/a"),)) == ()
+
+
+def test_refresh_preserves_identity_and_does_not_replace_an_opened_excerpt() -> None:
+    registry = SourceRegistry(max_sources=1)
+    initial = _provider_source("https://example.com/a")
+    registry.admit((initial,))
+    factual = initial.model_copy(update={"snippet": "Retrieved factual evidence", "query_index": 2})
+
+    assert registry.admit((factual,), refresh_existing=True) == ()
+    assert registry.resolve("S1").snippet == "Retrieved factual evidence"
+    registry.mark_opened("S1", snippet="Full opened passage")
+    registry.admit((factual,), refresh_existing=True)
+    assert registry.resolve("S1").snippet == "Full opened passage"
+    assert registry.resolve("S1").status == "opened"

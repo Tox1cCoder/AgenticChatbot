@@ -48,6 +48,12 @@ _PRIVATE_PAUSE_FIELDS = frozenset(
 def legacy_event_from_v3(event: V3StreamEvent) -> dict[str, Any] | None:
     if event.type == "message_delta":
         return {"type": "token", "content": event.data.get("text", "")}
+    if event.type == "answer_preview":
+        return {
+            "type": "answer_preview",
+            "operation": event.data.get("operation", "append"),
+            "content": event.data.get("text", ""),
+        }
     if event.type == "reasoning_delta":
         return {"type": "thinking", "content": event.data.get("text", "")}
     if event.type == "tool_call_available":

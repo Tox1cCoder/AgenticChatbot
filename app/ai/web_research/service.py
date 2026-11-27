@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import zip_longest
 from typing import Any, TypeVar
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -79,9 +80,8 @@ _CONFIDENCE_PRIORITY = {"high": 3, "medium": 2, "low": 1}
 #: Provider attempts one research session may spend on batched image targets,
 #: failed attempts included.
 _MAX_IMAGE_TARGET_ATTEMPTS = 6
-#: Minimum seconds between batched image request starts: Brave's per-second
-#: limit is the binding constraint, and the batch is sequential anyway.
-_IMAGE_TARGET_INTERVAL = 1.0
+#: Leave slack for different transport times in Brave's one-second arrival window.
+_IMAGE_TARGET_INTERVAL = 1.2
 #: Seconds one batch may spend discovering, measured from the image branch start.
 _IMAGE_TARGET_DEADLINE = 12.0
 _RATE_LIMIT_CODES = frozenset({"rate_limit", "rate_limited"})
@@ -97,6 +97,7 @@ def _image_candidate_priority(
     candidate: ProviderImageCandidate,
     *,
     preferred: bool,
+    targeted: bool = False,
 ) -> tuple[int, int, int, int, int]:
     """Order candidates by usable quality. Resolution adequacy dominates.
 
@@ -107,10 +108,9 @@ def _image_candidate_priority(
     the named site would displace a 4000x3000 photo. Provenance breaks ties
     between comparable images; it does not buy a small one a window slot.
 
-    This is a *quality* ordering and nothing more. It cannot tell a team photo
-    from a roster infographic, and a large graphic will outrank a smaller
-    photo. Matching the requested visual form is the answer model's judgement,
-    made from the pixels plus the explicit IMAGE TARGET line.
+    For a named target, prefer the provider's query ranking once an image is
+    large enough. The inspected pixels still determine whether it matches
+    the requested subject and visual form.
     """
 
     confidence = _CONFIDENCE_PRIORITY.get(str(candidate.confidence or "").lower(), 0)
@@ -118,7 +118,8 @@ def _image_candidate_priority(
     height = candidate.height or 0
     adequate = int(max(width, height) >= _ADEQUATE_EDGE)
     area = width * height
-    return (-adequate, -confidence, -int(preferred), -area, candidate.rank)
+    order = (candidate.rank, -area) if targeted else (-area, candidate.rank)
+    return (-adequate, -confidence, -int(preferred), *order)
 
 
 def _host_allowed(candidate: ProviderImageCandidate, allowed: tuple[str, ...]) -> bool:
@@ -272,6 +273,7 @@ class WebResearchSession:
         self._text_source_ids: set[str] = set()
         self._admitted_image_sources = 0
         self._image_only_source_ids: set[str] = set()
+        self._publish_active_image_sources = False
         self._omitted_source_urls: set[str] = set()
         self._operation_index = 0
         #: Prepared images plus the latest provider cohort, ranked on demand.
@@ -366,18 +368,19 @@ class WebResearchSession:
             self._visual_intent = request.visual_intent
         self._operation_index += 1
         operation_index = self._operation_index
+        query_request = WebSearchRequest(
+            query=request.query,
+            objective=request.objective,
+            freshness=request.freshness,
+            topic=request.topic,
+            start_date=request.start_date,
+            end_date=request.end_date,
+            locale=request.locale,
+            include_domains=list(request.include_domains),
+            max_results=request.max_results,
+        )
         normalized = normalize_web_search(
-            WebSearchRequest(
-                query=request.query,
-                objective=request.objective,
-                freshness=request.freshness,
-                topic=request.topic,
-                start_date=request.start_date,
-                end_date=request.end_date,
-                locale=request.locale,
-                include_domains=list(request.include_domains),
-                max_results=request.max_results,
-            ),
+            query_request,
             now=self.service.now(),
             configured_max_results=self.limits.max_sources,
         )
@@ -388,8 +391,16 @@ class WebResearchSession:
             normalized = normalized.model_copy(
                 update={"max_results": min(normalized.max_results, text_room)}
             )
+        text_requests = [
+            normalize_web_search(
+                query_request.model_copy(update={"query": query}),
+                now=self.service.now(),
+                configured_max_results=normalized.max_results,
+            )
+            for query in request.text_queries
+        ] or [normalized]
         quota_failures: tuple[ResearchFailure, ...] = ()
-        if text_room == 0:
+        if request.search_text and text_room == 0:
             quota_failures = (
                 ResearchFailure(
                     operation="search",
@@ -421,6 +432,8 @@ class WebResearchSession:
             # Brave answers per locale, and target results are cached per
             # locale, so a batch in another locale is a different search.
             *((_normalized_locale(request),) if targets else ()),
+            *(("images_only",) if not request.search_text else ()),
+            *(query.query for query in text_requests if request.text_queries),
         )
         text_key = (normalize_query_tokens(normalized.query), search_scope)
         refusal = self.budget.reserve_search(normalized.query, scope=search_scope)
@@ -439,18 +452,21 @@ class WebResearchSession:
             )
 
         text_task = (
-            asyncio.create_task(
-                self._call_chain(
-                    self.resolver.text,
-                    operation="search",
-                    invoke=lambda provider: provider.search(
-                        normalized, query_index=operation_index
-                    ),
+            asyncio.gather(
+                *(
+                    self._call_chain(
+                        self.resolver.text,
+                        operation="search",
+                        invoke=lambda provider, query=query: provider.search(
+                            query, query_index=operation_index
+                        ),
+                    )
+                    for query in text_requests
                 )
             )
             # A resubmitted partial batch retries its images; its text
             # already reached the transcript.
-            if text_room and text_key not in self._answered_text_searches
+            if request.search_text and text_room and text_key not in self._answered_text_searches
             else None
         )
         image_task: asyncio.Task[Any] | None = None
@@ -465,7 +481,7 @@ class WebResearchSession:
                 )
             )
         try:
-            text_result = await text_task if text_task is not None else ((), (), ())
+            text_results = await text_task if text_task is not None else ()
             image_result = await image_task if image_task is not None else ((), (), ())
         except BaseException:
             # Cancelled, or failed, while awaiting the text half: the image half
@@ -473,10 +489,21 @@ class WebResearchSession:
             for task in (text_task, image_task):
                 if task is not None:
                     task.cancel()
+            await asyncio.gather(
+                *(task for task in (text_task, image_task) if task is not None),
+                return_exceptions=True,
+            )
             self.budget.release_search(normalized.query, scope=search_scope)
             raise
 
-        text_records, text_failures, text_providers = text_result
+        text_records = tuple(
+            record
+            for cohort in zip_longest(*(result[0] for result in text_results))
+            for record in cohort
+            if record is not None
+        )
+        text_failures = tuple(failure for result in text_results for failure in result[1])
+        text_providers = tuple(provider for result in text_results for provider in result[2])
         image_cohorts, image_failures, image_providers = image_result
         if not targets:
             image_cohorts = ((None, image_cohorts),)
@@ -517,11 +544,15 @@ class WebResearchSession:
                 continue
             text_urls.add(url)
             text_candidates.append(candidate)
-        self.source_registry.admit(text_candidates, max_new_sources=text_room)
+        self.source_registry.admit(
+            text_candidates, max_new_sources=text_room, refresh_existing=True
+        )
+        operation_text_ids: set[str] = set()
         for candidate in text_candidates:
             record = self.source_registry.resolve(candidate.url)
             if record is not None:
                 self._text_source_ids.add(record.source_id)
+                operation_text_ids.add(record.source_id)
         for candidate in text_records:
             record = self.source_registry.resolve(candidate.url)
             if record is None:
@@ -538,7 +569,10 @@ class WebResearchSession:
             operation_source_ids=tuple(
                 record.source_id
                 for record in self.source_registry.records
-                if record.source_id not in previous_source_ids
+                if (
+                    record.source_id not in previous_source_ids
+                    or record.source_id in operation_text_ids
+                )
             ),
             visual_intent=request.visual_intent,
             failures=(
@@ -564,6 +598,10 @@ class WebResearchSession:
                 )
         return bundle
 
+    @property
+    def page_opens_remaining(self) -> int:
+        return max(0, self.limits.max_page_opens - len(self._opened_urls))
+
     async def _open(self, source_ids_or_urls: Sequence[str], question: str) -> WebEvidenceBundle:
         self._operation_index += 1
         operation_index = self._operation_index
@@ -579,8 +617,7 @@ class WebResearchSession:
             if url and url not in self._opened_urls and url not in requested:
                 requested.append(url)
 
-        remaining = max(0, self.limits.max_page_opens - len(self._opened_urls))
-        requested = requested[:remaining]
+        requested = requested[: self.page_opens_remaining]
         if not requested:
             return self._bundle(
                 operation_index,
@@ -650,15 +687,15 @@ class WebResearchSession:
         failure the model is told about.
         """
 
+        if request.visual_intent != "none":
+            self._latest_image_targets = request.image_targets
+            self._latest_image_query = request.image_query
+            self._latest_image_objective = request.objective
         populated = [(target, records) for target, records in cohorts if records]
         if not populated:
             return ()
-        targeted = any(target is not None for target, _records in populated)
-        self._latest_image_query = None if targeted else request.image_query
-        self._latest_image_targets = tuple(
-            target for target, _records in cohorts if target is not None
-        )
-        self._latest_image_objective = request.objective
+        self._publish_active_image_sources = request.search_text
+        targeted = bool(request.image_targets)
         self._latest_candidate_slots.clear()
         # Keep inspected/prepared candidates, not unexamined leftovers from
         # unrelated searches. Stable S# and I# references are never recycled.
@@ -686,7 +723,7 @@ class WebResearchSession:
                     sorted(
                         pooled,
                         key=lambda candidate: _image_candidate_priority(
-                            candidate, preferred=_host_allowed(candidate, allowed)
+                            candidate, preferred=_host_allowed(candidate, allowed), targeted=True
                         ),
                     )
                 )
@@ -796,7 +833,9 @@ class WebResearchSession:
             item: tuple[tuple[str, str], ProviderImageCandidate],
         ) -> tuple[int, int, int, int, int]:
             return _image_candidate_priority(
-                item[1], preferred=item[0] in self._preferred_candidate_keys
+                item[1],
+                preferred=item[0] in self._preferred_candidate_keys,
+                targeted=item[0] in self._candidate_targets,
             )
 
         by_target: dict[int, list[tuple[tuple[str, str], ProviderImageCandidate]]] = {}
@@ -812,6 +851,16 @@ class WebResearchSession:
         passes: list[tuple[int, int, tuple[tuple[str, str], ProviderImageCandidate]]] = []
         for slot, group in by_target.items():
             group.sort(key=quality)
+            if self._latest_image_targets:
+                host_counts: dict[str, int] = {}
+                ranked = []
+                for item in group:
+                    host = bare_host(item[1].source_url).removeprefix("www.")
+                    repeats = host_counts.get(host, 0)
+                    host_counts[host] = repeats + 1
+                    score = quality(item)
+                    ranked.append(((*score[:3], repeats, *score[3:]), item))
+                group = [item for _score, item in sorted(ranked, key=lambda entry: entry[0])]
             passes.extend((depth, slot, item) for depth, item in enumerate(group))
         passes.sort(key=lambda entry: (entry[0], entry[1]))
         older.sort(key=quality)
@@ -1117,15 +1166,20 @@ class WebResearchSession:
     def published_sources(self, cited_source_ids: Sequence[str] = ()) -> tuple[SourceRecord, ...]:
         """Sources worth showing a reader.
 
-        Text pages, opened pages, image pages backing an active image, and any
-        page the answer actually cited.
+        Include text and opened pages, cited pages, and active images from a
+        combined search. Illustration-only candidates do not trigger a citation
+        repair when the model leaves them out of the answer.
 
         The registry preserves previously offered image pages after their
         images leave the vision window. Explicitly cited pages remain published
         so references to retained images cannot produce dangling citations.
         """
 
-        active = {prepared.record.source_id for prepared in self.prepared_images.values()}
+        active = (
+            {prepared.record.source_id for prepared in self.prepared_images.values()}
+            if self._publish_active_image_sources
+            else set()
+        )
         cited = set(cited_source_ids)
         return tuple(
             record
@@ -1171,7 +1225,8 @@ class WebResearchSession:
                 label = (
                     f"{head}\nRequested subject: {target.label}. "
                     f"Requested visual: {target.query}. "
-                    "Select it only if its pixels show this subject in this form."
+                    "Inspect the subject and use this image beside a passage it illustrates. "
+                    "The query is a search hint; follow the user's visual requirements."
                 )
             blocks.extend(
                 (
@@ -1350,11 +1405,9 @@ class WebResearchSession:
     ) -> tuple[tuple[TargetCohort, ...], tuple[ResearchFailure, ...], tuple[str, ...]]:
         """Discover one cohort per named target, sequentially and within budget.
 
-        Each target is one provider attempt with no retry and no supplemental
-        domain probe. A query this session already attempted is not sent again;
-        its held result, if any, is reused. Completed cohorts survive a spent
-        attempt budget, a rate limit, and the discovery deadline, each of which
-        ends the batch with a bounded failure code. Cancellation propagates.
+        Reuse completed targets and keep their cohorts when capacity runs out.
+        Recover once from a short provider reset within the existing batch
+        deadline and attempt allowance.
         """
 
         started = self.service.clock()
@@ -1362,6 +1415,7 @@ class WebResearchSession:
         failures: list[ResearchFailure] = []
         providers: list[str] = []
         stop_code: str | None = None
+        stop_batch = False
         for target in request.image_targets:
             query_key = _target_cache_key(request, target)
             if query_key in self._attempted_target_queries:
@@ -1369,25 +1423,42 @@ class WebResearchSession:
                 if held:
                     cohorts.append((target, held))
                 continue
-            if self._image_target_attempts >= _MAX_IMAGE_TARGET_ATTEMPTS:
-                stop_code = "image_target_limit"
+            for attempt in range(2):
+                if self._image_target_attempts >= _MAX_IMAGE_TARGET_ATTEMPTS:
+                    stop_code = "image_target_limit"
+                    break
+                remaining = await self._pace_target_start(started)
+                if remaining <= 0:
+                    stop_code = "image_target_deadline"
+                    break
+                outcome = await self._attempt_target(request, target, query_key, remaining)
+                if outcome is None:
+                    stop_code = "image_target_deadline"
+                    break
+                value, call_failures, used, invoked = outcome
+                providers.extend(used)
+                rate_limit = next(
+                    (failure for failure in call_failures if failure.code in _RATE_LIMIT_CODES),
+                    None,
+                )
+                if (
+                    not value
+                    and attempt == 0
+                    and rate_limit is not None
+                    and rate_limit.retryable
+                    and rate_limit.retry_after_seconds is not None
+                    and self._image_target_attempts < _MAX_IMAGE_TARGET_ATTEMPTS
+                ):
+                    wait = max(_IMAGE_TARGET_INTERVAL, rate_limit.retry_after_seconds)
+                    if self.service.clock() - started + wait < _IMAGE_TARGET_DEADLINE:
+                        await self.service.sleep(wait)
+                        continue
+                failures.extend(call_failures)
+                if value:
+                    cohorts.append((target, value))
+                stop_batch = not invoked or (not value and rate_limit is not None)
                 break
-            remaining = await self._pace_target_start(started)
-            if remaining <= 0:
-                stop_code = "image_target_deadline"
-                break
-            outcome = await self._attempt_target(request, target, query_key, remaining)
-            if outcome is None:
-                stop_code = "image_target_deadline"
-                break
-            value, call_failures, used, invoked = outcome
-            providers.extend(used)
-            failures.extend(call_failures)
-            if not invoked:
-                break
-            if value:
-                cohorts.append((target, value))
-            if any(failure.code in _RATE_LIMIT_CODES for failure in call_failures):
+            if stop_code or stop_batch:
                 break
         if stop_code is not None:
             failures.append(
@@ -1526,6 +1597,7 @@ class WebResearchSession:
                             provider=exc.provider,
                             code=exc.code,
                             retryable=exc.retryable,
+                            retry_after_seconds=exc.retry_after_seconds,
                         )
                     )
                     if exc.retryable:
