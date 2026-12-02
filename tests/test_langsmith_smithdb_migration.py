@@ -47,7 +47,6 @@ PRODUCTION_ROOTS = ("app", "scripts")
 CLIENT_CLASSES = (Client, AsyncClient)
 DECLARATION_FILES = ("pyproject.toml", "environment.yml", "requirements.txt")
 PRE_SMITHDB_RELEASES = ("0.3.45", "0.8.11", "0.9.8", "0.10.9", "0.10.14")
-SMITHDB_RELEASES = ("0.10.15", "0.10.18", "0.11.2")
 _SPECIFIER = re.compile(r"langsmith\s*((?:[<>=!~]=?[^,\s\"']+)(?:\s*,\s*[<>=!~]=?[^,\s\"']+)*)")
 
 
@@ -243,22 +242,25 @@ async def test_the_query_asks_for_the_largest_supported_page():
     assert runs.calls[0]["page_size"] == 1_000
 
 
-def test_installed_langsmith_supports_smithdb_queries():
-    assert Version(version("langsmith")) >= SMITHDB_FLOOR
-
-
 def _declared_specifier(filename: str) -> str:
     matches = _SPECIFIER.findall((ROOT / filename).read_text(encoding="utf-8"))
     assert len(matches) == 1, f"{filename} must declare langsmith exactly once, found {matches}"
     return matches[0]
 
 
+def test_installed_langsmith_matches_project_requirement():
+    permitted = SpecifierSet(_declared_specifier("pyproject.toml"))
+    assert permitted.contains(version("langsmith"))
+
+
 @pytest.mark.parametrize("filename", DECLARATION_FILES)
-def test_declared_langsmith_floor_excludes_pre_smithdb_releases(filename: str):
+def test_declared_langsmith_versions_allow_smithdb_frozen_pin(filename: str):
     permitted = SpecifierSet(_declared_specifier(filename))
+    frozen_version = Version(_declared_specifier("requirements.txt").removeprefix("=="))
 
     assert not [release for release in PRE_SMITHDB_RELEASES if permitted.contains(release)]
-    assert [release for release in SMITHDB_RELEASES if permitted.contains(release)]
+    assert frozen_version >= SMITHDB_FLOOR
+    assert permitted.contains(frozen_version)
 
 
 def _executable_source(source: str) -> str:
