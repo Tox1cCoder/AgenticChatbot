@@ -23,7 +23,7 @@ from uuid import uuid4
 import pytest
 from langsmith import AsyncClient, Client
 from langsmith._internal._beta_decorator import deprecated
-from langsmith._openapi_client.types.run import Run
+from langsmith.types.run import Run
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
