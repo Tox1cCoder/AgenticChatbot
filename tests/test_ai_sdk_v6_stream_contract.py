@@ -34,7 +34,8 @@ async def test_text_stream_maps_to_ui_message_chunks():
     async def source():
         yield make_event("message_delta", sequence=1, data={"text": "hel"})
         yield make_event("message_delta", sequence=2, data={"text": "lo"})
-        yield make_event("complete", sequence=3, data={"message": {"id": "m-1"}})
+        saved = {"id": "m-1", "content": "hello"}
+        yield make_event("complete", sequence=3, data={"message": saved})
 
     payloads = await _collect_payloads(source)
 
@@ -1097,3 +1098,148 @@ async def test_cancellation_emits_no_frames_and_propagates():
     assert len(frames) == sent_before_cancel
     assert not any("[DONE]" in frame for frame in frames)
     assert cleaned.is_set()
+
+
+# -- provisional answer text against the saved message --------------------------
+
+
+def _reconciles(payloads):
+    return [
+        p["data"]["content"]
+        for p in payloads
+        if p != "[DONE]" and p["type"] == "data-answer-reconcile"
+    ]
+
+
+def _deltas(payloads):
+    return "".join(p["delta"] for p in payloads if p != "[DONE]" and p["type"] == "text-delta")
+
+
+def _before_finish(payloads, part_type):
+    order = [p["type"] for p in payloads if p != "[DONE]"]
+    return order.index(part_type) < order.index("finish")
+
+
+@pytest.mark.asyncio
+async def test_a_superseded_live_answer_is_reconciled_to_the_saved_message():
+    """A retry after public text is withheld upstream; the saved answer replaces the partial."""
+
+    async def source():
+        yield make_event("message_delta", sequence=1, data={"text": "First attempt, cut "})
+        saved = {"id": "m-1", "content": "The retried, validated answer."}
+        yield make_event("complete", sequence=2, data={"message": saved})
+
+    payloads, state = await _collect_with_state(source)
+
+    assert _reconciles(payloads) == ["The retried, validated answer."]
+    assert _before_finish(payloads, "data-answer-reconcile")
+    assert _deltas(payloads) == "First attempt, cut "
+    assert state.outcome == "complete"
+
+
+@pytest.mark.asyncio
+async def test_a_live_answer_that_matches_the_saved_message_is_not_reconciled():
+    async def source():
+        yield make_event("message_delta", sequence=1, data={"text": "Same "})
+        yield make_event("message_delta", sequence=2, data={"text": "answer."})
+        saved = {"id": "m-1", "content": "Same answer."}
+        yield make_event("complete", sequence=3, data={"message": saved})
+
+    payloads, _ = await _collect_with_state(source)
+
+    assert _reconciles(payloads) == []
+
+
+@pytest.mark.asyncio
+async def test_an_answer_published_only_at_the_terminal_needs_no_reconcile():
+    """A tool-capable round withheld its text; the saved answer is the first text shown."""
+
+    async def source():
+        yield make_event("tool_call_available", sequence=1, tool_call_id="c-1", tool_name="x")
+        yield make_event("tool_execution_end", sequence=2, tool_call_id="c-1", tool_name="x")
+        saved = {"id": "m-1", "content": "Checked answer."}
+        yield make_event("complete", sequence=3, data={"message": saved})
+
+    payloads, _ = await _collect_with_state(source)
+
+    assert _reconciles(payloads) == []
+    assert _deltas(payloads) == "Checked answer."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ending",
+    ["error_event", "exception", "eof", "stopped"],
+)
+async def test_provisional_text_is_discarded_when_the_turn_does_not_complete(ending):
+    """Stop, failure and a lost stream never leave a draft looking like the answer."""
+
+    async def source():
+        yield make_event("message_delta", sequence=1, data={"text": "Unfinished"})
+        if ending == "error_event":
+            yield make_event("error", sequence=2, data={"error": "Generation failed"})
+        elif ending == "exception":
+            raise RuntimeError("provider failure")
+        elif ending == "stopped":
+            yield make_event(
+                "generation_status",
+                sequence=2,
+                data={"generation_id": "g-1", "status": "stopped", "version": 4},
+            )
+
+    payloads, _ = await _collect_with_state(source)
+
+    assert _reconciles(payloads) == [""]
+    order = [p["type"] for p in payloads if p != "[DONE]"]
+    assert order.index("data-answer-reconcile") < order.index("finish")
+    if "error" in order:
+        assert order.index("data-answer-reconcile") < order.index("error")
+
+
+@pytest.mark.asyncio
+async def test_a_turn_that_showed_no_text_sends_no_discard():
+    async def source():
+        yield make_event("error", sequence=1, data={"error": "Generation failed"})
+
+    payloads, _ = await _collect_with_state(source)
+
+    assert _reconciles(payloads) == []
+
+
+@pytest.mark.asyncio
+async def test_a_validated_pause_is_not_discarded_when_the_stream_then_ends():
+    """The saved partial settled the answer; the end of the stream must not erase it."""
+
+    async def source():
+        yield make_event("message_delta", sequence=1, data={"text": "Validated partial"})
+        yield make_event(
+            "message_end",
+            sequence=2,
+            message_id="m-1",
+            data={"message": {"id": "m-1", "content": "Validated partial"}},
+        )
+
+    payloads, state = await _collect_with_state(source)
+
+    assert _reconciles(payloads) == []
+    assert state.outcome == "paused"
+
+
+@pytest.mark.asyncio
+async def test_an_approval_pause_reconciles_to_its_saved_message():
+    async def source():
+        yield make_event("message_delta", sequence=1, data={"text": "Before approval"})
+        yield make_event(
+            "interrupt",
+            sequence=2,
+            data={
+                "thread_id": "t",
+                "interrupt": {"interrupt_id": "i"},
+                "message": {"id": "m-1", "content": "Waiting for approval."},
+            },
+        )
+
+    payloads, state = await _collect_with_state(source)
+
+    assert _reconciles(payloads) == ["Waiting for approval."]
+    assert state.outcome == "interrupt"

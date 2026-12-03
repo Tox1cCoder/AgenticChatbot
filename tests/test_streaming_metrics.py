@@ -269,3 +269,82 @@ def test_streaming_metrics_are_exposed_for_scraping():
 
     assert response.status_code == 200
     assert 'ai_sdk_stream_end_total{operation="chat",outcome="complete"} 1.0' in response.text
+
+
+# -- first activity, beside first answer -------------------------------------------
+
+
+def _first_activity(metrics: StreamingMetrics, operation: str = "chat") -> float:
+    return _sample(metrics, "ai_sdk_stream_first_activity_seconds_count", operation=operation)
+
+
+def test_first_activity_labels_are_bounded():
+    metrics = _metrics()
+    metrics.record_first_activity(0.1, operation="conversation 42: tell me a secret")
+
+    rendered = metrics.render().decode()
+
+    assert 'ai_sdk_stream_first_activity_seconds_count{operation="other"} 1.0' in rendered
+    assert "secret" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_acceptance_is_the_first_activity_and_not_an_answer():
+    metrics = _metrics()
+
+    async def source():
+        yield make_event(
+            "run_start", sequence=1, data={"generation_id": "g-1", "status": "running"}
+        )
+        yield make_event("error", sequence=2, data={"error": "x"})
+
+    await _drain(source, metrics, operation="continue")
+
+    assert _first_activity(metrics, "continue") == 1
+    assert _sample(metrics, "ai_sdk_stream_first_answer_seconds_count", operation="continue") == 0
+
+
+@pytest.mark.asyncio
+async def test_a_tool_start_is_activity_and_is_recorded_once():
+    metrics = _metrics()
+
+    async def source():
+        yield make_event(
+            "tool_call_available", sequence=1, tool_call_id="c", tool_name="web_search"
+        )
+        yield make_event("tool_execution_end", sequence=2, tool_call_id="c", tool_name="web_search")
+        yield make_event("message_delta", sequence=3, data={"text": "answer"})
+        saved = {"id": "m-1", "content": "answer"}
+        yield make_event("complete", sequence=4, data={"message": saved})
+
+    await _drain(source, metrics)
+
+    assert _first_activity(metrics) == 1
+    assert _sample(metrics, "ai_sdk_stream_first_answer_seconds_count", operation="chat") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_keepalive_or_the_response_preamble_is_never_activity():
+    metrics = _metrics()
+
+    async def source():
+        yield make_event("heartbeat", sequence=0)
+        yield make_event("error", sequence=1, data={"error": "x"})
+
+    frames = await _drain(source, metrics)
+
+    assert ": keepalive\n\n" in frames
+    assert _first_activity(metrics) == 0
+
+
+@pytest.mark.asyncio
+async def test_answer_text_with_no_earlier_activity_is_the_first_activity():
+    metrics = _metrics()
+
+    async def source():
+        yield make_event("message_delta", sequence=1, data={"text": "hi"})
+        yield make_event("complete", sequence=2, data={"message": {"id": "m-1", "content": "hi"}})
+
+    await _drain(source, metrics)
+
+    assert _first_activity(metrics) == 1

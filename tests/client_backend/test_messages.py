@@ -524,3 +524,81 @@ async def test_ai_sdk_proxies_forward_the_web_stream_capability(operation, key):
     assert forwarded[0]["inlineRichResponseV1"] is True
     assert forwarded[0]["device_id"] == "device-123"
     assert "deviceId" not in forwarded[0]
+
+
+# ---------------------------------------------------------------------------
+# Reply only reaches the server through the sidecar
+# ---------------------------------------------------------------------------
+
+
+REPLY = "answer_only"
+
+
+class _CapturingUpstream:
+    """The real ServerAPIClient, with the socket replaced by a recorder."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, dict]] = []
+
+    def stream(self, method, path, **kwargs):
+        self.sent.append((path, kwargs.get("json")))
+
+        class _Response:
+            status_code = 200
+
+            async def aiter_bytes(self):
+                yield b'data: {"type":"start"}\n\ndata: [DONE]\n\n'
+
+            async def aread(self):
+                return b""
+
+        class _Stream:
+            async def __aenter__(self):
+                return _Response()
+
+            async def __aexit__(self, *exc_info):
+                return False
+
+        return _Stream()
+
+
+async def _real_server_client(monkeypatch) -> tuple[object, _CapturingUpstream]:
+    from client_backend.services.server_api import ServerAPIClient
+
+    client = ServerAPIClient(base_url="http://upstream.test", timeout=5)
+    client._tokens = type("Tokens", (), {"access_token": "fixture-token"})()
+    http_client = await client._get_client()
+    upstream = _CapturingUpstream()
+    monkeypatch.setattr(http_client, "stream", upstream.stream)
+    return client, upstream
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "body"),
+    [
+        ("ai_sdk", {"messages": [{"role": "user", "content": "hi"}], "responseMode": REPLY}),
+        ("internal", {"conversationId": "c-1", "content": "hi", "responseMode": REPLY}),
+        ("internal", {"conversationId": "c-1", "content": "hi", "response_mode": REPLY}),
+    ],
+    ids=["ai-sdk-camel", "internal-camel", "internal-snake"],
+)
+async def test_the_sidecar_forwards_the_response_mode_unchanged(monkeypatch, route, body):
+    """The sidecar is an allowlist proxy in places; this field must not be one it drops."""
+    bridge = _BridgeStub()
+    client, upstream = await _real_server_client(monkeypatch)
+    monkeypatch.setattr(messages_api, "get_runtime_bridge", lambda: bridge)
+    monkeypatch.setattr(messages_api, "get_upstream_auth_service", lambda: _AuthServiceStub())
+    monkeypatch.setattr(messages_api, "get_server_client", lambda: client)
+    monkeypatch.setattr(common_api, "get_runtime_bridge", lambda: bridge)
+
+    if route == "ai_sdk":
+        response = await messages_api.ai_sdk_chat("conversation-1", dict(body), _session=_session())
+    else:
+        response = await messages_api.create_message_stream(dict(body), _session=_session())
+    await _collect_streaming_body(response)
+
+    ((path, forwarded),) = upstream.sent
+    assert path == ("/api/chat/conversation-1" if route == "ai_sdk" else "/messages/stream")
+    mode_key = "response_mode" if "response_mode" in body else "responseMode"
+    assert forwarded[mode_key] == "answer_only"
