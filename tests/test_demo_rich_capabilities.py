@@ -378,6 +378,9 @@ class _RecordingRenderer:
     def finalize(self, message: dict[str, Any] | None) -> None:
         self.calls.append(("finalize", message))
 
+    def discard(self) -> None:
+        self.calls.append(("discard", None))
+
 
 def test_continue_stream_applies_live_rich_items_to_the_renderer(monkeypatch):
     demo, _ = _import_demo(monkeypatch)
@@ -535,3 +538,120 @@ def test_a_fresh_offer_issued_during_the_epoch_survives_the_refusal(monkeypatch)
     snapshot = stub.session_state.generation_snapshot
     assert snapshot["continuation_id"] == NEXT_CONTINUATION_ID
     assert demo.generation_controls(snapshot)["continue"] == "enabled"
+
+
+# ---------------------------------------------------------------------------
+# first response: progress, Reply only, and provisional text
+# ---------------------------------------------------------------------------
+
+
+def _quiet_renderer(demo, stub):
+    class _Slot:
+        def markdown(self, _text):
+            pass
+
+    class _Root:
+        def container(self):
+            return nullcontext()
+
+    stub.empty = lambda: _Slot()
+    return demo._StreamingRichResponseRenderer(_Root(), message_key="provisional")
+
+
+def test_acceptance_shows_working(monkeypatch):
+    demo, _ = _import_demo(monkeypatch)
+
+    label = demo._stream_activity_label({"type": "generation_start", "generation_id": "g-1"})
+
+    assert label == "Working..."
+
+
+@pytest.mark.parametrize(
+    ("name", "label"),
+    [
+        ("web_search", "Searching the web..."),
+        ("web_open", "Reading a web page..."),
+        ("search_documents", "Searching your documents..."),
+        ("lookup_weather", "Running lookup_weather..."),
+        ("dispatch_subagents", "Subagents: dispatching..."),
+    ],
+)
+def test_a_started_tool_shows_what_is_happening(monkeypatch, name, label):
+    demo, _ = _import_demo(monkeypatch)
+    event = {"type": "tool", "phase": "start", "name": name}
+
+    assert demo._stream_activity_label(event) == label
+    assert demo._format_stream_tool_status_label(event) == label
+
+
+def test_a_finished_tool_says_so(monkeypatch):
+    demo, _ = _import_demo(monkeypatch)
+    event = {"type": "tool", "phase": "end", "state": "completed", "name": "web_search"}
+
+    assert demo._stream_activity_label(event) == "Finished web_search"
+
+
+@pytest.mark.parametrize("event_type", ["token", "heartbeat", "sources", "complete"])
+def test_other_events_leave_the_status_alone(monkeypatch, event_type):
+    demo, _ = _import_demo(monkeypatch)
+
+    assert demo._stream_activity_label({"type": event_type}) is None
+
+
+def test_reply_only_is_sent_only_when_chosen(monkeypatch):
+    demo, stub = _import_demo(monkeypatch)
+
+    assert demo._response_mode_payload() == {}
+    stub.session_state.reply_only_mode = True
+    assert demo._response_mode_payload() == {"responseMode": "answer_only"}
+
+
+def test_the_send_path_carries_the_response_mode(monkeypatch):
+    demo, _ = _import_demo(monkeypatch)
+    source = demo.__loader__.get_source("demo")
+
+    send_body = source.split('"conversationId": st.session_state.current_conversation_id,', 1)[1]
+    send_body = send_body.split("}", 1)[0]
+    assert "**_response_mode_payload()" in send_body
+
+
+def test_discard_drops_streamed_answer_text(monkeypatch):
+    demo, stub = _import_demo(monkeypatch)
+    renderer = _quiet_renderer(demo, stub)
+    renderer.append_text("Shown before ")
+    renderer.append_text("the failure")
+
+    renderer.discard()
+
+    assert renderer.state.accumulated_text == ""
+
+
+def test_a_failed_continuation_discards_its_streamed_text(monkeypatch):
+    demo, stub = _import_demo(monkeypatch)
+    renderer = _quiet_renderer(demo, stub)
+
+    result = demo.consume_continue_stream(
+        iter([{"type": "token", "content": "Unfinished"}, {"type": "error", "error": "failed"}]),
+        renderer,
+    )
+
+    assert result["error"] == "failed"
+    assert renderer.state.accumulated_text == ""
+
+
+def test_a_superseded_stream_ends_showing_the_saved_message(monkeypatch):
+    """A retry's text is withheld upstream; ``complete`` carries the saved answer."""
+    demo, stub = _import_demo(monkeypatch)
+    renderer = _quiet_renderer(demo, stub)
+
+    demo.consume_continue_stream(
+        iter(
+            [
+                {"type": "token", "content": "First attempt, cut "},
+                {"type": "complete", "message": {"id": "a1", "content": "Saved answer."}},
+            ]
+        ),
+        renderer,
+    )
+
+    assert renderer.state.accumulated_text == "Saved answer."

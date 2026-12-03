@@ -3228,7 +3228,7 @@ def consume_continue_stream(events, renderer=None) -> dict[str, Any]:
         elif event_type == "error":
             result["error"] = str(event.get("error") or "The continuation failed.")
             if renderer is not None:
-                renderer.append_text("", preview=True, operation="clear")
+                renderer.discard()
 
     result["text"] = accumulated
     return result
@@ -8018,12 +8018,44 @@ def _has_live_trace_panel_content() -> bool:
     )
 
 
+#: What a started tool means to the reader. Unlisted tools show their name.
+_TOOL_ACTIVITY_LABELS = {
+    "web_search": "Searching the web...",
+    "web_open": "Reading a web page...",
+    "search_documents": "Searching your documents...",
+}
+
+
 def _format_stream_tool_status_label(tool_event: dict[str, Any]) -> str:
     tool_name = str(tool_event.get("name") or "unknown")
     phase = str(tool_event.get("phase") or tool_event.get("status") or "running")
     if tool_name == "dispatch_subagents":
         return "Subagents: dispatching..." if phase == "start" else "Subagents: results received"
-    return f"Tool: {tool_name} ({phase})"
+    if phase == "start":
+        return _TOOL_ACTIVITY_LABELS.get(tool_name, f"Running {tool_name}...")
+    return f"Finished {tool_name}"
+
+
+def _stream_activity_label(event: dict[str, Any]) -> str | None:
+    """The status line an observed stream event earns, or ``None`` to keep it.
+
+    Acceptance (``generation_start``) shows "Working..." before any model call
+    answers; a tool shows what it is doing. Answer text and keepalives are not
+    status: the text is shown as the answer, separately.
+    """
+    event_type = event.get("type")
+    if event_type == "generation_start":
+        return "Working..."
+    if event_type == "tool":
+        return _format_stream_tool_status_label(event)
+    return None
+
+
+def _response_mode_payload() -> dict[str, str]:
+    """The request field for Reply only; Automatic sends nothing, as before."""
+    if st.session_state.get("reply_only_mode"):
+        return {"responseMode": "answer_only"}
+    return {}
 
 
 def _resolve_stream_tool_trace_id(tool_event: dict[str, Any]) -> str:
@@ -8825,6 +8857,18 @@ class _StreamingRichResponseRenderer:
     def apply_rich_items_upsert(self, items: list[dict[str, Any]]) -> None:
         self.state.apply_rich_items_upsert(items)
         self._layout_signature = None
+        self.render()
+
+    def discard(self) -> None:
+        """Drop provisional text when the turn did not complete.
+
+        Streamed text is never the answer by itself: on a failure, a Stop or a
+        lost stream the saved message (or its absence) comes from history.
+        """
+        if self._finalized:
+            return
+        self._preview_text = None
+        self.state.accumulated_text = ""
         self.render()
 
     def finalize(self, message: dict[str, Any] | None) -> None:
@@ -11139,7 +11183,7 @@ def _submit_interrupt_decisions(thread_id, interrupt_id, action_requests, decisi
                 break
 
             if event_type == "error":
-                stream_renderer.append_text("", preview=True, operation="clear")
+                stream_renderer.discard()
                 resume_error_event = event
                 resume_error = event.get("error") or "Failed to resume execution"
                 _update_stream_status(status, label=f"Error: {resume_error}", state="error")
@@ -11595,6 +11639,15 @@ def render_chat_view():
         if _handle_pasted_image_payload(pasted_payload):
             st.rerun()
 
+        st.toggle(
+            "Reply only",
+            key="reply_only_mode",
+            help=(
+                "Answer directly, without tools or web search, streaming from the first "
+                "word. Questions that need the web are refused; switch back to answer them."
+            ),
+        )
+
         with st.form("message_form", clear_on_submit=True):
             col1, col2, col3 = st.columns([6, 1, 1])
 
@@ -11698,6 +11751,7 @@ def render_chat_view():
                     # the author-placed marker position rather than appended.
                     # Answer visuals and source figures ride on the same flags.
                     **RICH_RESPONSE_CAPABILITIES,
+                    **_response_mode_payload(),
                 }
 
                 if pending_attachments:
@@ -11774,6 +11828,8 @@ def render_chat_view():
                             if event_type == "continuation_available":
                                 paused = True
                                 _update_stream_status(status, label="Paused at the execution limit")
+                            elif activity_label := _stream_activity_label(event):
+                                _update_stream_status(status, label=activity_label)
 
                         elif event_type == "message_end":
                             # The persisted assistant row. On a finished epoch
@@ -11887,8 +11943,9 @@ def render_chat_view():
                             _update_stream_status(status, label="Message sent!", state="complete")
 
                         elif event_type == "error":
-                            # Handle error
-                            stream_renderer.append_text("", preview=True, operation="clear")
+                            # The saved error message, not the streamed text,
+                            # is what history shows for this turn.
+                            stream_renderer.discard()
                             error_msg = event.get("error", "Unknown error")
                             _update_stream_status(
                                 status,
@@ -11954,6 +12011,10 @@ def render_chat_view():
                             _merge_terminal_message_into_session(paused_message)
                         st.rerun()
                     elif event_type != "error" and not interrupt_data:
+                        # The stream ended with no outcome. Whatever was shown
+                        # is provisional; history holds what was saved.
+                        stream_renderer.discard()
+                        load_messages_page(1)
                         st.toast("Failed to send message", icon=":material/cancel:")
 
 
