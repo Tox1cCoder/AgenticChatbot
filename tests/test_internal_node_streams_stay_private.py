@@ -195,7 +195,7 @@ def _scripted_model(script: list[list]):
     return StreamingModel(turns=script)
 
 
-def _specialist_node(model, tools, *, tuple_path: bool):
+def _specialist_node(model, tools, *, tuple_path: bool, evidence=None):
     """A public node that runs one specialist round.
 
     On the v3 path it runs a real ``create_agent`` subgraph with the visibility
@@ -208,7 +208,9 @@ def _specialist_node(model, tools, *, tuple_path: bool):
     from app.ai.workflow.middleware import AnswerVisibilityMiddleware, answer_attempt_scope
 
     if not tuple_path:
-        agent = create_agent(model=model, tools=tools, middleware=[AnswerVisibilityMiddleware()])
+        agent = create_agent(
+            model=model, tools=tools, middleware=[AnswerVisibilityMiddleware(evidence=evidence)]
+        )
 
         async def run_agent(state, config):
             return await agent.ainvoke({"messages": state["messages"]}, config=config)
@@ -216,7 +218,7 @@ def _specialist_node(model, tools, *, tuple_path: bool):
         return run_agent
 
     async def run_round(state):
-        visibility = AnswerVisibilityMiddleware().visibility_for(tools)
+        visibility = AnswerVisibilityMiddleware(evidence=evidence).visibility_for(tools)
         bound = model.bind_tools(tools) if tools else model
         with answer_attempt_scope(visibility):
             return {"messages": [await bound.ainvoke(state["messages"])]}
@@ -224,7 +226,7 @@ def _specialist_node(model, tools, *, tuple_path: bool):
     return run_round
 
 
-async def _project_real_graph(model, tools, *, tuple_path: bool):
+async def _project_real_graph(model, tools, *, tuple_path: bool, evidence=None):
     from types import SimpleNamespace
 
     from langchain_core.messages import HumanMessage
@@ -233,7 +235,9 @@ async def _project_real_graph(model, tools, *, tuple_path: bool):
     from app.services.event_streaming.langchain_v3 import iter_v3_events_from_graph
 
     builder = StateGraph(MessagesState)
-    builder.add_node("search_agent", _specialist_node(model, tools, tuple_path=tuple_path))
+    builder.add_node(
+        "search_agent", _specialist_node(model, tools, tuple_path=tuple_path, evidence=evidence)
+    )
     builder.add_edge(START, "search_agent")
     builder.add_edge("search_agent", END)
     graph = builder.compile()
@@ -560,3 +564,41 @@ def test_unstamped_or_private_chunks_are_withheld_on_the_tuple_fallback_path(sta
     event = _legacy_chunk_event("hello", node="chat_agent", stamp=stamp)
 
     assert _public_text_from_legacy([event]) == ""
+
+
+async def test_a_real_grounded_round_with_tools_bound_is_previewed_as_a_draft():
+    """After a search, the answering round keeps its tools and is still a draft."""
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.tools import tool
+
+    @tool
+    def web_search(query: str) -> str:
+        """Search the web."""
+        return "results"
+
+    call = {"name": "web_search", "args": '{"query": "x"}', "id": "w1", "index": 0}
+    model = _scripted_model(
+        [
+            [AIMessageChunk(content="", id="m1", tool_call_chunks=[call], chunk_position="last")],
+            [AIMessageChunk(content=text, id="m2") for text in ("Grounded ", "draft")],
+        ]
+    )
+    searched = {"done": False}
+
+    def evidence():
+        # Admitted once the search has run, as a research session reports it.
+        if searched["done"]:
+            return "admitted"
+        searched["done"] = True
+        return "not_required"
+
+    public, _ = await _project_real_graph(
+        model, [web_search], tuple_path=False, evidence=evidence
+    )
+
+    assert not [e for e in public if e.type == "message_delta"]
+    previews = [e.data for e in public if e.type == "answer_preview"]
+    assert previews == [
+        {"operation": "replace", "text": "Grounded "},
+        {"operation": "append", "text": "draft"},
+    ]

@@ -203,8 +203,28 @@ def _after_search(*events):
     ]
 
 
-def test_a_tool_capable_round_after_evidence_is_not_previewed():
-    """Evidence exists, but the round can still search again: its text is private."""
+def test_a_tool_capable_round_after_evidence_is_previewed_as_a_draft():
+    """The round that answers after a search still has its tools bound.
+
+    The runtime stamps it ``draft``, so it is previewed as before; the preview
+    is transient and the validated answer replaces it at the end.
+    """
+    draft = make_event(
+        "message_delta",
+        sequence=1,
+        run_id="m2",
+        data={"text": "Grounded answer"},
+        metadata=_attempt("draft", "m2"),
+    )
+
+    public = _after_search(draft)
+
+    assert [event.type for event in public] == ["tool_execution_end", "answer_preview"]
+    assert public[1].data == {"operation": "replace", "text": "Grounded answer"}
+
+
+def test_a_private_round_after_evidence_is_not_previewed():
+    """A worker or an unstamped-by-policy round stays private even after a search."""
     private = make_event(
         "message_delta",
         sequence=1,

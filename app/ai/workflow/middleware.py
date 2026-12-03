@@ -467,8 +467,10 @@ class AnswerVisibilityMiddleware(AgentMiddleware):
     reads like one. So the verdict is the runtime's, from the tool list the
     provider is actually offered and the turn's evidence requirement:
 
-    * any bound tool, or a Planning worker -> ``private``;
-    * no tools, evidence admitted -> ``draft`` (a grounded preview at most);
+    * a Planning worker -> ``private``;
+    * evidence admitted, tools bound or not -> ``draft`` (a grounded preview
+      at most, as the existing preview rules always allowed after a search);
+    * any bound tool otherwise -> ``private``;
     * no tools, required evidence still missing -> ``private``;
     * no tools, nothing to ground -> ``answer``.
 
@@ -490,12 +492,15 @@ class AnswerVisibilityMiddleware(AgentMiddleware):
         self._evidence = evidence
 
     def visibility_for(self, tools: Sequence[Any]) -> AnswerVisibility:
-        if self._private or tools:
+        if self._private:
             return "private"
         status = self._evidence() if self._evidence is not None else "not_required"
         if status == "admitted":
+            # A grounded round writes its answer with its tools still bound.
+            # A draft is only ever a transient preview the validated answer
+            # replaces, so admitting it here cannot publish an unchecked claim.
             return "draft"
-        if status == "unresolved":
+        if tools or status == "unresolved":
             return "private"
         return "answer"
 
