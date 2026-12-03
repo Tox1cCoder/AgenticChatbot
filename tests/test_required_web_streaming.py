@@ -16,7 +16,6 @@ from app.services.event_streaming.graph_public_projection import (
 def _projector() -> GraphPublicStreamProjector:
     return GraphPublicStreamProjector(
         tool_end_events_from_node_state=lambda **kwargs: iter(()),
-        suppress_internal_stream_chunks=True,
     )
 
 
@@ -99,7 +98,6 @@ def test_text_before_a_tool_call_from_the_same_attempt_is_never_published() -> N
     """The regression: a tool-capable round said something, then called a tool."""
     projector = GraphPublicStreamProjector(
         tool_end_events_from_node_state=lambda **_: [],
-        suppress_internal_stream_chunks=True,
     )
     context = StreamProjectionContext()
     events = [

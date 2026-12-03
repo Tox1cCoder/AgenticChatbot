@@ -1,34 +1,22 @@
-"""LangGraph stream → canonical v3 event normalization.
+"""LangGraph stream -> canonical v3 event normalization.
 
-Two source paths feed the canonical :class:`V3StreamEvent` model:
-
-1. **Experimental v3 protocol** (``await graph.astream_events(version="v3")``).
-   This is the active production path for real compiled graphs. The protocol
-   emits ``{type, method, params, seq}`` envelopes on the ``messages``,
-   ``values`` and ``lifecycle`` channels (see the Implementation Log in
-   ``event_streaming.md`` for the captured schema). :class:`V3ProtocolTranslator`
-   converts those into canonical events.
-
-2. **v1/v2 tuple fallback** (``astream(stream_mode=["messages","updates"])``).
-   Used for runnables that do not implement the v3 protocol (e.g. test
-   doubles). :class:`LangGraphV3Normalizer` and :func:`normalize_update_chunk`
-   convert the tuples; :func:`iter_v3_events_from_graph` wraps the raw tuples in
-   ``state_snapshot`` carrier events so the graph mapper can reproduce the exact
-   legacy behavior.
-
-:func:`iter_v3_events_from_graph` dispatches between the two and always yields
-canonical :class:`V3StreamEvent` objects.
+The production compiled graph is streamed with the experimental v3 protocol
+(``await graph.astream_events(version="v3")``), which every supported
+LangGraph implements. The protocol emits ``{type, method, params, seq}``
+envelopes on the ``messages``, ``values``, ``lifecycle`` and ``custom``
+channels (see the Implementation Log in ``event_streaming.md`` for the
+captured schema). :class:`V3ProtocolTranslator` converts those into canonical
+:class:`V3StreamEvent` objects, and :func:`iter_v3_events_from_graph` is the
+single entry point.
 """
 
 from __future__ import annotations
 
-import contextlib
-import inspect
 import warnings
 from collections.abc import AsyncGenerator, Iterable
 from typing import Any
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import ToolMessage
 
 from ...core.config import settings
 from .events import (
@@ -41,10 +29,9 @@ from .events import (
 
 # Opening the v3 stream emits a beta warning from both this module's call and
 # from Pregel itself, so every turn logged it twice. The experimental status is
-# a known, deliberate choice -- `iter_v3_events_from_graph` probes the first
-# event and falls back to the v1/v2 tuple protocol when v3 is absent -- and a
-# per-turn reminder of it is noise that buries real warnings. Scoped to this
-# one message so any *other* beta warning still surfaces.
+# a known, deliberate choice, and a per-turn reminder of it is noise that buries
+# real warnings. Scoped to this one message so any *other* beta warning still
+# surfaces.
 warnings.filterwarnings(
     "ignore",
     message=r".*v3 streaming protocol on Pregel is experimental.*",
@@ -146,122 +133,6 @@ def _is_internal_node(
     if node is None or node in PUBLIC_ANSWER_NODES:
         return False
     return not (node == "model" and _namespace_root(namespace, metadata) in PUBLIC_ANSWER_NODES)
-
-
-def _text_from_block(block: dict[str, Any]) -> str:
-    for key in ("text", "content", "reasoning"):
-        value = block.get(key)
-        if isinstance(value, str):
-            return value
-    return ""
-
-
-def _message_list_from_node_state(node_state: Any) -> list[Any]:
-    if not isinstance(node_state, dict):
-        return []
-    messages = node_state.get("messages")
-    return list(messages) if isinstance(messages, list) else []
-
-
-# ---------------------------------------------------------------------------
-# v1/v2 tuple fallback normalization
-# ---------------------------------------------------------------------------
-
-
-class LangGraphV3Normalizer:
-    """Convert v1/v2 ``stream_mode="messages"`` chunks to canonical events.
-
-    Used by the fallback path for runnables that don't implement the v3
-    protocol. Kept deliberately small — the production graph runs the v3
-    protocol path.
-    """
-
-    def __init__(self) -> None:
-        self._sequence = 0
-
-    def next_sequence(self) -> int:
-        self._sequence += 1
-        return self._sequence
-
-    def from_message_chunk(
-        self,
-        chunk: Any,
-        *,
-        metadata: dict[str, Any] | None = None,
-    ) -> V3StreamEvent | None:
-        node = _node_from_metadata(metadata)
-        blocks = getattr(chunk, "content_blocks", None)
-        if isinstance(blocks, list):
-            for block in blocks:
-                if not isinstance(block, dict):
-                    continue
-                block_type = block.get("type")
-                if block_type in {"thinking", "reasoning"}:
-                    text = _text_from_block(block)
-                    if text:
-                        return make_event(
-                            "reasoning_delta",
-                            sequence=self.next_sequence(),
-                            node=node,
-                            agent=node,
-                            data={"text": text},
-                        )
-                if block_type == "tool_call_chunk":
-                    call_id = block.get("id") or block.get("tool_call_id")
-                    return make_event(
-                        "tool_call_delta",
-                        sequence=self.next_sequence(),
-                        node=node,
-                        agent=node,
-                        tool_call_id=str(call_id) if call_id else None,
-                        tool_name=block.get("name"),
-                        data={"args_delta": block.get("args") or ""},
-                    )
-
-        content = getattr(chunk, "content", "")
-        if isinstance(content, str) and content:
-            return make_event(
-                "message_delta",
-                sequence=self.next_sequence(),
-                node=node,
-                agent=node,
-                data={"text": content},
-                metadata=answer_attempt_metadata(metadata),
-            )
-        return None
-
-
-def normalize_update_chunk(
-    chunk: dict[str, Any],
-    *,
-    sequence_start: int,
-) -> Iterable[V3StreamEvent]:
-    sequence = sequence_start
-    for node, node_state in chunk.items():
-        for message in _message_list_from_node_state(node_state):
-            if isinstance(message, ToolMessage):
-                yield make_event(
-                    "tool_execution_end",
-                    sequence=sequence,
-                    node=str(node),
-                    agent=str(node),
-                    tool_call_id=str(message.tool_call_id) if message.tool_call_id else None,
-                    tool_name=getattr(message, "name", None) or "tool",
-                    data={"output": message.content},
-                )
-                sequence += 1
-            elif isinstance(message, AIMessage) and getattr(message, "tool_calls", None):
-                for tool_call in message.tool_calls:
-                    yield make_event(
-                        "tool_call_available",
-                        sequence=sequence,
-                        node=str(node),
-                        agent=str(node),
-                        tool_call_id=str(tool_call.get("id")) if tool_call.get("id") else None,
-                        tool_name=tool_call.get("name"),
-                        data={"args": tool_call.get("args") or {}},
-                    )
-                    sequence += 1
 
 
 # ---------------------------------------------------------------------------
@@ -820,20 +691,23 @@ def _custom_channel_transformer() -> Any:
     return CustomChannelTransformer
 
 
-try:
-    _CustomChannelTransformer: Any = _custom_channel_transformer()
-except Exception:  # pragma: no cover - older langgraph without the mux
-    _CustomChannelTransformer = None
+#: Built at import: every supported LangGraph ships the v3 stream mux, so a
+#: missing ``StreamTransformer`` is a broken install and fails loudly here
+#: rather than as a silently half-subscribed stream.
+_CustomChannelTransformer: Any = _custom_channel_transformer()
 
 
 async def _open_v3_stream(
     graph: Any, state: Any, *, config: dict[str, Any] | None, context: Any = None
 ) -> Any:
-    """Open the experimental v3 stream, awaiting the v3 awaitable contract.
+    """Open the experimental v3 stream.
 
-    Raises ``NotImplementedError`` (or ``AttributeError``/``TypeError``) when the
-    graph does not implement the v3 protocol — the caller treats that as a
-    signal to use the tuple fallback.
+    Every supported LangGraph (``langgraph>=1.2.4`` with
+    ``langchain-core>=1.4.2``) implements ``astream_events(version="v3")`` and
+    returns an awaitable run stream, so there is one path and no probe. An
+    error raised while opening or starting the run is the turn's failure: it
+    propagates to the caller's failure path rather than restarting the graph on
+    another protocol.
 
     ``context`` populates ``Runtime.context`` for every node in the run. It is
     forwarded as a keyword because that is the *only* way LangGraph delivers
@@ -842,75 +716,13 @@ async def _open_v3_stream(
     ``context`` parameter but forwards it through ``**kwargs`` (verified
     against langgraph 1.2.9).
     """
-    stream = graph.astream_events(
+    return await graph.astream_events(
         state,
         config=config,
         version="v3",
         transformers=[_CustomChannelTransformer],
         **({"context": context} if context is not None else {}),
     )
-    if inspect.isawaitable(stream):
-        stream = await stream
-    return stream
-
-
-async def _aclose_quietly(stream: Any) -> None:
-    """Finalize a partially-consumed async stream, ignoring shutdown errors."""
-    aclose = getattr(stream, "aclose", None)
-    if aclose is None:
-        return
-    # Best-effort cleanup of an already-dead stream; close failures are not actionable.
-    with contextlib.suppress(Exception):
-        await aclose()
-
-
-#: Stateless apart from its sequence counter, which the fallback overrides.
-_FALLBACK_TRANSLATOR = V3ProtocolTranslator()
-
-
-async def _iter_tuple_fallback(
-    graph: Any,
-    state: Any,
-    *,
-    config: dict[str, Any] | None,
-    context: Any = None,
-) -> AsyncGenerator[V3StreamEvent, None]:
-    sequence = 0
-    async for chunk in graph.astream(
-        state,
-        config=config,
-        stream_mode=["messages", "updates", "custom"],
-        **({"context": context} if context is not None else {}),
-    ):
-        if not isinstance(chunk, tuple) or len(chunk) != 2:
-            continue
-        mode, payload = chunk
-        sequence += 1
-        if mode == "messages":
-            message_chunk, metadata = payload
-            yield make_event(
-                "state_snapshot",
-                sequence=sequence,
-                data={
-                    "kind": "messages_tuple",
-                    "chunk": message_chunk,
-                    "metadata": metadata,
-                },
-            )
-        elif mode == "updates" and isinstance(payload, dict):
-            for node, node_state in payload.items():
-                sequence += 1
-                yield make_event(
-                    "state_snapshot",
-                    sequence=sequence,
-                    node=str(node),
-                    data={"kind": "updates_tuple", "node_state": node_state},
-                )
-        elif mode == "custom":
-            # Same projection the v3 path uses, so a runnable on the fallback
-            # still surfaces worker lifecycle and image previews.
-            for event in _FALLBACK_TRANSLATOR._translate_custom(payload, []):
-                yield event
 
 
 async def iter_v3_events_from_graph(
@@ -920,42 +732,9 @@ async def iter_v3_events_from_graph(
     config: dict[str, Any] | None = None,
     context: Any = None,
 ) -> AsyncGenerator[V3StreamEvent, None]:
-    """Yield canonical v3 events from a LangGraph graph.
-
-    Prefers the experimental v3 protocol on graphs that implement it; falls
-    back to the v1/v2 ``stream_mode=["messages","updates"]`` tuple path for
-    runnables that don't (test doubles, older runnables). The fallback wraps
-    raw tuples in ``state_snapshot`` carrier events so the graph mapper can
-    reproduce the legacy public-event behavior exactly.
-    """
-    v3_stream = None
-    if hasattr(graph, "astream_events"):
-        try:
-            v3_stream = await _open_v3_stream(graph, state, config=config, context=context)
-        except (NotImplementedError, AttributeError, TypeError, ValueError):
-            # Graph does not implement the v3 protocol — fall back to tuples.
-            v3_stream = None
-
-    if v3_stream is not None:
-        translator = V3ProtocolTranslator()
-        iterator = v3_stream.__aiter__()
-        # langchain-core <1.4 / langgraph <1.2.4 return a *non-awaitable* async
-        # generator whose v3 version check raises only once iteration starts, not
-        # at open time above. Probe the first event so that case still falls back
-        # to the v1/v2 tuple path instead of surfacing the version error.
-        try:
-            first = await iterator.__anext__()
-        except StopAsyncIteration:
-            return
-        except (NotImplementedError, AttributeError, TypeError, ValueError):
-            await _aclose_quietly(v3_stream)
-        else:
-            for event in translator.translate(first):
-                yield event
-            async for raw in iterator:
-                for event in translator.translate(raw):
-                    yield event
-            return
-
-    async for event in _iter_tuple_fallback(graph, state, config=config, context=context):
-        yield event
+    """Yield canonical v3 events from a compiled LangGraph graph."""
+    stream = await _open_v3_stream(graph, state, config=config, context=context)
+    translator = V3ProtocolTranslator()
+    async for raw in stream:
+        for event in translator.translate(raw):
+            yield event

@@ -1,118 +1,12 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
-from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from app.services.event_streaming.langchain_v3 import (
-    LangGraphV3Normalizer,
     V3ProtocolTranslator,
     iter_v3_events_from_graph,
-    normalize_update_chunk,
 )
-
-# ---------------------------------------------------------------------------
-# Fallback (v1/v2 tuple) helpers — these back the non-graph / FakeGraph path.
-# ---------------------------------------------------------------------------
-
-
-def test_message_chunk_text_becomes_message_delta():
-    normalizer = LangGraphV3Normalizer()
-    chunk = AIMessageChunk(content="hello")
-    event = normalizer.from_message_chunk(chunk, metadata={"langgraph_node": "chat_agent"})
-
-    assert event is not None
-    assert event.type == "message_delta"
-    assert event.node == "chat_agent"
-    assert event.data["text"] == "hello"
-
-
-def test_reasoning_content_block_becomes_reasoning_delta():
-    normalizer = LangGraphV3Normalizer()
-    chunk = SimpleNamespace(
-        content="",
-        content_blocks=[{"type": "reasoning", "reasoning": "thinking"}],
-    )
-
-    event = normalizer.from_message_chunk(chunk, metadata={"langgraph_node": "chat_agent"})
-
-    assert event is not None
-    assert event.type == "reasoning_delta"
-    assert event.data["text"] == "thinking"
-
-
-def test_tool_call_chunk_is_not_tool_execution_start():
-    normalizer = LangGraphV3Normalizer()
-    chunk = SimpleNamespace(
-        content="",
-        content_blocks=[
-            {
-                "type": "tool_call_chunk",
-                "id": "call-1",
-                "name": "search_documents",
-                "args": '{"query":"x"}',
-            }
-        ],
-    )
-
-    event = normalizer.from_message_chunk(chunk, metadata={"langgraph_node": "rag_agent"})
-
-    assert event is not None
-    assert event.type == "tool_call_delta"
-    assert event.tool_call_id == "call-1"
-    assert event.tool_name == "search_documents"
-    assert event.data["args_delta"] == '{"query":"x"}'
-
-
-def test_tool_message_becomes_tool_execution_end():
-    events = list(
-        normalize_update_chunk(
-            {
-                "tools": {
-                    "messages": [
-                        ToolMessage(
-                            content="result",
-                            tool_call_id="call-1",
-                            name="search_documents",
-                        )
-                    ]
-                }
-            },
-            sequence_start=10,
-        )
-    )
-
-    assert len(events) == 1
-    assert events[0].type == "tool_execution_end"
-    assert events[0].sequence == 10
-    assert events[0].tool_call_id == "call-1"
-    assert events[0].tool_name == "search_documents"
-    assert events[0].data["output"] == "result"
-
-
-def test_final_ai_message_tool_calls_become_tool_call_available():
-    events = list(
-        normalize_update_chunk(
-            {
-                "chat_agent": {
-                    "messages": [
-                        AIMessage(
-                            content="",
-                            tool_calls=[
-                                {"id": "call-1", "name": "search_documents", "args": {"query": "x"}}
-                            ],
-                        )
-                    ]
-                }
-            },
-            sequence_start=1,
-        )
-    )
-
-    assert events[0].type == "tool_call_available"
-    assert events[0].data["args"] == {"query": "x"}
-
 
 # ---------------------------------------------------------------------------
 # Experimental v3 protocol translator — the active production path.
@@ -386,7 +280,7 @@ def test_translator_lifecycle_started_and_completed_become_subagent_events():
 
 
 # ---------------------------------------------------------------------------
-# iter_v3_events_from_graph dispatch: v3 graph vs tuple fallback.
+# iter_v3_events_from_graph: the one v3 path.
 # ---------------------------------------------------------------------------
 
 
@@ -406,43 +300,6 @@ class _FakeV3Graph:
         return _gen()
 
 
-class _FakeTupleGraph:
-    """A graph that only implements astream() (no v3) — exercises the fallback."""
-
-    def __init__(self, chunks):
-        self._chunks = chunks
-
-    async def astream(self, _input, *, config=None, stream_mode=None, **kwargs):
-        for chunk in self._chunks:
-            yield chunk
-
-
-class _FakeLazyVersionErrorGraph:
-    """Mirrors langchain-core <1.4 / langgraph <1.2.4.
-
-    ``astream_events(version="v3")`` returns a *non-awaitable* async generator
-    whose version check raises ``NotImplementedError`` only on the first
-    iteration (not at call time), exactly like the installed base ``Runnable``.
-    It also implements ``astream()`` so the tuple fallback can run.
-    """
-
-    def __init__(self, chunks):
-        self._chunks = chunks
-
-    def astream_events(self, _input, *, config=None, version="v2", **kwargs):
-        async def _gen():
-            raise NotImplementedError(
-                'Only versions "v1" and "v2" of the schema is currently supported.'
-            )
-            yield  # pragma: no cover - marks _gen as an async generator
-
-        return _gen()
-
-    async def astream(self, _input, *, config=None, stream_mode=None, **kwargs):
-        for chunk in self._chunks:
-            yield chunk
-
-
 @pytest.mark.asyncio
 async def test_iter_v3_uses_protocol_path_for_v3_graph():
     graph = _FakeV3Graph(
@@ -460,35 +317,58 @@ async def test_iter_v3_uses_protocol_path_for_v3_graph():
     assert any(e.type == "message_delta" and e.data["text"] == "hi" for e in events)
 
 
-@pytest.mark.asyncio
-async def test_iter_v3_falls_back_to_tuple_path_when_no_astream_events():
-    graph = _FakeTupleGraph(
-        [
-            ("messages", (AIMessageChunk(content="hello"), {"langgraph_node": "chat_agent"})),
-            ("updates", {"chat_agent": {"messages": [AIMessage(content="done")]}}),
-        ]
-    )
-    events = [e async for e in iter_v3_events_from_graph(graph, {"messages": []}, config={})]
-    # Fallback wraps both message chunks and node updates as state_snapshot carriers.
-    assert events
-    assert all(e.type == "state_snapshot" for e in events)
-    assert events[0].data["kind"] == "messages_tuple"
-    assert events[1].data["kind"] == "updates_tuple"
+class _StartupFailingGraph:
+    """A supported v3 graph whose run raises on its first event.
+
+    ``astream`` is the retired tuple protocol; it counts every entry.
+    """
+
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
+        self.tuple_invocations = 0
+
+    async def astream_events(self, _input, *, config=None, version="v2", **kwargs):
+        exc = self._exc
+
+        async def _run():
+            raise exc
+            yield  # pragma: no cover - makes this an async generator
+
+        return _run()
+
+    async def astream(self, _input, *, config=None, stream_mode=None, **kwargs):
+        self.tuple_invocations += 1
+        return
+        yield  # pragma: no cover - makes this an async generator
 
 
 @pytest.mark.asyncio
-async def test_iter_v3_falls_back_when_v3_version_check_raises_on_iteration():
-    """Old langchain raises the v3 version error lazily on first iteration, not
-    at open time. The dispatcher must still fall back to the tuple path instead
-    of letting that NotImplementedError surface to the stream."""
-    graph = _FakeLazyVersionErrorGraph(
-        [
-            ("messages", (AIMessageChunk(content="hello"), {"langgraph_node": "chat_agent"})),
-            ("updates", {"chat_agent": {"messages": [AIMessage(content="done")]}}),
-        ]
+@pytest.mark.parametrize("exc_type", [NotImplementedError, AttributeError, TypeError, ValueError])
+async def test_a_startup_error_is_raised_and_never_restarts_the_graph_on_tuples(exc_type):
+    """These four used to mean "no v3 here, try tuples". On a supported stack
+    v3 always exists, so each is a real failure of this run."""
+    graph = _StartupFailingGraph(exc_type("startup failed"))
+
+    with pytest.raises(exc_type, match="startup failed"):
+        _ = [e async for e in iter_v3_events_from_graph(graph, {"messages": []}, config={})]
+
+    assert graph.tuple_invocations == 0
+
+
+@pytest.mark.asyncio
+async def test_a_graph_without_the_v3_protocol_is_an_error_not_a_fallback():
+    class _TupleOnlyGraph:
+        async def astream(self, *_args, **_kwargs):
+            raise AssertionError("the tuple protocol is retired")
+            yield  # pragma: no cover - makes this an async generator
+
+    with pytest.raises(AttributeError, match="astream_events"):
+        _ = [e async for e in iter_v3_events_from_graph(_TupleOnlyGraph(), {}, config={})]
+
+
+def test_translator_drops_an_empty_reasoning_delta():
+    t = V3ProtocolTranslator()
+    event = _messages_event(
+        {"event": "content-block-delta", "index": 0, "delta": {"type": "reasoning-delta"}}
     )
-    events = [e async for e in iter_v3_events_from_graph(graph, {"messages": []}, config={})]
-    assert events
-    assert all(e.type == "state_snapshot" for e in events)
-    assert events[0].data["kind"] == "messages_tuple"
-    assert events[1].data["kind"] == "updates_tuple"
+    assert list(t.translate(event)) == []

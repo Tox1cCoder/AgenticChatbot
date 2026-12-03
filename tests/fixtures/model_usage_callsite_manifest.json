@@ -255,12 +255,6 @@
     "exercise_symbol": "_generate_image_caption_with_retry"
   },
   {
-    "file": "app/services/event_streaming/langchain_v3.py",
-    "function": "_iter_tuple_fallback",
-    "call_chain": "graph.astream",
-    "disposition": "workflow_stream"
-  },
-  {
     "file": "app/services/provider_service.py",
     "function": "ProviderService._fetch_gemini_models_sync",
     "call_chain": "genai.Client",

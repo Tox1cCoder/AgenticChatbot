@@ -440,10 +440,10 @@ def answer_attempt_scope(visibility: AnswerVisibility) -> Iterator[str]:
     ``create_agent`` invokes the bound model with no config of its own, so the
     run inherits the ambient runnable config -- the same channel LangGraph uses
     to put ``langgraph_node`` on a run. Metadata added there reaches the stream
-    metadata of exactly the runs started inside this scope, on both the v3 and
-    the tuple path. Neither alternative works: ``with_config`` on the model is
-    dropped by ``bind_tools``, and stamping the model object would label every
-    other attempt that shares the instance with this one's identity.
+    metadata of exactly the runs started inside this scope. Neither alternative
+    works: ``with_config`` on the model is dropped by ``bind_tools``, and
+    stamping the model object would label every other attempt that shares the
+    instance with this one's identity.
     """
     current = var_child_runnable_config.get() or {}
     attempt_id = uuid4().hex

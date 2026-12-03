@@ -7,11 +7,13 @@ that the final ``AIMessage`` carries the reserved assistant id.
 
 from __future__ import annotations
 
+from typing import Any, TypedDict
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.graph import END, START, StateGraph
 
 from app.ai.graph import MultiAgentWorkflow
 from app.ai.schemas import (
@@ -144,14 +146,28 @@ async def test_streaming_workflow_does_not_compact_before_complete_event(monkeyp
         "context": {},
     }
 
-    class FakeGraph:
-        async def astream(self, *_args, **_kwargs):
-            yield ("updates", {"chat_agent": final_state})
+    class _State(TypedDict, total=False):
+        messages: list
+        active_agent_id: str | None
+        response: Any
+        context: dict
+
+    builder = StateGraph(_State)
+    builder.add_node("chat_agent", lambda _state: final_state)
+    builder.add_edge(START, "chat_agent")
+    builder.add_edge("chat_agent", END)
+    compiled = builder.compile()
+
+    class _CheckpointedGraph:
+        """The real graph's v3 stream, with the checkpoint read stubbed."""
+
+        def astream_events(self, *args, **kwargs):
+            return compiled.astream_events(*args, **kwargs)
 
         async def aget_state(self, _config):
             return SimpleNamespace(next=[], values=final_state)
 
-    workflow.graph = FakeGraph()
+    workflow.graph = _CheckpointedGraph()
     # Routing runs inside the graph now; the stream adapter only needs the
     # per-turn runtime context and derives `agent_selected` from state updates.
     workflow.agents = {"chat_agent": object()}

@@ -50,9 +50,54 @@ class _RaisingGraph:
     def __init__(self, exc: BaseException) -> None:
         self._exc = exc
 
-    async def astream(self, *_args: Any, **_kwargs: Any):
+    async def astream_events(self, *_args: Any, **_kwargs: Any):
         raise self._exc
+
+
+class _StartupFailingV3Graph:
+    """A supported v3 graph whose stream fails while it starts.
+
+    ``astream_events(version="v3")`` is awaitable, as on every supported
+    LangGraph, and the run it opens raises on the first event. ``astream`` is
+    the old tuple protocol; it records whether anything entered it.
+    """
+
+    def __init__(self, exc: BaseException) -> None:
+        self._exc = exc
+        self.tuple_invocations = 0
+
+    async def astream_events(self, *_args: Any, **_kwargs: Any):
+        exc = self._exc
+
+        async def _run():
+            raise exc
+            yield  # pragma: no cover - makes this an async generator
+
+        return _run()
+
+    async def astream(self, *_args: Any, **_kwargs: Any):
+        self.tuple_invocations += 1
+        return
         yield  # pragma: no cover - makes this an async generator
+
+
+@pytest.mark.asyncio
+async def test_a_v3_startup_failure_reaches_the_failure_path_without_the_tuple_stream():
+    """A startup error is the turn's failure, not a signal to run the graph again.
+
+    The old probe caught it and restarted the whole turn on the tuple protocol,
+    so a graph that failed for a real reason ran twice and the reason was lost.
+    """
+    graph = _StartupFailingV3Graph(ValueError(_SECRET_TEXT))
+    workflow = _streaming_workflow(graph)
+
+    events = await _collect(workflow)
+
+    assert graph.tuple_invocations == 0
+    assert [event.type for event in events] == ["error"]
+    published = events[0].data["error"]
+    assert "ValueError" in published
+    assert "SECRET123" not in published
 
 
 @pytest.mark.asyncio

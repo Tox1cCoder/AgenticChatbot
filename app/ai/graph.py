@@ -2172,7 +2172,6 @@ class MultiAgentWorkflow(
         suppress_tokens = active_agent_id in suppressed_nodes
         projector = GraphPublicStreamProjector(
             tool_end_events_from_node_state=self._tool_end_events_from_node_state,
-            suppress_internal_stream_chunks=settings.suppress_internal_stream_chunks,
         )
         ctx = StreamProjectionContext(
             last_emitted_agent=active_agent_id,
@@ -2249,7 +2248,6 @@ class MultiAgentWorkflow(
 
         projector = GraphPublicStreamProjector(
             tool_end_events_from_node_state=self._tool_end_events_from_node_state,
-            suppress_internal_stream_chunks=settings.suppress_internal_stream_chunks,
         )
         ctx = StreamProjectionContext(
             last_emitted_agent=active_agent_id,
@@ -2311,7 +2309,6 @@ class MultiAgentWorkflow(
         # generation) is applied once the route lands.
         projector = GraphPublicStreamProjector(
             tool_end_events_from_node_state=self._tool_end_events_from_node_state,
-            suppress_internal_stream_chunks=settings.suppress_internal_stream_chunks,
         )
         ctx = StreamProjectionContext(
             last_emitted_agent=None,

@@ -370,7 +370,6 @@ def _projector_and_context():
 
     projector = GraphPublicStreamProjector(
         tool_end_events_from_node_state=lambda **_kwargs: iter(()),
-        suppress_internal_stream_chunks=False,
     )
     return projector, StreamProjectionContext()
 

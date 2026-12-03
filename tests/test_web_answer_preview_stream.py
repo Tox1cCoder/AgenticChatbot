@@ -20,7 +20,6 @@ from app.services.event_streaming.graph_public_projection import (
 def _projector():
     return GraphPublicStreamProjector(
         tool_end_events_from_node_state=lambda **kwargs: iter(()),
-        suppress_internal_stream_chunks=True,
     )
 
 
@@ -145,41 +144,6 @@ def test_web_draft_keeps_repeated_tokens():
     ]
 
 
-def test_tuple_path_repair_run_replaces_the_draft():
-    """The tuple fallback carries run identity on the chunk id; a repair run
-    must replace the draft rather than append to it."""
-    from langchain_core.messages import AIMessageChunk
-
-    projector = _projector()
-    context = StreamProjectionContext()
-
-    def chunk(text, run):
-        return make_event(
-            "state_snapshot",
-            sequence=0,
-            data={
-                "kind": "messages_tuple",
-                "chunk": AIMessageChunk(content=text, id=run),
-                "metadata": {"langgraph_node": "search_agent", **_attempt("draft", run)},
-            },
-        )
-
-    raw = [
-        make_event("tool_execution_end", sequence=1, tool_name="web_search", data={"output": {}}),
-        chunk("Hello", "lc_run--draft"),
-        chunk(" world", "lc_run--draft"),
-        chunk("Hello", "lc_run--repair"),
-        chunk(" there", "lc_run--repair"),
-    ]
-    public = [event for item in raw for event in projector.map_event(item, context)]
-    assert [event.data for event in public if event.type == "answer_preview"] == [
-        {"operation": "replace", "text": "Hello"},
-        {"operation": "append", "text": " world"},
-        {"operation": "replace", "text": "Hello"},
-        {"operation": "append", "text": " there"},
-    ]
-
-
 def test_web_answer_does_not_preview_before_search_completes():
     projector = _projector()
     context = StreamProjectionContext(requires_web=True)
@@ -262,7 +226,6 @@ def test_legacy_web_tool_completion_enables_answer_preview():
         tool_end_events_from_node_state=lambda **kwargs: iter(
             ({"tool_call_id": "web-1", "name": "web_search", "result": "Results"},)
         ),
-        suppress_internal_stream_chunks=True,
     )
     context = StreamProjectionContext(requires_web=True)
     update = make_event(

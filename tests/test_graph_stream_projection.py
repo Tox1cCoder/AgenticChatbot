@@ -35,14 +35,9 @@ def _no_tool_end_events(**_kwargs: Any) -> Iterator[dict[str, Any]]:
     return iter(())
 
 
-def _make_projector(
-    *,
-    tool_end_events_from_node_state=None,
-    suppress_internal_stream_chunks: bool = False,
-) -> GraphPublicStreamProjector:
+def _make_projector(*, tool_end_events_from_node_state=None) -> GraphPublicStreamProjector:
     return GraphPublicStreamProjector(
         tool_end_events_from_node_state=(tool_end_events_from_node_state or _no_tool_end_events),
-        suppress_internal_stream_chunks=suppress_internal_stream_chunks,
     )
 
 
@@ -84,85 +79,6 @@ def test_repeated_text_without_run_identity_is_preserved():
     ]
 
     assert _published_text(projector, ctx, events) == "HelloHello, worldHello, world"
-
-
-def _tuple_chunk(chunk, *, node: str = "chat_agent"):
-    return make_event(
-        "state_snapshot",
-        sequence=0,
-        data={
-            "kind": "messages_tuple",
-            "chunk": chunk,
-            "metadata": {"langgraph_node": node, **ANSWER_STAMP},
-        },
-    )
-
-
-def test_legacy_tuple_chunks_preserve_repeated_text():
-    from langchain_core.messages import AIMessageChunk
-
-    projector = _make_projector()
-    ctx = StreamProjectionContext()
-    events = [
-        _tuple_chunk(AIMessageChunk(content=text, id="lc_run--a"))
-        for text in ["    ", "    ", "x", "x"]
-    ]
-
-    assert _published_text(projector, ctx, events) == "        xx"
-
-
-def test_legacy_whole_message_is_an_explicit_snapshot_of_its_streamed_chunks():
-    """A node-returned ``AIMessage`` re-states a message by id; only text that
-    extends what that message already streamed is new."""
-    from langchain_core.messages import AIMessageChunk
-
-    projector = _make_projector()
-    ctx = StreamProjectionContext()
-    streamed = [
-        _tuple_chunk(AIMessageChunk(content=text, id="lc_run--a")) for text in ["ha", " ", "ha!"]
-    ]
-    replay = _tuple_chunk(AIMessage(content="ha ha!", id="lc_run--a"))
-    extension = _tuple_chunk(AIMessage(content="ha ha! Done.", id="lc_run--a"))
-    other = _tuple_chunk(AIMessage(content="Validated answer.", id="validated-1"))
-
-    assert _published_text(projector, ctx, streamed) == "ha ha!"
-    assert _published_text(projector, ctx, [replay]) == ""
-    assert _published_text(projector, ctx, [extension]) == " Done."
-    assert _published_text(projector, ctx, [other]) == "Validated answer."
-
-
-def test_legacy_subagent_chunks_preserve_repeated_text():
-    from langchain_core.messages import AIMessageChunk
-
-    projector = _make_projector()
-    ctx = StreamProjectionContext()
-    metadata = {
-        "langgraph_node": "model",
-        "purpose": "planning_subagent",
-        "subagent_dispatch_id": "d1",
-        "subagent_task_id": "t1",
-        "subagent_agent": "search_agent",
-    }
-    events = [
-        make_event(
-            "state_snapshot",
-            sequence=0,
-            data={
-                "kind": "messages_tuple",
-                "chunk": AIMessageChunk(content=text, id="lc_run--w"),
-                "metadata": metadata,
-            },
-        )
-        for text in ["no", "no", "!"]
-    ]
-
-    deltas = [
-        public.data["text"]
-        for event in events
-        for public in projector.map_event(event, ctx)
-        if public.type == "subagent_message_delta"
-    ]
-    assert "".join(deltas) == "nono!"
 
 
 def test_reasoning_from_separate_model_runs_has_paragraph_boundary():
@@ -491,34 +407,3 @@ def test_subagent_events_pass_through_unchanged():
         "path": ["planning_agent", "worker-a"],
         "status": "running",
     }
-
-
-def test_suppress_internal_stream_chunks_drops_internal_message_chunk():
-    """Internal (tagged) message chunks are dropped only when the injected
-    ``suppress_internal_stream_chunks`` flag is on. Routed through the public
-    ``map_event`` dispatcher (v1/v2 tuple fallback path: ``messages_tuple``)."""
-    from types import SimpleNamespace
-
-    chunk = SimpleNamespace(content="internal text", content_blocks=None)
-    metadata = {"tags": ["internal"], **ANSWER_STAMP}
-    event = make_event(
-        "state_snapshot",
-        sequence=1,
-        data={"kind": "messages_tuple", "chunk": chunk, "metadata": metadata},
-    )
-
-    suppressed_events = list(
-        _make_projector(suppress_internal_stream_chunks=True).map_event(
-            event, StreamProjectionContext()
-        )
-    )
-    passthrough_events = list(
-        _make_projector(suppress_internal_stream_chunks=False).map_event(
-            event, StreamProjectionContext()
-        )
-    )
-
-    assert suppressed_events == []
-    assert [(e.type, e.data) for e in passthrough_events] == [
-        ("message_delta", {"text": "internal text"})
-    ]
