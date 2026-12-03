@@ -635,3 +635,251 @@ def test_legacy_invalid_frames_are_recorded_as_rejected_fixtures():
     for name, wire in legacy.items():
         record_fixture(name, wire, expect="reject")
     assert all(wire.endswith("data: [DONE]\n\n") for wire in legacy.values())
+
+
+# -- first response: Reply only, Automatic, and interrupted streams -------------
+
+
+def _gated_model(first: str, rest: str, gate: dict[str, Any]):
+    """A provider that streams ``first``, then holds its call open until released."""
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.outputs import ChatGenerationChunk
+
+    class GatedModel(BaseChatModel):
+        @property
+        def _llm_type(self) -> str:
+            return "gated"
+
+        def bind_tools(self, tools, **kwargs):
+            gate["bound_tools"] = list(tools)
+            return self
+
+        def _generate(self, messages, **kwargs):  # pragma: no cover - streamed only
+            raise AssertionError("the answering call must stream")
+
+        async def _astream(self, messages, **kwargs):
+            gate["calls"] = gate.get("calls", 0) + 1
+            gate["open"] = True
+            yield ChatGenerationChunk(message=AIMessageChunk(content=first, id="answer"))
+            await gate["release"].wait()
+            yield ChatGenerationChunk(message=AIMessageChunk(content=rest, id="answer"))
+            gate["open"] = False
+
+    return GatedModel()
+
+
+def _reply_only_source(gate: dict[str, Any], saved: dict[str, Any]):
+    """The Reply only path from the real specialist build to the public projector.
+
+    The Chat specialist runs with ``disable_tools`` -- what a Reply only turn
+    sets -- inside a real graph, streamed on the v3 path and projected by the
+    real projector, so the text that reaches the adapter is only text the
+    runtime stamped as an answer.
+    """
+    from langchain_core.messages import HumanMessage
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    from app.services.event_streaming.graph_public_projection import (
+        GraphPublicStreamProjector,
+        StreamProjectionContext,
+    )
+    from app.services.event_streaming.langchain_v3 import iter_v3_events_from_graph
+    from tests.test_specialist_subgraph_execution import _factory, _request
+
+    factory = _factory(_gated_model("Reply only ", "answers at once.", gate))
+
+    async def chat_agent(state):
+        await factory.invoke(_request(extras={"disable_tools": True}))
+        return {"messages": []}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("chat_agent", chat_agent)
+    builder.add_edge(START, "chat_agent")
+    builder.add_edge("chat_agent", END)
+    graph = builder.compile()
+
+    async def source():
+        projector = GraphPublicStreamProjector(
+            tool_end_events_from_node_state=lambda *_a, **_k: [],
+            suppress_internal_stream_chunks=True,
+        )
+        ctx = StreamProjectionContext()
+        yield make_event("run_start", sequence=0, data={"generation_id": "g-1", "version": 1})
+        async for event in iter_v3_events_from_graph(
+            graph, {"messages": [HumanMessage(content="go")]}, config=None
+        ):
+            for public in projector.map_event(event, ctx):
+                yield public
+        yield make_event("complete", sequence=99, data={"message": saved})
+
+    return source
+
+
+@pytest.mark.asyncio
+async def test_reply_only_text_reaches_the_client_while_the_model_call_is_open(
+    monkeypatch,
+):
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    gate: dict[str, Any] = {"release": asyncio.Event()}
+    saved = {"id": "m-1", "content": "Reply only answers at once."}
+    # A keepalive means the stream went quiet with the call still open: no text
+    # arrived. Releasing then turns a regression into a failure, not a hang.
+    adapter = AISDKV6StreamAdapter(
+        _reply_only_source(gate, saved), _state(), heartbeat_interval_seconds=2
+    )
+
+    frames: list[str] = []
+    open_at_first_text = None
+    async for frame in adapter.iter_sse():
+        frames.append(frame)
+        if '"text-delta"' in frame and open_at_first_text is None:
+            open_at_first_text = gate.get("open")
+            gate["release"].set()
+        elif frame.startswith(":"):
+            gate["release"].set()
+    direct = "".join(frames)
+    proxied = await proxy_wire(direct, monkeypatch)
+    record_fixture("reply-only-direct", direct, sdk_text=saved["content"])
+    record_fixture("reply-only-proxied", proxied, sdk_text=saved["content"])
+
+    assert open_at_first_text is True, "the first text must arrive before the call ends"
+    assert gate["calls"] == 1
+    assert gate.get("bound_tools", []) == []
+    for wire in (direct, proxied):
+        assert_standard_frames_are_strict(wire)
+        frames_ = payloads(wire)
+        assert "".join(p["delta"] for p in frames_ if p["type"] == "text-delta") == (
+            saved["content"]
+        )
+        assert [p for p in frames_ if p["type"] == "data-answer-reconcile"] == []
+        assert types(wire).count("finish") == 1
+    assert payloads(proxied) == payloads(direct)
+
+
+def _visible_text(wire: str) -> str:
+    """What an AI SDK client that applies data-answer-reconcile shows."""
+    frames = payloads(wire)
+    reconciled = [p["data"]["content"] for p in frames if p["type"] == "data-answer-reconcile"]
+    if reconciled:
+        return reconciled[-1]
+    return "".join(p["delta"] for p in frames if p["type"] == "text-delta")
+
+
+@pytest.mark.asyncio
+async def test_automatic_shows_activity_before_a_delayed_tool_result(monkeypatch):
+    release = asyncio.Event()
+    saved = {"id": "m-1", "content": "Paris is the capital of France."}
+
+    async def source():
+        yield make_event("run_start", sequence=1, data={"generation_id": "g-1", "version": 1})
+        yield make_event(
+            "tool_call_available",
+            sequence=2,
+            tool_call_id="c-1",
+            tool_name="web_search",
+            data={"args": {"query": "capital of France"}},
+        )
+        await release.wait()
+        yield make_event(
+            "tool_execution_end",
+            sequence=3,
+            tool_call_id="c-1",
+            tool_name="web_search",
+            data={"output": {"results": 1}},
+        )
+        # A tool-capable round's text is withheld; the validated answer is
+        # published whole at the terminal, then saved.
+        yield make_event("message_delta", sequence=4, data={"text": saved["content"]})
+        yield make_event("complete", sequence=5, data={"message": saved})
+
+    adapter = AISDKV6StreamAdapter(source, _state(), heartbeat_interval_seconds=30)
+    before_release: list[str] = []
+    frames: list[str] = []
+    async for frame in adapter.iter_sse():
+        frames.append(frame)
+        if not release.is_set():
+            before_release.append(frame)
+            if '"tool-input-available"' in frame:
+                release.set()
+    direct = "".join(frames)
+    proxied = await proxy_wire(direct, monkeypatch)
+    requires = ["data-generation", "tool-input-available", "tool-output-available"]
+    record_fixture("automatic-tool-direct", direct, requires=requires, sdk_text=saved["content"])
+    record_fixture("automatic-tool-proxied", proxied, requires=requires, sdk_text=saved["content"])
+
+    early = types("".join(before_release))
+    assert "data-generation" in early and "tool-input-start" in early
+    assert "tool-output-available" not in early and "text-delta" not in early
+    for wire in (direct, proxied):
+        assert_standard_frames_are_strict(wire)
+        assert _visible_text(wire) == saved["content"]
+    assert payloads(proxied) == payloads(direct)
+
+
+async def _retry_source():
+    yield make_event("message_delta", sequence=1, data={"text": "The first attempt was cut "})
+    # The projector withholds the retry's text; the saved answer is the retry's.
+    yield make_event(
+        "complete", sequence=2, data={"message": {"id": "m-1", "content": "The retried answer."}}
+    )
+
+
+async def _stop_source():
+    yield make_event("message_delta", sequence=1, data={"text": "Stopped mid"})
+    yield make_event(
+        "generation_status",
+        sequence=2,
+        data={"generation_id": "g-1", "status": "stopped", "version": 3},
+    )
+
+
+async def _approval_source():
+    yield make_event("message_delta", sequence=1, data={"text": "Let me check that."})
+    yield make_event(
+        "interrupt",
+        sequence=2,
+        data={
+            "thread_id": "thread-1",
+            "interrupt": {"interrupt_id": "i-1"},
+            "message": {"id": "m-1", "content": "Let me check that."},
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("name", "source", "visible", "finish_reason"),
+    [
+        ("provider-retry", _retry_source, "The retried answer.", None),
+        ("stop", _stop_source, "", None),
+        ("approval-pause", _approval_source, "Let me check that.", None),
+    ],
+)
+async def test_an_interrupted_answer_ends_once_under_one_message_id(
+    monkeypatch, name, source, visible, finish_reason
+):
+    direct = await direct_wire(source)
+    proxied = await proxy_wire(direct, monkeypatch)
+    sdk_text = "".join(p["delta"] for p in payloads(direct) if p["type"] == "text-delta")
+    record_fixture(f"{name}-direct", direct, sdk_text=sdk_text)
+    record_fixture(f"{name}-proxied", proxied, sdk_text=sdk_text)
+
+    for wire in (direct, proxied):
+        assert_standard_frames_are_strict(wire)
+        frames = payloads(wire)
+        order = types(wire)
+        assert order.count("start") == 1
+        assert order.count("finish") == 1
+        assert data_frames(wire).count("[DONE]") == 1
+        [finish] = [p for p in frames if p["type"] == "finish"]
+        assert finish.get("finishReason") == finish_reason
+        message_ids = {p["messageId"] for p in frames if p["type"] == "start"}
+        message_ids |= {
+            p["data"]["messageId"] for p in frames if p["type"] == "data-answer-reconcile"
+        }
+        interrupt = [p for p in frames if p["type"] == "data-interrupt"]
+        message_ids |= {p["data"]["message"]["id"] for p in interrupt}
+        assert message_ids == {"m-1"}
+        assert _visible_text(wire) == visible
+    assert payloads(proxied) == payloads(direct)
