@@ -1269,6 +1269,10 @@ def with_answer_authoring_tools(tools: list[Any], definition: Any, request: Any)
         return tools
     if request.extras.get("worker"):
         return tools
+    if request.extras.get("disable_tools"):
+        # No tools means none: a forced final response and Reply only both
+        # depend on the model being unable to call anything at all.
+        return tools
     context = request.state.get("context")
     if not (
         getattr(app_settings, "inline_rich_response_enabled", False)

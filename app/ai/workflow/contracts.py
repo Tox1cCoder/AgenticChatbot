@@ -77,6 +77,7 @@ WorkflowErrorCode = Literal[
     "finalization_failed",
     "response_persistence_failed",
     "conversation_turn_conflict",
+    "response_mode_conflict",
 ]
 
 WORKFLOW_ERROR_CODES: tuple[WorkflowErrorCode, ...] = (
@@ -90,6 +91,7 @@ WORKFLOW_ERROR_CODES: tuple[WorkflowErrorCode, ...] = (
     "finalization_failed",
     "response_persistence_failed",
     "conversation_turn_conflict",
+    "response_mode_conflict",
 )
 
 #: ``partial`` is a worker that hit its execution ceiling with real evidence in

@@ -47,6 +47,9 @@ RETRIABLE_BY_DEFAULT: dict[WorkflowErrorCode, bool] = {
     "finalization_failed": False,
     "response_persistence_failed": True,
     "conversation_turn_conflict": True,
+    # The same request asks for an answer the server will not give without
+    # tools; only switching the turn to Automatic helps.
+    "response_mode_conflict": False,
 }
 
 # Bounded diagnostics that are safe to return to a caller. Anything else —

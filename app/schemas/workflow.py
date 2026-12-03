@@ -1,9 +1,15 @@
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from app.models.enums import PlanLifecycle
+
+#: How a new user turn may answer. ``auto`` lets the router and the specialist's
+#: tools decide; ``answer_only`` (Reply only) answers with Chat and no tools, so
+#: the answer streams from the model's first token. Resume and Continue never
+#: take one: they run under the mode the turn's checkpoint recorded.
+ResponseMode = Literal["auto", "answer_only"]
 
 
 class InterruptDecisionType(str, Enum):
@@ -143,6 +149,13 @@ class WorkflowExecutionRequest(BaseModel):
         description=(
             "Persisted user-message ID identifying this turn. Combined with the "
             "conversation ID it forms the routing-v2 checkpoint thread."
+        ),
+    )
+    response_mode: ResponseMode = Field(
+        default="auto",
+        description=(
+            "Requested answer mode for a new turn. Checkpointed in WorkflowState and "
+            "read from there by Resume and Continue."
         ),
     )
 

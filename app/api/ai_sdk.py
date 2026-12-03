@@ -27,6 +27,7 @@ from app.schemas.message import (
 from app.schemas.pagination import ConversationPaginationParams, MessagePaginationParams
 from app.schemas.responses import ApiResponse
 from app.schemas.responses.paginated_response import PaginatedApiResponse
+from app.schemas.workflow import ResponseMode
 from app.services.event_streaming.ai_sdk_projection import (
     attach_image_parts_to_message,
     effective_answer_visuals,
@@ -92,6 +93,15 @@ class AISDKChatRequest(BaseModel):
             "Render composed source figures: labelled image cells and a caption. "
             "Requires inlineRichResponseV1. Without it a figure reads as source-linked "
             "text followed by a legacy image or image group."
+        ),
+    )
+    response_mode: ResponseMode = Field(
+        default="auto",
+        alias="responseMode",
+        description=(
+            "`auto` (default) or `answer_only` (Reply only: Chat with no tools, "
+            "streamed from the first token). A message the server requires to be "
+            "web-grounded fails with `response_mode_conflict`; send it as `auto`."
         ),
     )
 
@@ -644,6 +654,7 @@ async def chat_ui_message_stream(
             inline_rich_response_v1=inline_rich_response_v1,
             answer_visuals_v1=answer_visuals_v1,
             source_figures_v1=source_figures_v1,
+            response_mode=payload.response_mode,
         )
         return message_service.create_message_stream(
             message_create, current_user_id, bot_message_id=bot_message_id

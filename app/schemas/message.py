@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.core.rich_response import sanitize_public_rich_metadata
 from app.models.enums import MessageRole
 from app.schemas.feedback import FeedbackRead
-from app.schemas.workflow import InterruptDecision, InterruptResponse
+from app.schemas.workflow import InterruptDecision, InterruptResponse, ResponseMode
 from app.utils.case_conversion import (
     convert_dict_keys_to_snake_case,
 )
@@ -75,6 +75,15 @@ class MessageCreate(BaseModel):
         description=(
             "Effective source-figure capability (base rich contract, client flag, and "
             "rollout gate). Lets a public web answer compose labelled figures."
+        ),
+    )
+    response_mode: ResponseMode = Field(
+        default="auto",
+        description=(
+            "`auto` (default) routes the turn and lets the answering agent use tools. "
+            "`answer_only` (Reply only) answers with Chat and no tools, streaming from "
+            "the first token; a turn the server requires to be web-grounded fails with "
+            "`response_mode_conflict` before any model call. Accepted as `responseMode`."
         ),
     )
 

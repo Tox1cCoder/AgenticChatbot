@@ -18,12 +18,19 @@ from typing import Any
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
+from app.ai.utils import coerce_response_text
+from app.ai.web_research.policy import message_requires_web
 from app.ai.workflow.continuation import make_continuation_pause_node
-from app.ai.workflow.contracts import AgentTransition, WorkflowRoutingException
+from app.ai.workflow.contracts import (
+    AgentTransition,
+    RoutingDecision,
+    WorkflowRoutingException,
+)
+from app.ai.workflow.errors import workflow_error
 from app.ai.workflow.finalization import make_finalize_node, make_validate_output_node
 from app.ai.workflow.planning_execution import PLANNING_NODE_NAMES
 from app.ai.workflow.specialists import make_subgraph_specialist_wrapper
-from app.ai.workflow.state import WorkflowState
+from app.ai.workflow.state import WorkflowState, is_reply_only
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +42,10 @@ __all__ = [
     "SUBGRAPH_SPECIALIST_NODES",
     "SPECIALIST_NODE_NAMES",
     "TOOL_STAGE_NODES",
+    "REPLY_ONLY_AGENT_ID",
     "build_workflow_graph",
     "make_route_node",
+    "reply_only_route",
 ]
 
 # The one Planning node a router or a handoff may enter. Planning is six
@@ -80,6 +89,10 @@ def make_route_node():
     The node calls ``RoutingService.route`` exactly once and returns a
     ``Command``. On failure it records a typed error and goes to ``finalize``:
     it never selects an agent, and never falls back to chat.
+
+    A Reply only turn is decided by ``reply_only_route`` instead, before the
+    router provider is called: the user chose the agent, so asking a model to
+    choose it would only add latency.
     """
 
     async def route(state: dict[str, Any], runtime: Any) -> Command:
@@ -94,6 +107,9 @@ def make_route_node():
                 raise WorkflowRoutingException(
                     _routing_error("routing_provider_unavailable", request_id, "runtime_missing")
                 )
+            reply_only = reply_only_route(state, inventory, request_id)
+            if reply_only is not None:
+                return reply_only
             routing_context = await _build_routing_context(context, state, inventory, request_id)
             decision = await routing_service.route(
                 routing_context,
@@ -126,22 +142,81 @@ def make_route_node():
                 goto="finalize",
             )
 
-        return Command(
-            update={
-                "routing_decision": decision,
-                "routing_inventory_version": inventory.version,
-                "active_agent_id": decision.agent_id,
-                "agent_history": [
-                    AgentTransition(
-                        from_agent_id=None, to_agent_id=decision.agent_id, source="router"
-                    )
-                ],
-                "execution_phase": "executing",
-            },
-            goto=target_node,
-        )
+        return _routed(decision, inventory, target_node)
 
     return route
+
+
+#: The specialist a Reply only turn runs: the same Chat agent Automatic uses,
+#: with an empty effective tool list (see ``MultiAgentWorkflow._specialist_request_for``).
+REPLY_ONLY_AGENT_ID = "chat_agent"
+
+
+def reply_only_route(state: dict[str, Any], inventory: Any, request_id: str) -> Command | None:
+    """The route for a Reply only turn, or ``None`` to leave it to the router.
+
+    Decided from the checkpointed ``response_mode`` and the current user
+    message only, so a Resume or Continue -- which never re-enters this node --
+    cannot change it. Three outcomes, none of which calls a model:
+
+    * Automatic (or no mode): ``None``.
+    * Server policy requires web grounding for the message
+      (``message_requires_web``): a typed ``response_mode_conflict``, because
+      an answer without tools would skip the evidence the policy demands.
+    * Otherwise: Chat, with the same update shape a router decision produces.
+      An unavailable Chat agent fails as the router's would; nothing is
+      substituted.
+    """
+    if not is_reply_only(state):
+        return None
+    if message_requires_web(_current_user_text(state)):
+        return Command(
+            update={
+                "workflow_error": workflow_error(
+                    "response_mode_conflict",
+                    request_id=request_id,
+                    details={"reason": "web_grounding_required"},
+                ),
+                "execution_phase": "failed",
+            },
+            goto="finalize",
+        )
+    if not inventory.is_routable(REPLY_ONLY_AGENT_ID):
+        return Command(
+            update={
+                "workflow_error": _routing_error(
+                    "routing_target_unavailable", request_id, "reply_only_target_unavailable"
+                ),
+                "execution_phase": "failed",
+            },
+            goto="finalize",
+        )
+    decision = RoutingDecision(agent_id=REPLY_ONLY_AGENT_ID, confidence=1.0, reason="reply_only")
+    return _routed(decision, inventory, inventory.resolve_node(REPLY_ONLY_AGENT_ID))
+
+
+def _current_user_text(state: dict[str, Any]) -> str:
+    """The message this turn asked: the last human message, never history."""
+    for message in reversed(state.get("messages") or []):
+        if getattr(message, "type", None) == "human":
+            return coerce_response_text(getattr(message, "content", ""))
+    return ""
+
+
+def _routed(decision: RoutingDecision, inventory: Any, target_node: str) -> Command:
+    """Record the turn's one initial route and enter its specialist."""
+    return Command(
+        update={
+            "routing_decision": decision,
+            "routing_inventory_version": inventory.version,
+            "active_agent_id": decision.agent_id,
+            "agent_history": [
+                AgentTransition(from_agent_id=None, to_agent_id=decision.agent_id, source="router")
+            ],
+            "execution_phase": "executing",
+        },
+        goto=target_node,
+    )
 
 
 async def _build_routing_context(

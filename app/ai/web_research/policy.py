@@ -21,15 +21,24 @@ _CURRENT_FACT_REQUEST = re.compile(
 _PUBLIC_URL = re.compile(r"https?://[^\s]+", re.IGNORECASE)
 
 
+def message_requires_web(message: str) -> bool:
+    """Whether server policy requires this message to be answered from the web.
+
+    The one definition of mandatory web grounding: the router may not downgrade
+    it, and Reply only, which has no tools, refuses a message that has it.
+    """
+    text = message or ""
+    return bool(
+        _EXPLICIT_WEB_REQUEST.search(text)
+        or _CURRENT_FACT_REQUEST.search(text)
+        or _PUBLIC_URL.search(text)
+    )
+
+
 def enforce_web_requirement(decision: object, message: str):
     """Prevent an explicit web request from being downgraded by a router."""
 
-    requires_web = bool(
-        _EXPLICIT_WEB_REQUEST.search(message or "")
-        or _CURRENT_FACT_REQUEST.search(message or "")
-        or _PUBLIC_URL.search(message or "")
-    )
-    if bool(getattr(decision, "requires_web", False)) or not requires_web:
+    if bool(getattr(decision, "requires_web", False)) or not message_requires_web(message):
         return decision
     mode = getattr(decision, "research_mode", "none")
     return decision.model_copy(
@@ -62,4 +71,4 @@ class ResearchLimits:
         )
 
 
-__all__ = ["ResearchLimits", "enforce_web_requirement"]
+__all__ = ["ResearchLimits", "enforce_web_requirement", "message_requires_web"]

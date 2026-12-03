@@ -186,3 +186,42 @@ async def test_web_and_rich_capabilities_are_independent(operation, rich, web):
     assert passed_rich is rich
     assert ("data-answer-reconcile" in types) is web
     assert not any(key.startswith("stream_web") for key in kwargs)
+
+
+# ----------------------------------------------------------------------
+# Reply only: a Chat request field, never a Resume or Continue one
+# ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [({}, "auto"), ({"responseMode": "answer_only"}, "answer_only")],
+    ids=["omitted", "reply-only"],
+)
+async def test_chat_forwards_the_requested_response_mode(extra, expected):
+    service = _FakeMessageService()
+    response = await _call("chat", extra, service)
+    await _types_and_deltas(response)
+
+    ((_, kwargs),) = service.calls
+    assert kwargs["message_create"].response_mode == expected
+
+
+def test_chat_rejects_an_unknown_response_mode():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        AISDKChatRequest.model_validate({"messages": [], "responseMode": "fast"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["resume", "continue"])
+async def test_resume_and_continue_pass_no_response_mode(operation):
+    """They run under the mode the turn's checkpoint recorded."""
+    service = _FakeMessageService()
+    response = await _call(operation, {}, service)
+    await _types_and_deltas(response)
+
+    ((_, kwargs),) = service.calls
+    assert not any("response_mode" in key for key in kwargs)

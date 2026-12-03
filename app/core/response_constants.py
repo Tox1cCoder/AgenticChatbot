@@ -36,6 +36,15 @@ ERROR_RESPONSE_AFTER_RESUME = "Error: No response after resuming"
 # === General Errors ===
 UNKNOWN_ERROR = "Unknown error"
 
+#: Display copy for typed workflow failures a user can act on. Keyed by the
+#: stable ``code``; every other code keeps its existing persisted form.
+_WORKFLOW_ERROR_DISPLAY_TEXT = {
+    "response_mode_conflict": (
+        "Reply only can't answer this message because it needs a web search. "
+        "Switch to Automatic and send it again."
+    ),
+}
+
 
 def _extract_metadata_message(metadata: dict[str, Any] | None) -> str:
     """Derive displayable content from message metadata when body text is empty."""
@@ -80,6 +89,9 @@ def extract_response_content(
             return content
 
     if response and response.error:
+        code = response.error.get("code") if isinstance(response.error, dict) else None
+        if code in _WORKFLOW_ERROR_DISPLAY_TEXT:
+            return _WORKFLOW_ERROR_DISPLAY_TEXT[code]
         error_text = str(response.error).strip()
         if error_text:
             return error_text

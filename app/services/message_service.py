@@ -4933,6 +4933,7 @@ class MessageService(IMessageService):
             answer_visuals_v1=bool(getattr(message_create_data, "answer_visuals_v1", False)),
             source_figures_v1=bool(getattr(message_create_data, "source_figures_v1", False)),
             hitl_policy=hitl_policy,
+            response_mode=getattr(message_create_data, "response_mode", "auto"),
         )
         return resolved_user_id, sanitized_persona, request
 

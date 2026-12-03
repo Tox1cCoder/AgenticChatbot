@@ -95,7 +95,7 @@ from .workflow.contracts import (
 )
 from .workflow.custom_agents import CustomAgentsMixin
 from .workflow.execution_budget import ExecutionBudgetLimits
-from .workflow.graph_builder import build_workflow_graph
+from .workflow.graph_builder import REPLY_ONLY_AGENT_ID, build_workflow_graph
 from .workflow.inventory import CUSTOM_AGENT_NODE
 from .workflow.middleware import _stream_writer as _graph_stream_writer
 from .workflow.planning_execution import (
@@ -114,7 +114,7 @@ from .workflow.rag_execution import (
 from .workflow.routing import RoutingContextBuilder, RoutingService
 from .workflow.runtime_context import WorkflowRuntimeContext, build_runtime_inventory
 from .workflow.specialists import SpecialistFactory, SpecialistRequest
-from .workflow.state import build_checkpoint_thread_id
+from .workflow.state import build_checkpoint_thread_id, is_reply_only
 from .workflow.tool_loop import ToolLoopMixin
 from .workflow.transitions import TransitionResolver
 
@@ -622,6 +622,9 @@ class MultiAgentWorkflow(
             initial_state["assistant_message_id"] = request.assistant_message_id
         initial_state["response"] = None
         initial_state["execution_phase"] = "routing"
+        # Checkpointed once, for the whole turn: Resume and Continue read it
+        # from state and never take a new one.
+        initial_state["response_mode"] = request.response_mode
         turn_id = request.turn_id or request.user_message_id
         if request.conversation_id and turn_id:
             initial_state["turn_identity"] = TurnIdentity(
@@ -1616,7 +1619,11 @@ class MultiAgentWorkflow(
             **self._final_response_kwargs(state),
             **self._multi_agent_kwargs(state, active_agent_id),
         }
-        disable_tools = bool(invocation_kwargs.pop("disable_tools", False))
+        # Reply only is Chat with no tools: the empty list is what makes its
+        # one model call an answer-only round that streams from its first token.
+        disable_tools = bool(invocation_kwargs.pop("disable_tools", False)) or (
+            node_name == REPLY_ONLY_AGENT_ID and is_reply_only(state)
+        )
         internal_tools = invocation_kwargs.pop("internal_tools", None)
         excluded_tool_names = invocation_kwargs.pop("excluded_tool_names", None)
         include_hand_off = invocation_kwargs.pop("include_hand_off", None)

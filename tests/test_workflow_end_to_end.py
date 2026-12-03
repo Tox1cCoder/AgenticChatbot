@@ -782,3 +782,56 @@ def test_pending_transition_requires_its_paired_tool_message_id():
             tool_call_id="call-1",
             reason="because",
         )
+
+
+# ----------------------------------------------------------------------
+# Reply only
+# ----------------------------------------------------------------------
+
+
+async def test_a_reply_only_turn_answers_through_chat_without_the_router():
+    workflow = ScriptedWorkflow({"chat_agent": [_answer("chat_agent", "direct answer")]})
+    routing = ScriptedRoutingService("search_agent")
+    state = {**_initial_state(), "response_mode": "answer_only"}
+
+    final, saver = await _run_turn(workflow, routing, state=state)
+
+    assert routing.calls == 0
+    assert workflow.visited == ["chat_agent"]
+    assert final["execution_phase"] == "completed"
+    assert final["response"].message.content == "direct answer"
+    # Recorded for the whole turn, where Resume and Continue read it.
+    config = {"configurable": {"thread_id": state["turn_identity"].checkpoint_thread_id}}
+    assert saver.get_tuple(config).checkpoint["channel_values"]["response_mode"] == (
+        "answer_only"
+    )
+
+
+async def test_a_reply_only_conflict_fails_the_turn_before_any_model_call():
+    from langchain_core.messages import HumanMessage
+
+    workflow = ScriptedWorkflow({})
+    routing = ScriptedRoutingService("chat_agent")
+    state = {
+        **_initial_state(),
+        "messages": [HumanMessage(content="Search the web for today's headlines")],
+        "response_mode": "answer_only",
+    }
+
+    final, _ = await _run_turn(workflow, routing, state=state)
+
+    assert routing.calls == 0
+    assert workflow.visited == []
+    assert final["execution_phase"] == "failed"
+    assert final["workflow_error"].code == "response_mode_conflict"
+    assert final["response"].message.content == ""
+
+
+async def test_an_omitted_mode_routes_through_the_router_once():
+    workflow = ScriptedWorkflow({"chat_agent": [_answer("chat_agent", "routed")]})
+    routing = ScriptedRoutingService("chat_agent")
+
+    final, _ = await _run_turn(workflow, routing)
+
+    assert routing.calls == 1
+    assert final["response"].message.content == "routed"
