@@ -15,11 +15,20 @@ from typing import Any
 
 from langchain_core.messages import AIMessage, ToolMessage
 
-from app.services.event_streaming.events import SubagentRef, make_event
+from app.services.event_streaming.events import (
+    ANSWER_ATTEMPT_KEY,
+    ANSWER_VISIBILITY_KEY,
+    SubagentRef,
+    make_event,
+)
 from app.services.event_streaming.graph_public_projection import (
     GraphPublicStreamProjector,
     StreamProjectionContext,
 )
+
+#: What the runtime stamps on a trusted answer-only model attempt. Text without
+#: it is withheld, so these curation tests stamp the text they expect to see.
+ANSWER_STAMP = {ANSWER_VISIBILITY_KEY: "answer", ANSWER_ATTEMPT_KEY: "attempt-1"}
 
 
 def _no_tool_end_events(**_kwargs: Any) -> Iterator[dict[str, Any]]:
@@ -53,7 +62,13 @@ def test_canonical_message_deltas_are_incremental_and_never_deduplicated():
     projector = _make_projector()
     ctx = StreamProjectionContext()
     events = [
-        make_event("message_delta", sequence=i, run_id="run-1", data={"text": text})
+        make_event(
+            "message_delta",
+            sequence=i,
+            run_id="run-1",
+            data={"text": text},
+            metadata=ANSWER_STAMP,
+        )
         for i, text in enumerate(["ha", "ha", "!"], start=1)
     ]
 
@@ -64,7 +79,7 @@ def test_repeated_text_without_run_identity_is_preserved():
     projector = _make_projector()
     ctx = StreamProjectionContext()
     events = [
-        make_event("message_delta", sequence=i, data={"text": text})
+        make_event("message_delta", sequence=i, data={"text": text}, metadata=ANSWER_STAMP)
         for i, text in enumerate(["Hello", "Hello, world", "Hello, world"], start=1)
     ]
 
@@ -75,7 +90,11 @@ def _tuple_chunk(chunk, *, node: str = "chat_agent"):
     return make_event(
         "state_snapshot",
         sequence=0,
-        data={"kind": "messages_tuple", "chunk": chunk, "metadata": {"langgraph_node": node}},
+        data={
+            "kind": "messages_tuple",
+            "chunk": chunk,
+            "metadata": {"langgraph_node": node, **ANSWER_STAMP},
+        },
     )
 
 
@@ -481,7 +500,7 @@ def test_suppress_internal_stream_chunks_drops_internal_message_chunk():
     from types import SimpleNamespace
 
     chunk = SimpleNamespace(content="internal text", content_blocks=None)
-    metadata = {"tags": ["internal"]}
+    metadata = {"tags": ["internal"], **ANSWER_STAMP}
     event = make_event(
         "state_snapshot",
         sequence=1,

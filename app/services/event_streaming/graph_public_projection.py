@@ -15,14 +15,21 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
 from ...ai.utils import coerce_response_text, make_json_safe, normalize_tool_call
 from ...core.rich_response import RichMarkerStreamFilter
 from ..rag_grounding import CitationStreamFilter
-from .events import SubagentRef, V3StreamEvent, make_event
+from .events import (
+    ANSWER_ATTEMPT_KEY,
+    ANSWER_VISIBILITIES,
+    ANSWER_VISIBILITY_KEY,
+    SubagentRef,
+    V3StreamEvent,
+    make_event,
+)
 from .text_chunks import ChunkMode, StreamKey, TextChunkAccumulator
 
 # Planning nodes whose state carries user-visible progress. ``planning_package``
@@ -79,7 +86,16 @@ class StreamProjectionContext:
     requires_web: bool = False
     web_tool_completed: bool = False
     preview_started: bool = False
-    preview_run_id: str | None = None
+    preview_attempt_id: str | None = None
+    # Answer visibility (see ``ANSWER_VISIBILITY_KEY``). ``live_attempt_id`` is
+    # the one attempt whose text went out as ``message_delta``; any other
+    # attempt after it is a retry or fallback and is withheld, which sets
+    # ``answer_superseded`` so the saved response can reconcile the display.
+    # ``answer_withheld`` records that some text was held back, so the terminal
+    # path knows the validated answer still has to be published.
+    live_attempt_id: str | None = None
+    answer_superseded: bool = False
+    answer_withheld: bool = False
     # Applies the server's citation rule to answer text as it arrives, using
     # the same helper the renderer uses on the finished answer. Per stream:
     # one turn's retrieved ids authorize that turn's citations and no other's.
@@ -90,8 +106,59 @@ class StreamProjectionContext:
     rich_marker_filter: RichMarkerStreamFilter = field(default_factory=RichMarkerStreamFilter)
 
 
-def _publish_answer_text(delta: str, ctx: StreamProjectionContext, *, run_id: str | None = None):
-    """Emit answer text once both marker rules can be applied to it.
+AnswerChannel = Literal["answer", "draft"]
+
+
+def answer_attempt(metadata: Any) -> tuple[str, str] | None:
+    """The runtime's visibility verdict and attempt identity for one model run.
+
+    ``None`` when either is missing or unrecognized: text nobody vouched for is
+    withheld, never published by default.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    visibility = metadata.get(ANSWER_VISIBILITY_KEY)
+    attempt_id = metadata.get(ANSWER_ATTEMPT_KEY)
+    if visibility not in ANSWER_VISIBILITIES or not attempt_id:
+        return None
+    return str(visibility), str(attempt_id)
+
+
+def _admit_answer_text(
+    attempt: tuple[str, str] | None, ctx: StreamProjectionContext
+) -> AnswerChannel | None:
+    """Decide where this attempt's text may go, before anything consumes it.
+
+    A web turn publishes its validated answer at the end, so until then its
+    text is a draft at most, and only once evidence exists. Outside one, only
+    an ``answer`` attempt streams -- and only the first: a later attempt is a
+    retry or fallback whose text would be appended to a reply it replaces.
+    """
+    visibility, attempt_id = attempt or ("private", "")
+    if visibility == "private":
+        ctx.answer_withheld = True
+        return None
+    if ctx.requires_web:
+        if ctx.web_tool_completed:
+            return "draft"
+        ctx.answer_withheld = True
+        return None
+    if visibility != "answer":
+        ctx.answer_withheld = True
+        return None
+    if ctx.live_attempt_id is None:
+        ctx.live_attempt_id = attempt_id
+    elif ctx.live_attempt_id != attempt_id:
+        ctx.answer_superseded = True
+        ctx.answer_withheld = True
+        return None
+    return "answer"
+
+
+def _publish_answer_text(
+    delta: str, ctx: StreamProjectionContext, *, channel: AnswerChannel, attempt_id: str
+):
+    """Emit admitted answer text once both marker rules can be applied to it.
 
     A marker split across chunks would otherwise reach the reader half-judged,
     so the filters may hold a few characters back. Whatever they hold is
@@ -100,22 +167,30 @@ def _publish_answer_text(delta: str, ctx: StreamProjectionContext, *, run_id: st
     delta = ctx.rich_marker_filter.feed(delta)
     if not delta:
         return
-    if ctx.requires_web:
-        if ctx.web_tool_completed:
-            operation = (
-                "replace"
-                if not ctx.preview_started or (run_id is not None and run_id != ctx.preview_run_id)
-                else "append"
-            )
-            ctx.preview_started = True
-            ctx.preview_run_id = run_id
-            yield make_event(
-                "answer_preview", sequence=0, data={"operation": operation, "text": delta}
-            )
+    if channel == "draft":
+        operation = (
+            "replace"
+            if not ctx.preview_started or attempt_id != ctx.preview_attempt_id
+            else "append"
+        )
+        ctx.preview_started = True
+        ctx.preview_attempt_id = attempt_id
+        yield make_event("answer_preview", sequence=0, data={"operation": operation, "text": delta})
         return
     publishable = ctx.citation_filter.feed(delta)
     if publishable:
         yield make_event("message_delta", sequence=0, data={"text": publishable})
+
+
+def publishes_answer_at_terminal(ctx: StreamProjectionContext) -> bool:
+    """Whether the validated answer has to be published whole when the turn ends.
+
+    True for a web turn, whose live text was a draft at most, and for a turn
+    whose answer text was withheld with nothing streamed in its place. A turn
+    that streamed an answer attempt keeps it; a superseded one is reconciled
+    from the saved response instead of being appended to.
+    """
+    return ctx.requires_web or (ctx.answer_withheld and ctx.live_attempt_id is None)
 
 
 def flush_answer_text(ctx: StreamProjectionContext):
@@ -214,9 +289,9 @@ class GraphPublicStreamProjector:
     service layer consumes.
 
     Both sides speak :class:`V3StreamEvent`; this projector owns the curation
-    between them (message-delta dedup, tool-call dedup, token suppression, and
-    deriving handoff / node-complete / tool-start signals from state
-    snapshots).
+    between them (answer-visibility enforcement, message-delta dedup, tool-call
+    dedup, token suppression, and deriving handoff / node-complete / tool-start
+    signals from state snapshots).
 
     ``tool_end_events_from_node_state`` stays injected rather than moved
     because it is a tool-loop helper shared with non-streaming workflow code
@@ -250,13 +325,18 @@ class GraphPublicStreamProjector:
 
         if etype == "message_delta":
             ctx.internal_content_only = False
+            text = coerce_response_text(data.get("text", ""))
+            if not text or ctx.suppress_tokens:
+                return
+            attempt = answer_attempt(event.metadata)
+            channel = _admit_answer_text(attempt, ctx)
+            if channel is None or attempt is None:
+                return
             delta = ctx.text_chunks.consume(
-                coerce_response_text(data.get("text", "")),
-                mode="delta",
-                stream_key=_run_text_key(event.run_id, ctx),
+                text, mode="delta", stream_key=_run_text_key(event.run_id, ctx)
             )
-            if delta and not ctx.suppress_tokens:
-                yield from _publish_answer_text(delta, ctx, run_id=event.run_id)
+            if delta:
+                yield from _publish_answer_text(delta, ctx, channel=channel, attempt_id=attempt[1])
             return
 
         if etype in {"message_start", "message_end"}:
@@ -463,6 +543,9 @@ class GraphPublicStreamProjector:
             return
 
         ctx.internal_content_only = False
+        # The tuple path carries the model run's own metadata, so the runtime's
+        # verdict is read straight off it rather than off a canonical event.
+        attempt = answer_attempt(metadata)
 
         # A whole message restates its text, so it is consumed once as a
         # snapshot; a chunk's text blocks are each new text.
@@ -472,6 +555,7 @@ class GraphPublicStreamProjector:
                 message_chunk,
                 coerce_response_text(getattr(message_chunk, "content", "")),
                 ctx,
+                attempt,
             )
 
         if hasattr(message_chunk, "content_blocks") and message_chunk.content_blocks:
@@ -480,7 +564,7 @@ class GraphPublicStreamProjector:
                 if block_type == "text":
                     if not whole_message:
                         yield from self._publish_legacy_text(
-                            message_chunk, block.get("text", ""), ctx
+                            message_chunk, block.get("text", ""), ctx, attempt
                         )
                 elif block_type == "thinking":
                     thinking_content = block.get("thinking", "") or block.get("text", "")
@@ -545,10 +629,10 @@ class GraphPublicStreamProjector:
                             )
                     elif part_type == "text" and not whole_message:
                         yield from self._publish_legacy_text(
-                            message_chunk, part.get("text", ""), ctx
+                            message_chunk, part.get("text", ""), ctx, attempt
                         )
                 elif isinstance(part, str) and part and not whole_message:
-                    yield from self._publish_legacy_text(message_chunk, part, ctx)
+                    yield from self._publish_legacy_text(message_chunk, part, ctx, attempt)
 
         elif (
             hasattr(message_chunk, "content")
@@ -557,7 +641,7 @@ class GraphPublicStreamProjector:
             and not whole_message
         ):
             yield from self._publish_legacy_text(
-                message_chunk, coerce_response_text(message_chunk.content), ctx
+                message_chunk, coerce_response_text(message_chunk.content), ctx, attempt
             )
 
         if hasattr(message_chunk, "chunk_position") and message_chunk.chunk_position == "last":
@@ -578,16 +662,24 @@ class GraphPublicStreamProjector:
             ctx.current_tool_calls = {}
 
     @staticmethod
-    def _publish_legacy_text(message: Any, text: str, ctx: StreamProjectionContext):
+    def _publish_legacy_text(
+        message: Any,
+        text: str,
+        ctx: StreamProjectionContext,
+        attempt: tuple[str, str] | None,
+    ):
+        if not text or ctx.suppress_tokens:
+            return
+        channel = _admit_answer_text(attempt, ctx)
+        if channel is None or attempt is None:
+            return
         delta = ctx.text_chunks.consume(
             text,
             mode=_message_text_mode(message),
             stream_key=_message_text_key(message, ctx),
         )
-        if delta and not ctx.suppress_tokens:
-            # The message id is the model run's identity on the tuple path; it
-            # is what makes a web repair a ``replace`` rather than an append.
-            yield from _publish_answer_text(delta, ctx, run_id=getattr(message, "id", None))
+        if delta:
+            yield from _publish_answer_text(delta, ctx, channel=channel, attempt_id=attempt[1])
 
     @staticmethod
     def _map_legacy_subagent_chunk(

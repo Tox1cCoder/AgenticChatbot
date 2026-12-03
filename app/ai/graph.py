@@ -25,6 +25,7 @@ from ..services.event_streaming.graph_public_projection import (
     GraphPublicStreamProjector,
     StreamProjectionContext,
     flush_answer_text,
+    publishes_answer_at_terminal,
 )
 from ..services.event_streaming.langchain_v3 import iter_v3_events_from_graph
 from ..services.rag_grounding import GroundedAnswerGate
@@ -2326,7 +2327,14 @@ class MultiAgentWorkflow(
                 data={"operation": "upsert", "sources": web_sources},
             )
 
-        if ctx.requires_web:
+        # A web turn previewed drafts at most, and a turn whose answer text was
+        # withheld (a tool-capable round that ended with its answer) streamed
+        # none: either way the validated answer is published here, whole. A
+        # turn that streamed an answer attempt only flushes what the marker
+        # filters still hold -- never appends the answer a second time, not
+        # even when a retry superseded it (that is reconciled from the saved
+        # response).
+        if publishes_answer_at_terminal(ctx):
             rich_items = metadata.get("_rich_item_candidates")
             if isinstance(rich_items, list) and rich_items:
                 yield make_event(

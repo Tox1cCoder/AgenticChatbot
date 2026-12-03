@@ -6,7 +6,11 @@ import pytest
 from langchain_core.messages import ToolMessage
 
 from app.services.event_streaming.ai_sdk_v6 import AISDKV6StreamAdapter, AISDKV6StreamState
-from app.services.event_streaming.events import make_event
+from app.services.event_streaming.events import (
+    ANSWER_ATTEMPT_KEY,
+    ANSWER_VISIBILITY_KEY,
+    make_event,
+)
 from app.services.event_streaming.graph_public_projection import (
     GraphPublicStreamProjector,
     StreamProjectionContext,
@@ -17,6 +21,21 @@ def _projector():
     return GraphPublicStreamProjector(
         tool_end_events_from_node_state=lambda **kwargs: iter(()),
         suppress_internal_stream_chunks=True,
+    )
+
+
+def _attempt(visibility, attempt_id):
+    return {ANSWER_VISIBILITY_KEY: visibility, ANSWER_ATTEMPT_KEY: attempt_id}
+
+
+def _draft_delta(text, attempt_id, sequence):
+    """A grounded round's text: a new attempt is what makes a repair replace."""
+    return make_event(
+        "message_delta",
+        sequence=sequence,
+        run_id=attempt_id,
+        data={"text": text},
+        metadata=_attempt("draft", attempt_id),
     )
 
 
@@ -43,7 +62,8 @@ async def test_inline_visual_in_a_chat_without_web_reconciles_into_the_live_answ
     async def source():
         for start in range(0, len(raw), 7):
             for event in projector.map_event(make_event(
-                "message_delta", sequence=1, data={"text": raw[start:start + 7]}
+                "message_delta", sequence=1, data={"text": raw[start:start + 7]},
+                metadata=_attempt("answer", "a1"),
             ), context):
                 yield event
         for event in flush_answer_text(context):
@@ -74,10 +94,10 @@ def test_web_answer_chunks_are_previewed_and_a_repair_replaces_the_draft():
     context = StreamProjectionContext()
     raw = [
         make_event("tool_execution_end", sequence=1, tool_name="web_search", data={"output": {}}),
-        make_event("message_delta", sequence=2, run_id="draft", data={"text": "First "}),
-        make_event("message_delta", sequence=3, run_id="draft", data={"text": "draft"}),
-        make_event("message_delta", sequence=4, run_id="repair", data={"text": "Cited "}),
-        make_event("message_delta", sequence=5, run_id="repair", data={"text": "answer"}),
+        _draft_delta("First ", "draft", 2),
+        _draft_delta("draft", "draft", 3),
+        _draft_delta("Cited ", "repair", 4),
+        _draft_delta("answer", "repair", 5),
     ]
 
     public = [event for item in raw for event in projector.map_event(item, context)]
@@ -97,8 +117,8 @@ def test_repair_with_same_prefix_replaces_the_whole_draft():
     context = StreamProjectionContext()
     raw = [
         make_event("tool_execution_end", sequence=1, tool_name="web_search", data={"output": {}}),
-        make_event("message_delta", sequence=2, run_id="draft", data={"text": "Hello"}),
-        make_event("message_delta", sequence=3, run_id="repair", data={"text": "Hello there"}),
+        _draft_delta("Hello", "draft", 2),
+        _draft_delta("Hello there", "repair", 3),
     ]
     public = [event for item in raw for event in projector.map_event(item, context)]
     assert [event.data for event in public if event.type == "answer_preview"] == [
@@ -113,7 +133,7 @@ def test_web_draft_keeps_repeated_tokens():
     raw = [
         make_event("tool_execution_end", sequence=1, tool_name="web_search", data={"output": {}}),
         *(
-            make_event("message_delta", sequence=i, run_id="draft", data={"text": text})
+            _draft_delta(text, "draft", i)
             for i, text in enumerate(["ha", "ha", "!"], start=2)
         ),
     ]
@@ -140,7 +160,7 @@ def test_tuple_path_repair_run_replaces_the_draft():
             data={
                 "kind": "messages_tuple",
                 "chunk": AIMessageChunk(content=text, id=run),
-                "metadata": {"langgraph_node": "search_agent"},
+                "metadata": {"langgraph_node": "search_agent", **_attempt("draft", run)},
             },
         )
 
@@ -165,11 +185,56 @@ def test_web_answer_does_not_preview_before_search_completes():
     context = StreamProjectionContext(requires_web=True)
     public = list(
         projector.map_event(
-            make_event("message_delta", sequence=1, run_id="draft", data={"text": "Internal"}),
+            _draft_delta("Internal", "draft", 1),
             context,
         )
     )
     assert public == []
+
+
+def _after_search(*events):
+    projector = _projector()
+    context = StreamProjectionContext()
+    search_done = make_event(
+        "tool_execution_end", sequence=0, tool_name="web_search", data={"output": {}}
+    )
+    return [
+        event for item in (search_done, *events) for event in projector.map_event(item, context)
+    ]
+
+
+def test_a_tool_capable_round_after_evidence_is_not_previewed():
+    """Evidence exists, but the round can still search again: its text is private."""
+    private = make_event(
+        "message_delta",
+        sequence=1,
+        run_id="m2",
+        data={"text": "Let me search once more."},
+        metadata=_attempt("private", "m2"),
+    )
+
+    assert [event.type for event in _after_search(private)] == ["tool_execution_end"]
+
+
+def test_an_answer_round_in_a_web_turn_is_only_ever_a_draft():
+    """The grounded answer is published at the end; live text stays a preview."""
+    answer = make_event(
+        "message_delta",
+        sequence=1,
+        run_id="m2",
+        data={"text": "Draft"},
+        metadata=_attempt("answer", "m2"),
+    )
+
+    public = _after_search(answer)
+
+    assert [event.type for event in public] == ["tool_execution_end", "answer_preview"]
+
+
+def test_an_unstamped_web_draft_is_not_previewed():
+    unstamped = make_event("message_delta", sequence=1, run_id="m2", data={"text": "Draft"})
+
+    assert [event.type for event in _after_search(unstamped)] == ["tool_execution_end"]
 
 
 def test_legacy_web_tool_completion_enables_answer_preview():
@@ -191,7 +256,7 @@ def test_legacy_web_tool_completion_enables_answer_preview():
     list(projector.map_event(update, context))
     public = list(
         projector.map_event(
-            make_event("message_delta", sequence=2, run_id="answer", data={"text": "Hello"}),
+            _draft_delta("Hello", "answer", 2),
             context,
         )
     )

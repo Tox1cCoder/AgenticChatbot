@@ -13,9 +13,10 @@ from __future__ import annotations
 
 import copy
 import logging
-from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
-from uuid import UUID
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
+from typing import Any, Literal
+from uuid import UUID, uuid4
 
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -23,6 +24,7 @@ from langchain.agents.middleware import (
     ToolCallLimitMiddleware,
 )
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
@@ -42,6 +44,11 @@ from app.ai.tool_execution import (
 from app.ai.utils import apply_hitl_decisions, normalize_tool_call
 from app.ai.web_research.model_context import inject_latest_web_evidence
 from app.core.runtime_modeling import ResolvedRuntimeModelConfig
+from app.services.event_streaming.events import (
+    ANSWER_ATTEMPT_KEY,
+    ANSWER_VISIBILITY_KEY,
+    AnswerVisibility,
+)
 from app.services.tool_execution_receipt_service import (
     MutationExecutionScope,
     MutationOutcomeUnknown,
@@ -51,6 +58,8 @@ from app.services.tool_execution_receipt_service import (
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "AnswerVisibilityMiddleware",
+    "EvidenceStatus",
     "RequestBudgetMiddleware",
     "RuntimeModelMiddleware",
     "SpecialistToolScope",
@@ -59,6 +68,7 @@ __all__ = [
     "UsageRecordingMiddleware",
     "WebEvidenceMiddleware",
     "WorkerToolScopeMiddleware",
+    "answer_attempt_scope",
     "build_specialist_middleware",
     "tool_identities",
 ]
@@ -414,6 +424,85 @@ class WebEvidenceMiddleware(AgentMiddleware):
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         messages = inject_latest_web_evidence(list(request.messages), self._session)
         return await handler(request.override(messages=messages))
+
+
+#: Where a specialist stands on evidence it must ground its answer in.
+#: ``admitted``: this turn holds web evidence, so the answer is grounded and
+#: may only be previewed. ``unresolved``: the turn requires research it has not
+#: got. ``not_required``: neither.
+EvidenceStatus = Literal["admitted", "unresolved", "not_required"]
+
+
+@contextmanager
+def answer_attempt_scope(visibility: AnswerVisibility) -> Iterator[str]:
+    """Run one model attempt with its visibility and a fresh identity in metadata.
+
+    ``create_agent`` invokes the bound model with no config of its own, so the
+    run inherits the ambient runnable config -- the same channel LangGraph uses
+    to put ``langgraph_node`` on a run. Metadata added there reaches the stream
+    metadata of exactly the runs started inside this scope, on both the v3 and
+    the tuple path. Neither alternative works: ``with_config`` on the model is
+    dropped by ``bind_tools``, and stamping the model object would label every
+    other attempt that shares the instance with this one's identity.
+    """
+    current = var_child_runnable_config.get() or {}
+    attempt_id = uuid4().hex
+    metadata = {
+        **(current.get("metadata") or {}),
+        ANSWER_VISIBILITY_KEY: visibility,
+        ANSWER_ATTEMPT_KEY: attempt_id,
+    }
+    token = var_child_runnable_config.set({**current, "metadata": metadata})
+    try:
+        yield attempt_id
+    finally:
+        var_child_runnable_config.reset(token)
+
+
+class AnswerVisibilityMiddleware(AgentMiddleware):
+    """Decide, per provider attempt, who may see the attempt's text.
+
+    The model cannot decide this: text written in a round that can still call
+    a tool is a guess about an answer that does not exist yet, however much it
+    reads like one. So the verdict is the runtime's, from the tool list the
+    provider is actually offered and the turn's evidence requirement:
+
+    * any bound tool, or a Planning worker -> ``private``;
+    * no tools, evidence admitted -> ``draft`` (a grounded preview at most);
+    * no tools, required evidence still missing -> ``private``;
+    * no tools, nothing to ground -> ``answer``.
+
+    It must be the innermost model-call wrapper so it sees the final tool list
+    and stamps every attempt -- a context-overflow retry and a provider
+    fallback re-enter the chain below provider recovery and get their own
+    identity. Recomputed from the request on every build, so a resumed or
+    continued turn derives it from the checkpointed policy, never from memory.
+    """
+
+    def __init__(
+        self,
+        *,
+        private: bool = False,
+        evidence: Callable[[], EvidenceStatus] | None = None,
+    ) -> None:
+        super().__init__()
+        self._private = private
+        self._evidence = evidence
+
+    def visibility_for(self, tools: Sequence[Any]) -> AnswerVisibility:
+        if self._private or tools:
+            return "private"
+        status = self._evidence() if self._evidence is not None else "not_required"
+        if status == "admitted":
+            return "draft"
+        if status == "unresolved":
+            return "private"
+        return "answer"
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        visibility = self.visibility_for(list(getattr(request, "tools", None) or ()))
+        with answer_attempt_scope(visibility):
+            return await handler(request)
 
 
 class ToolExecutionMiddleware(AgentMiddleware):
@@ -780,6 +869,7 @@ def build_specialist_middleware(
     preflight: PreflightCallable | None = None,
     compact_messages: Callable[[list[Any]], list[Any]] | None = None,
     web_research_session: Any = None,
+    answer_visibility: AnswerVisibilityMiddleware | None = None,
 ) -> list[AgentMiddleware]:
     """Assemble one specialist's middleware stack.
 
@@ -803,6 +893,11 @@ def build_specialist_middleware(
     ``after_model`` hooks run in reverse list order, so the worker tool scope
     is appended last in order to run *first* — an unauthorized call is refused
     before it can be presented to a human for approval.
+
+    ``answer_visibility`` goes after everything, as the innermost model-call
+    wrapper: it judges the tool list after live binding and worker filtering.
+    It has no ``after_model`` hook, so it does not disturb the order above.
+    Without it no attempt is stamped and every live answer delta is withheld.
     """
     runtime_model = RuntimeModelMiddleware(
         runtime_model_resolver=runtime_model_resolver,
@@ -846,6 +941,9 @@ def build_specialist_middleware(
 
     if worker_tool_scope is not None:
         stack.append(worker_tool_scope)
+
+    if answer_visibility is not None:
+        stack.append(answer_visibility)
 
     return stack
 

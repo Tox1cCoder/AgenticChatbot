@@ -31,7 +31,13 @@ from typing import Any
 from langchain_core.messages import AIMessage, ToolMessage
 
 from ...core.config import settings
-from .events import SubagentRef, V3StreamEvent, make_event
+from .events import (
+    ANSWER_ATTEMPT_KEY,
+    ANSWER_VISIBILITY_KEY,
+    SubagentRef,
+    V3StreamEvent,
+    make_event,
+)
 
 # Opening the v3 stream emits a beta warning from both this module's call and
 # from Pregel itself, so every turn logged it twice. The experimental status is
@@ -76,6 +82,21 @@ def _subagent_ref_from_metadata(metadata: dict[str, Any]) -> SubagentRef | None:
         path=[dispatch_id, task_id],
         status="running",
     )
+
+
+def answer_attempt_metadata(metadata: Any) -> dict[str, Any]:
+    """The runtime's answer-visibility stamp from a model run's metadata.
+
+    Only the two keys the runtime sets are copied: the rest of a run's metadata
+    is tracing detail that has no business on a canonical event.
+    """
+    if not isinstance(metadata, dict):
+        return {}
+    return {
+        key: metadata[key]
+        for key in (ANSWER_VISIBILITY_KEY, ANSWER_ATTEMPT_KEY)
+        if metadata.get(key) is not None
+    }
 
 
 def _is_internal_run(metadata: dict[str, Any]) -> bool:
@@ -205,6 +226,7 @@ class LangGraphV3Normalizer:
                 node=node,
                 agent=node,
                 data={"text": content},
+                metadata=answer_attempt_metadata(metadata),
             )
         return None
 
@@ -476,6 +498,7 @@ class V3ProtocolTranslator:
         # Structural backstop, applied whether or not the run was tagged.
         if _is_internal_node(node, namespace=namespace, metadata=metadata):
             return
+        attempt = answer_attempt_metadata(metadata)
 
         if event_name == "content-block-delta":
             delta = message_event.get("delta") or {}
@@ -490,6 +513,7 @@ class V3ProtocolTranslator:
                         agent=node,
                         namespace=namespace,
                         run_id=run_id,
+                        metadata=attempt,
                         data={"text": text},
                     )
             elif dtype == "reasoning-delta":
@@ -502,6 +526,7 @@ class V3ProtocolTranslator:
                         agent=node,
                         namespace=namespace,
                         run_id=run_id,
+                        metadata=attempt,
                         data={"text": reasoning},
                     )
             elif dtype == "block-delta":
@@ -515,6 +540,7 @@ class V3ProtocolTranslator:
                         agent=node,
                         namespace=namespace,
                         run_id=run_id,
+                        metadata=attempt,
                         tool_call_id=str(call_id) if call_id else None,
                         tool_name=fields.get("name"),
                         data={"args_delta": fields.get("args") or ""},
@@ -542,6 +568,7 @@ class V3ProtocolTranslator:
                     agent=node,
                     namespace=namespace,
                     run_id=run_id,
+                    metadata=attempt,
                     tool_call_id=str(call_id) if call_id else None,
                     tool_name=content.get("name"),
                     data={"args": content.get("args") or {}},

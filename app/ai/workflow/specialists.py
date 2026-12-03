@@ -67,6 +67,8 @@ from app.ai.workflow.inventory import (
 )
 from app.ai.workflow.middleware import (
     TOP_LEVEL_DISPATCH_ID,
+    AnswerVisibilityMiddleware,
+    EvidenceStatus,
     SpecialistToolScope,
     ToolApprovalMiddleware,
     ToolExecutionMiddleware,
@@ -825,6 +827,10 @@ class SpecialistFactory:
             worker_tool_scope=worker_scope,
             preflight=_preflight_for(definition, request),
             web_research_session=web_research_session,
+            answer_visibility=AnswerVisibilityMiddleware(
+                private=bool(request.extras.get("worker")),
+                evidence=_evidence_status(request, web_research_session),
+            ),
         )
 
         # The model is resolved inside RuntimeModelMiddleware per attempt; the
@@ -1057,6 +1063,27 @@ def _budget_accountant(settings: Any, request: SpecialistRequest) -> ExecutionBu
     return ExecutionBudgetAccountant(
         limits=ExecutionBudgetLimits.from_settings(settings), state=state
     )
+
+
+def _evidence_status(
+    request: SpecialistRequest, web_research_session: Any
+) -> Callable[[], EvidenceStatus]:
+    """How this invocation stands on evidence, read per model attempt.
+
+    The requirement comes from the checkpointed routing decision, and admitted
+    evidence from this build's research session, which a Continue re-seeds
+    from the carried sources. Neither lives in process memory, so a resumed or
+    continued turn reaches the same verdict as the run it resumes.
+    """
+    decision = request.state.get("routing_decision")
+    requires_web = bool(getattr(decision, "requires_web", False))
+
+    def status() -> EvidenceStatus:
+        if getattr(web_research_session, "answer_sources", None):
+            return "admitted"
+        return "unresolved" if requires_web else "not_required"
+
+    return status
 
 
 def _extra_str(request: SpecialistRequest, key: str) -> str | None:

@@ -403,14 +403,24 @@ def _retrieval_update(*evidence_ids: str):
 
 
 def _answer_chunks(projector, ctx, *chunks: str):
-    from app.services.event_streaming.events import make_event
+    from app.services.event_streaming.events import (
+        ANSWER_ATTEMPT_KEY,
+        ANSWER_VISIBILITY_KEY,
+        make_event,
+    )
     from app.services.event_streaming.graph_public_projection import flush_answer_text
 
+    # The citation rule applies to admitted text, so the chunks come from an
+    # attempt the runtime stamped as an answer.
+    stamp = {ANSWER_VISIBILITY_KEY: "answer", ANSWER_ATTEMPT_KEY: "attempt-1"}
     emitted = []
     # Canonical message_delta is incremental: each event carries only new text.
     for index, chunk in enumerate(chunks):
         for event in projector.map_event(
-            make_event("message_delta", sequence=index + 2, data={"text": chunk}), ctx
+            make_event(
+                "message_delta", sequence=index + 2, data={"text": chunk}, metadata=stamp
+            ),
+            ctx,
         ):
             if event.type == "message_delta":
                 emitted.append(event.data["text"])

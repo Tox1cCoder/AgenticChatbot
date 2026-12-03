@@ -19,16 +19,18 @@ interleave into a Planning answer.
 
 Enforcement is therefore structural and fails closed: a delta attributed to a
 node outside `SPECIALIST_NODE_NAMES` is not public, whether or not anyone
-remembered to tag it. An *unattributed* delta stays public, because
-`iter_v3_events_from_graph` also serves scripted doubles and older runnables
-that emit no node — suppressing those would break legitimate output to fix a
-leak that cannot come from them.
+remembered to tag it -- not even when its run carries an answer-visibility
+stamp. Inside a public node a second rule applies: only text from a model
+attempt the runtime stamped ``answer`` (or ``draft``, for a grounded preview)
+is published. An unstamped delta, attributed or not, is withheld; the terminal
+path publishes the validated answer instead.
 """
 
 from __future__ import annotations
 
 import pytest
 
+from app.services.event_streaming.events import ANSWER_ATTEMPT_KEY, ANSWER_VISIBILITY_KEY
 from app.services.event_streaming.graph_public_projection import (
     GraphPublicStreamProjector,
     StreamProjectionContext,
@@ -38,15 +40,24 @@ from app.services.event_streaming.langchain_v3 import V3ProtocolTranslator
 ROUTING_JSON = '{"agent_id":"chat_agent","confidence":1.0,"reason":"a general greeting"}'
 
 
+#: The stamp ``AnswerVisibilityMiddleware`` puts on a trusted answer-only round.
+ANSWER_STAMP = {ANSWER_VISIBILITY_KEY: "answer", ANSWER_ATTEMPT_KEY: "attempt-1"}
+
+
 def _messages_event(
     text: str,
     *,
     node: str | None,
     namespace: list[str] | None = None,
     tags: list[str] | None = None,
+    stamp: dict | None = ANSWER_STAMP,
 ) -> dict:
-    """One v3 ``messages`` envelope carrying a text delta from ``node``."""
-    metadata: dict = {}
+    """One v3 ``messages`` envelope carrying a text delta from ``node``.
+
+    Stamped as an answer round by default, so the node rules below are shown
+    to hold even for a run that claims to be an answer.
+    """
+    metadata: dict = dict(stamp or {})
     if node is not None:
         metadata["langgraph_node"] = node
     if tags is not None:
@@ -150,16 +161,23 @@ def test_nested_internal_model_output_stays_private(namespace):
     ) == ""
 
 
-async def test_real_nested_agent_streams_each_model_chunk():
-    from langchain.agents import create_agent
-    from langchain_core.language_models.chat_models import BaseChatModel
-    from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
-    from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
-    from langgraph.graph import END, START, MessagesState, StateGraph
+# ----------------------------------------------------------------------
+# a real compiled graph: the runtime's stamp survives both stream paths
+# ----------------------------------------------------------------------
 
-    from app.services.event_streaming.langchain_v3 import iter_v3_events_from_graph
+
+def _scripted_model(script: list[list]):
+    """A deterministic streaming chat model that plays one turn per call.
+
+    Each call plays the next entry of ``script``.
+    """
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 
     class StreamingModel(BaseChatModel):
+        turns: list
+
         @property
         def _llm_type(self):
             return "streaming-test"
@@ -168,45 +186,124 @@ async def test_real_nested_agent_streams_each_model_chunk():
             return self
 
         def _generate(self, messages, **kwargs):
-            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="ABC"))])
-
-        async def _agenerate(self, messages, **kwargs):
-            return self._generate(messages)
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content=""))])
 
         async def _astream(self, messages, **kwargs):
-            for text in "ABC":
-                yield ChatGenerationChunk(message=AIMessageChunk(content=text))
+            for chunk in self.turns.pop(0):
+                yield ChatGenerationChunk(message=chunk)
 
-    agent = create_agent(model=StreamingModel(), tools=[])
+    return StreamingModel(turns=script)
 
-    async def search_agent(state, config):
-        return await agent.ainvoke({"messages": state["messages"]}, config=config)
+
+def _specialist_node(model, tools, *, tuple_path: bool):
+    """A public node that runs one specialist round.
+
+    On the v3 path it runs a real ``create_agent`` subgraph with the visibility
+    middleware. The tuple fallback streams without subgraphs, so a nested
+    agent's chunks never reach it at all; there the node opens the same attempt
+    scope around its own model call, exactly as the middleware would.
+    """
+    from langchain.agents import create_agent
+
+    from app.ai.workflow.middleware import AnswerVisibilityMiddleware, answer_attempt_scope
+
+    if not tuple_path:
+        agent = create_agent(model=model, tools=tools, middleware=[AnswerVisibilityMiddleware()])
+
+        async def run_agent(state, config):
+            return await agent.ainvoke({"messages": state["messages"]}, config=config)
+
+        return run_agent
+
+    async def run_round(state):
+        visibility = AnswerVisibilityMiddleware().visibility_for(tools)
+        bound = model.bind_tools(tools) if tools else model
+        with answer_attempt_scope(visibility):
+            return {"messages": [await bound.ainvoke(state["messages"])]}
+
+    return run_round
+
+
+async def _project_real_graph(model, tools, *, tuple_path: bool):
+    from types import SimpleNamespace
+
+    from langchain_core.messages import HumanMessage
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    from app.services.event_streaming.langchain_v3 import iter_v3_events_from_graph
 
     builder = StateGraph(MessagesState)
-    builder.add_node("search_agent", search_agent)
+    builder.add_node("search_agent", _specialist_node(model, tools, tuple_path=tuple_path))
     builder.add_edge(START, "search_agent")
     builder.add_edge("search_agent", END)
     graph = builder.compile()
+    # Without ``astream_events`` the dispatcher takes the tuple fallback.
+    source = SimpleNamespace(astream=graph.astream) if tuple_path else graph
     projector = GraphPublicStreamProjector(
         tool_end_events_from_node_state=lambda *_args, **_kwargs: [],
         suppress_internal_stream_chunks=True,
     )
     context = StreamProjectionContext()
-    chunks = []
-
+    public = []
     async for event in iter_v3_events_from_graph(
-        graph, {"messages": [HumanMessage(content="go")]}, config=None
+        source, {"messages": [HumanMessage(content="go")]}, config=None
     ):
-        for public in projector.map_event(event, context):
-            if public.type == "message_delta":
-                chunks.append(public.data["text"])
-
-    assert chunks == ["A", "B", "C"]
+        public.extend(projector.map_event(event, context))
+    return public, context
 
 
-def test_an_unattributed_delta_is_still_published():
-    """Scripted doubles and older runnables emit no node; they must still work."""
+@pytest.mark.parametrize("tuple_path", [False, True], ids=["v3", "tuple"])
+async def test_a_real_answer_only_round_streams_each_model_chunk(tuple_path):
+    from langchain_core.messages import AIMessageChunk
+
+    model = _scripted_model([[AIMessageChunk(content=text, id="m1") for text in "ABC"]])
+
+    public, context = await _project_real_graph(model, [], tuple_path=tuple_path)
+
+    assert [e.data["text"] for e in public if e.type == "message_delta"] == ["A", "B", "C"]
+    assert context.live_attempt_id
+
+
+@pytest.mark.parametrize("tuple_path", [False, True], ids=["v3", "tuple"])
+async def test_a_real_tool_capable_round_withholds_its_text_but_shows_its_tool(tuple_path):
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.tools import tool
+
+    @tool
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return "found"
+
+    call = {"name": "lookup", "args": '{"query": "x"}', "id": "call-1", "index": 0}
+    model = _scripted_model(
+        [
+            [
+                AIMessageChunk(content="Premature ", id="m1"),
+                AIMessageChunk(content="claim.", id="m1"),
+                AIMessageChunk(content="", id="m1", tool_call_chunks=[call], chunk_position="last"),
+            ],
+            [AIMessageChunk(content="Checked answer.", id="m2")],
+        ]
+    )
+
+    public, context = await _project_real_graph(model, [lookup], tuple_path=tuple_path)
+
+    assert not [e for e in public if e.type in {"message_delta", "answer_preview"}]
+    assert [e.tool_call_id for e in public if e.type == "tool_call_available"] == ["call-1"]
+    # Every round could call a tool, so the answer is left to the terminal path.
+    assert context.answer_withheld is True
+    assert context.live_attempt_id is None
+
+
+def test_a_stamped_delta_without_a_node_is_published():
+    """Scripted doubles emit no node; the runtime's stamp is what admits them."""
     assert _public_text([_messages_event("hello", node=None)]) == "hello"
+
+
+@pytest.mark.parametrize("node", [None, "chat_agent"])
+def test_an_unstamped_delta_is_withheld(node):
+    """Missing visibility or attempt identity withholds live answer text."""
+    assert _public_text([_messages_event("hello", node=node, stamp=None)]) == ""
 
 
 def test_the_allowlist_is_the_graphs_own_node_set_not_a_copy():
@@ -278,11 +375,12 @@ def _legacy_chunk_event(
     node: str | None,
     checkpoint_namespace: str | None = None,
     tags: list[str] | None = None,
+    stamp: dict | None = ANSWER_STAMP,
 ) -> dict:
     """A ``state_snapshot`` carrier as ``_iter_tuple_fallback`` builds it."""
     from types import SimpleNamespace
 
-    metadata: dict = {}
+    metadata: dict = dict(stamp or {})
     if node is not None:
         metadata["langgraph_node"] = node
     if tags is not None:
@@ -450,5 +548,15 @@ def test_tuple_fallback_does_not_emit_an_empty_reasoning_delta():
     assert events == []
 
 
-def test_an_unattributed_chunk_still_streams_on_the_tuple_fallback_path():
+def test_a_stamped_chunk_without_a_node_streams_on_the_tuple_fallback_path():
     assert _public_text_from_legacy([_legacy_chunk_event("hello", node=None)]) == "hello"
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [None, {ANSWER_VISIBILITY_KEY: "private", ANSWER_ATTEMPT_KEY: "attempt-1"}],
+)
+def test_unstamped_or_private_chunks_are_withheld_on_the_tuple_fallback_path(stamp):
+    event = _legacy_chunk_event("hello", node="chat_agent", stamp=stamp)
+
+    assert _public_text_from_legacy([event]) == ""
