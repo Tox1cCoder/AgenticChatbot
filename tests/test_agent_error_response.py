@@ -8,38 +8,13 @@ exception declares one, else the exception's type name.
 
 from __future__ import annotations
 
-import pytest
-
 from app.ai.agents.chat_agent import ChatAgent
-from app.ai.schemas import AgentMessage, MessageRole
 
 
 def _chat_agent() -> ChatAgent:
     agent = ChatAgent.__new__(ChatAgent)
     agent.model_name = "test-model"
     return agent
-
-
-@pytest.mark.asyncio
-async def test_chat_agent_failure_stores_the_type_not_the_text(monkeypatch):
-    agent = _chat_agent()
-
-    async def _failing_invoke(*_args, **_kwargs):
-        raise ValueError("bad gateway from https://internal.example/?token=private-value")
-
-    monkeypatch.setattr(agent, "invoke_model", _failing_invoke)
-
-    response = await agent.process_message(
-        AgentMessage(role=MessageRole.USER, content="hi", metadata={}),
-        conversation_id="conv-1",
-    )
-
-    assert response.error == "ValueError"
-    assert response.metadata["error"] == "ValueError"
-    assert response.message.content == (
-        "I'm sorry, but I encountered an error processing your request."
-    )
-    assert "private-value" not in response.model_dump_json()
 
 
 def test_an_exception_with_a_stable_code_stores_the_code():

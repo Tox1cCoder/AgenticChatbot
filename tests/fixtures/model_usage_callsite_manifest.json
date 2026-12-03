@@ -36,15 +36,6 @@
     "disposition": "non_provider_tool_dispatch"
   },
   {
-    "file": "app/ai/agents/chat_agent.py",
-    "function": "ChatAgent._invoke_vision_gemini._call",
-    "call_chain": "gemini_client.models.generate_content",
-    "disposition": "instrumented",
-    "operation": "vision",
-    "exercising_test": "tests/test_model_usage_direct_sdk.py::test_vision_gemini_records_provider_usage",
-    "exercise_symbol": "_invoke_vision_gemini"
-  },
-  {
     "file": "app/ai/agents/image_generator_agent.py",
     "function": "ImageGeneratorAgent._generate_user_facing_response._call",
     "call_chain": "llm.ainvoke",

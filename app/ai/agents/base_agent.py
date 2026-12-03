@@ -1011,16 +1011,6 @@ class BaseAgent(ABC):
         llm = ModelFactory.create_model_from_runtime(runtime_config, **model_kwargs)
         return llm, include_reasoning_summary
 
-    def _create_gemini_client_from_runtime(
-        self, runtime_config: ResolvedRuntimeModelConfig
-    ) -> Any | None:
-        if runtime_config.provider != "gemini":
-            return None
-        if not runtime_config.api_key:
-            return self.gemini_client
-
-        return create_gemini_client(api_key_override=runtime_config.api_key)
-
     def _apply_runtime_metadata(
         self,
         metadata: dict[str, Any],
