@@ -20,6 +20,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "BASE_AGENT_KIND_LABELS",
+    "ROUTING_POLICY_RULE_LABELS",
     "RoutingMetricsRecorder",
     "bounded_agent_label",
 ]
@@ -39,6 +40,10 @@ BASE_AGENT_KIND_LABELS = frozenset(
     }
 )
 
+
+#: Server policy rules that select a route without a provider call. Matches
+#: the reasons ``graph_builder`` writes; anything else collapses to unknown.
+ROUTING_POLICY_RULE_LABELS = frozenset({"reply_only", "automatic_chat"})
 
 _MAX_SAMPLES = 1000
 
@@ -88,6 +93,7 @@ class RoutingMetricsRecorder:
         schema_ok: bool,
     ) -> None:
         label = bounded_agent_label(agent_id)
+        self.counters["routing.decided_by.provider"] += 1
         self.counters[f"routing.completed.{label}"] += 1
         self.counters[f"routing.provider.{provider}.{model}"] += 1
         self.counters[f"routing.inventory.{inventory_version[:16]}"] += 1
@@ -96,6 +102,15 @@ class RoutingMetricsRecorder:
         self.latencies_ms.append(float(latency_ms))
         self.latency_count += 1
         self.latency_sum_ms += float(latency_ms)
+
+    def routing_policy_selected(
+        self, *, agent_id: str | None, rule: str, inventory_version: str
+    ) -> None:
+        """A route chosen by server policy: no provider, attempts, or latency."""
+        rule_label = rule if rule in ROUTING_POLICY_RULE_LABELS else "unknown"
+        self.counters["routing.decided_by.policy"] += 1
+        self.counters[f"routing.policy.{rule_label}.{bounded_agent_label(agent_id)}"] += 1
+        self.counters[f"routing.inventory.{inventory_version[:16]}"] += 1
 
     def routing_failed(self, *, code: str, provider: str, model: str, attempts: int) -> None:
         self.counters[f"routing.failed.{code}"] += 1

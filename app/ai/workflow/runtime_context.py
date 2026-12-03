@@ -17,7 +17,25 @@ from app.ai.workflow.routing import RoutingContextRequest
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["WorkflowRuntimeContext", "build_runtime_inventory"]
+__all__ = ["TurnEntryFacts", "WorkflowRuntimeContext", "build_runtime_inventory"]
+
+
+@dataclass(frozen=True)
+class TurnEntryFacts:
+    """Server-owned facts the entry policy reads for one new turn.
+
+    Each is looked up from an authoritative store before the graph runs, never
+    inferred from the user's wording. A runtime that cannot establish them
+    supplies none at all, and the turn stays on the router: an unknown fact is
+    unresolved, not false.
+    """
+
+    #: The conversation holds uploaded documents (any status).
+    has_documents: bool
+    #: The conversation has a durable canvas artifact.
+    has_active_canvas: bool
+    #: Chat's effective tools for this turn include web research.
+    chat_web_research: bool
 
 
 def build_runtime_inventory(
@@ -48,6 +66,7 @@ class WorkflowRuntimeContext:
     active_canvas: dict[str, Any] | None = None
     runtime_time: str | None = None
     locale: str | None = None
+    entry_facts: TurnEntryFacts | None = None
 
     async def build_routing_context(self, state: dict[str, Any], inventory: RoutingInventory):
         """Assemble the bounded routing context for this turn.

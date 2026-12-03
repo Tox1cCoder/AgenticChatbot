@@ -95,7 +95,11 @@ from .workflow.contracts import (
 )
 from .workflow.custom_agents import CustomAgentsMixin
 from .workflow.execution_budget import ExecutionBudgetLimits
-from .workflow.graph_builder import REPLY_ONLY_AGENT_ID, build_workflow_graph
+from .workflow.graph_builder import (
+    AUTOMATIC_ENTRY_AGENT_ID,
+    REPLY_ONLY_AGENT_ID,
+    build_workflow_graph,
+)
 from .workflow.inventory import CUSTOM_AGENT_NODE
 from .workflow.middleware import _stream_writer as _graph_stream_writer
 from .workflow.planning_execution import (
@@ -112,7 +116,11 @@ from .workflow.rag_execution import (
     RagExecutionRequest,
 )
 from .workflow.routing import RoutingContextBuilder, RoutingService
-from .workflow.runtime_context import WorkflowRuntimeContext, build_runtime_inventory
+from .workflow.runtime_context import (
+    TurnEntryFacts,
+    WorkflowRuntimeContext,
+    build_runtime_inventory,
+)
 from .workflow.specialists import SpecialistFactory, SpecialistRequest
 from .workflow.state import build_checkpoint_thread_id, is_reply_only
 from .workflow.tool_loop import ToolLoopMixin
@@ -914,11 +922,14 @@ class MultiAgentWorkflow(
         """Snapshot the routable inventory and descriptive context for one turn.
 
         Canvas state and attached custom agents are *context*: they widen what
-        the router can choose, and never preselect an agent.
+        the router can choose, and never preselect an agent. They and the
+        conversation's documents are also what ``TurnEntryFacts`` records, so
+        the route node can tell a turn no routing decision is open for.
         """
         conversation_id = state.get("conversation_id")
-        active_canvas = await self._get_active_canvas_snapshot(
-            conversation_id, state.get("user_id")
+        active_canvas, has_documents = await asyncio.gather(
+            self._get_active_canvas_snapshot(conversation_id, state.get("user_id")),
+            self._conversation_has_documents(conversation_id),
         )
         active_canvas_descriptor = active_canvas.descriptor() if active_canvas else None
         if active_canvas_descriptor:
@@ -937,6 +948,47 @@ class MultiAgentWorkflow(
             routing_context_builder=self.routing_context_builder,
             active_canvas=active_canvas_descriptor,
             runtime_time=build_runtime_time_context_block().strip() or None,
+            entry_facts=(
+                None
+                if has_documents is None
+                else TurnEntryFacts(
+                    has_documents=has_documents,
+                    has_active_canvas=bool(active_canvas_descriptor),
+                    chat_web_research=self._chat_researches_web(state),
+                )
+            ),
+        )
+
+    async def _conversation_has_documents(self, conversation_id: str | None) -> bool | None:
+        """Whether the conversation holds uploaded documents; ``None`` if unknown.
+
+        Unknown keeps the turn on the router, so a missing repository or a
+        failed lookup can never send a document conversation past it.
+        """
+        if not conversation_id:
+            return False
+        repository = getattr(self, "document_repository", None)
+        lookup = getattr(repository, "aget_routing_descriptors", None)
+        if not callable(lookup):
+            return None
+        try:
+            return bool(await lookup(conversation_id, 1))
+        except Exception as exc:
+            logger.warning(
+                "Document lookup for routing failed for conversation=%s: %s", conversation_id, exc
+            )
+            return None
+
+    def _chat_researches_web(self, state: GraphState) -> bool:
+        """Whether Chat's tools can satisfy a web requirement on this turn."""
+        factory = getattr(self, "_specialist_factory", None)
+        researches_web = getattr(factory, "researches_web", None)
+        if not callable(researches_web):
+            return False
+        return researches_web(
+            AUTOMATIC_ENTRY_AGENT_ID,
+            conversation_id=state.get("conversation_id"),
+            user_id=state.get("user_id"),
         )
 
     async def _compact_checkpoint_after_terminal_response(

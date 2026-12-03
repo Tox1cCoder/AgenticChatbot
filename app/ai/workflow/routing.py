@@ -974,6 +974,22 @@ class RoutingService:
 
     # -- metrics ---------------------------------------------------------
 
+    def record_policy_selection(self, decision: RoutingDecision, *, inventory_version: str) -> None:
+        """Count a route server policy chose, without a provider call.
+
+        Kept apart from ``routing_completed`` so provider-backed routing
+        volume, latency, and attempts describe only real router calls. The
+        rule label is the decision's server-authored reason, which the
+        recorder allowlists.
+        """
+        if self._metrics is None:
+            return
+        self._metrics.routing_policy_selected(
+            agent_id=decision.agent_id,
+            rule=decision.reason,
+            inventory_version=inventory_version,
+        )
+
     def _record_success(
         self,
         *,

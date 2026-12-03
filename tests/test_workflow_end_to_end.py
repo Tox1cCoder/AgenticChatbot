@@ -214,8 +214,14 @@ async def _run_turn(
     checkpointer=None,
     state: dict | None = None,
     custom_agents: dict | None = None,
+    entry_facts=None,
+    inventory=None,
 ):
-    """Compile the real graph and run one whole turn through it."""
+    """Compile the real graph and run one whole turn through it.
+
+    Without ``entry_facts`` the runtime supplies none, which keeps every turn
+    on the router: that is how the pre-policy tests above still pin it.
+    """
     saver = checkpointer or InMemorySaver()
     graph = build_workflow_graph(
         workflow, checkpointer=saver, context_schema=WorkflowRuntimeContext
@@ -223,10 +229,12 @@ async def _run_turn(
     turn_state = state or _initial_state()
     context = WorkflowRuntimeContext(
         routing_service=routing_service,
-        inventory=build_routing_inventory(
+        inventory=inventory
+        or build_routing_inventory(
             base_agent_ids=BASE_AGENT_IDS, custom_agents=custom_agents or {}
         ),
         routing_context_builder=ScriptedContextBuilder(),
+        entry_facts=entry_facts,
     )
     config = {
         "configurable": {"thread_id": turn_state["turn_identity"].checkpoint_thread_id},
@@ -835,3 +843,513 @@ async def test_an_omitted_mode_routes_through_the_router_once():
 
     assert routing.calls == 1
     assert final["response"].message.content == "routed"
+
+
+# ----------------------------------------------------------------------
+# Automatic: the entry policy owns the first cohort, the router the rest
+# ----------------------------------------------------------------------
+
+
+class RouterMustNotRun:
+    """A router stub that fails the test if the graph calls it at all."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def route(self, *_args, **_kwargs):
+        self.calls += 1
+        raise AssertionError("the router ran for a turn the entry policy owns")
+
+
+def _facts(**overrides):
+    from app.ai.workflow.runtime_context import TurnEntryFacts
+
+    values = {"has_documents": False, "has_active_canvas": False, "chat_web_research": True}
+    values.update(overrides)
+    return TurnEntryFacts(**values)
+
+
+def _asking(text: str, **extra) -> dict:
+    from langchain_core.messages import HumanMessage
+
+    return {**_initial_state(), "messages": [HumanMessage(content=text)], **extra}
+
+
+async def test_an_unambiguous_chat_turn_enters_chat_without_the_router():
+    workflow = ScriptedWorkflow({"chat_agent": [_answer("chat_agent", "direct answer")]})
+    router = RouterMustNotRun()
+    inventory = build_routing_inventory(base_agent_ids=BASE_AGENT_IDS, custom_agents={})
+
+    final, _ = await _run_turn(
+        workflow,
+        router,
+        state=_asking("Explain recursion simply."),
+        entry_facts=_facts(),
+        inventory=inventory,
+    )
+
+    assert router.calls == 0
+    assert workflow.visited == ["chat_agent"], "one Chat provider call, nothing else"
+    assert final["execution_phase"] == "completed"
+    decision = final["routing_decision"]
+    assert decision.agent_id == "chat_agent"
+    assert decision.confidence == 0.0
+    assert decision.reason == "automatic_chat"
+    assert (decision.requires_web, decision.research_mode) == (False, "none")
+    assert final["routing_inventory_version"] == inventory.version
+    assert final["agent_history"] == [
+        AgentTransition(from_agent_id=None, to_agent_id="chat_agent", source="router")
+    ]
+    assistant = [message for message in final["messages"] if getattr(message, "type", None) == "ai"]
+    assert [(message.id, message.content) for message in assistant] == [
+        ("assistant-message-1", "direct answer")
+    ], "exactly one finalized answer, under the reserved assistant ID"
+    assert final["response"].metadata["workflow"]["initial_agent_id"] == "chat_agent"
+
+
+async def test_a_web_required_turn_enters_chat_with_the_requirement_recorded():
+    """Recorded before any model runs, the same fields the router path sets."""
+    workflow = ScriptedWorkflow({"chat_agent": [_answer("chat_agent", "searched answer")]})
+    router = RouterMustNotRun()
+
+    final, _ = await _run_turn(
+        workflow,
+        router,
+        state=_asking("What is the latest Python release?"),
+        entry_facts=_facts(chat_web_research=True),
+    )
+
+    assert router.calls == 0
+    assert workflow.visited == ["chat_agent"]
+    seen = workflow.states_seen[0]["routing_decision"]
+    assert (seen.requires_web, seen.research_mode) == (True, "quick")
+    assert final["routing_decision"] == seen
+
+
+async def test_a_web_required_turn_stays_on_the_router_when_chat_cannot_search():
+    workflow = ScriptedWorkflow({"search_agent": [_answer("search_agent", "searched")]})
+    routing = ScriptedRoutingService("search_agent")
+
+    final, _ = await _run_turn(
+        workflow,
+        routing,
+        state=_asking("What is the latest Python release?"),
+        entry_facts=_facts(chat_web_research=False),
+    )
+
+    assert routing.calls == 1
+    assert workflow.visited == ["search_agent"]
+    assert final["routing_decision"].confidence == 0.9
+
+
+@pytest.mark.parametrize(
+    ("label", "facts", "extra_state", "custom_agents", "target"),
+    [
+        ("documents", {"has_documents": True}, {}, None, "rag_agent"),
+        ("canvas", {"has_active_canvas": True}, {}, None, "canvas_agent"),
+        ("planning mode", {}, {"planning_mode_enabled": True}, None, "planning_agent"),
+        ("existing plan", {}, {"has_existing_plan": True}, None, "planning_agent"),
+        (
+            "attachment",
+            {},
+            {"attachments": [{"name": "photo.png", "mime": "image/png", "data": "AAAA"}]},
+            None,
+            "chat_agent",
+        ),
+        (
+            "custom agent",
+            {},
+            {},
+            {"custom_agent:writer": {"name": "Writer", "enabled": True}},
+            "custom_agent:writer",
+        ),
+    ],
+)
+async def test_an_unresolved_routing_decision_keeps_the_router(
+    label, facts, extra_state, custom_agents, target
+):
+    """Decided from server context, never by assuming what a signal selects."""
+    workflow = ScriptedWorkflow({target: [_answer(target, f"{label} answer")]})
+    routing = ScriptedRoutingService(target)
+
+    final, _ = await _run_turn(
+        workflow,
+        routing,
+        state=_asking("Explain recursion simply.", **extra_state),
+        custom_agents=custom_agents,
+        entry_facts=_facts(**facts),
+    )
+
+    assert routing.calls == 1, label
+    assert workflow.visited == [target], label
+    assert final["routing_decision"].reason == "scripted for the test"
+
+
+async def test_a_runtime_without_entry_facts_keeps_the_router():
+    """Unknown server context is unresolved, not empty."""
+    workflow = ScriptedWorkflow({"chat_agent": [_answer("chat_agent")]})
+    routing = ScriptedRoutingService("chat_agent")
+
+    await _run_turn(workflow, routing, state=_asking("Explain recursion simply."))
+
+    assert routing.calls == 1
+
+
+async def test_an_unavailable_chat_agent_is_never_entered_by_policy():
+    """The router decides among what is left, and its typed error stands."""
+    inventory = build_routing_inventory(
+        base_agent_ids=BASE_AGENT_IDS, custom_agents={}, disabled_agent_ids={"chat_agent"}
+    )
+    error = WorkflowError(
+        code="routing_target_unavailable", retriable=True, request_id="request-message-1"
+    )
+    workflow = ScriptedWorkflow({})
+    routing = ScriptedRoutingService(error=error)
+
+    final, _ = await _run_turn(
+        workflow,
+        routing,
+        state=_asking("Explain recursion simply."),
+        entry_facts=_facts(),
+        inventory=inventory,
+    )
+
+    assert routing.calls == 1
+    assert workflow.visited == []
+    assert final["execution_phase"] == "failed"
+    assert final["workflow_error"].code == "routing_target_unavailable"
+    assert final.get("routing_decision") is None
+
+
+async def test_an_approval_resume_never_calls_the_router():
+    from langgraph.types import interrupt
+
+    class ApprovingWorkflow(ScriptedWorkflow):
+        async def invoke_specialist_subgraph(self, node_name, state):
+            self.visited.append(node_name)
+            decision = interrupt(
+                {"action_requests": [{"tool_call_id": "c1", "name": "send_email", "args": {}}]}
+            )
+            return _answer("chat_agent", f"sent after {decision}")
+
+    workflow = ApprovingWorkflow({})
+    router = RouterMustNotRun()
+    saver = InMemorySaver()
+    state = _asking("Email Ana that I am late.")
+    paused, _ = await _run_turn(
+        workflow, router, checkpointer=saver, state=state, entry_facts=_facts()
+    )
+    assert "__interrupt__" in paused
+
+    graph = build_workflow_graph(
+        workflow, checkpointer=saver, context_schema=WorkflowRuntimeContext
+    )
+    context = WorkflowRuntimeContext(
+        routing_service=router,
+        inventory=build_routing_inventory(base_agent_ids=BASE_AGENT_IDS, custom_agents={}),
+        entry_facts=_facts(),
+    )
+    config = {"configurable": {"thread_id": state["turn_identity"].checkpoint_thread_id}}
+    final = await graph.ainvoke(Command(resume="approve"), config=config, context=context)
+
+    assert router.calls == 0
+    assert final["execution_phase"] == "completed"
+    assert final["response"].message.content == "sent after approve"
+    assert final["routing_decision"].reason == "automatic_chat"
+    assert len(final["agent_history"]) == 1
+
+
+async def test_an_automatic_continuation_never_calls_the_router():
+    partial = _answer("chat_agent", "partial answer")
+    partial.response.metadata["execution_budget"] = {"exhausted_by": "tool_calls"}
+    workflow = ScriptedWorkflow({"chat_agent": [partial, _answer("chat_agent", "finished")]})
+    router = RouterMustNotRun()
+
+    final, _ = await _run_turn(
+        workflow, router, state=_asking("Explain recursion simply."), entry_facts=_facts()
+    )
+
+    assert router.calls == 0
+    assert workflow.visited == ["chat_agent", "chat_agent"], "the epoch rolled into Chat again"
+    assert final["execution_epoch"] == 1
+    assert final["response"].message.content == "finished"
+    assert final["routing_decision"].agent_id == "chat_agent"
+
+
+async def test_a_handoff_from_a_policy_entry_keeps_the_initial_decision():
+    workflow = ScriptedWorkflow(
+        {
+            "chat_agent": [_pending("search_agent")],
+            "search_agent": [_answer("search_agent", "searched")],
+        }
+    )
+    router = RouterMustNotRun()
+
+    final, _ = await _run_turn(
+        workflow, router, state=_asking("Explain recursion simply."), entry_facts=_facts()
+    )
+
+    assert router.calls == 0
+    assert final["routing_decision"].agent_id == "chat_agent"
+    assert final["routing_decision"].reason == "automatic_chat"
+    assert [(t.source, t.from_agent_id, t.to_agent_id) for t in final["agent_history"]] == [
+        ("router", None, "chat_agent"),
+        ("handoff", "chat_agent", "search_agent"),
+    ]
+    assert final["final_agent_id"] == "search_agent"
+
+
+async def test_a_handoff_from_a_policy_entry_reaches_only_authorized_targets():
+    """An unattached agent is refused with a paired result, and Chat carries on."""
+    from langchain_core.messages import ToolMessage
+
+    workflow = ScriptedWorkflow(
+        {"chat_agent": [_pending("custom_agent:ghost"), _answer("chat_agent", "carried on")]}
+    )
+    router = RouterMustNotRun()
+
+    final, _ = await _run_turn(
+        workflow, router, state=_asking("Explain recursion simply."), entry_facts=_facts()
+    )
+
+    assert router.calls == 0
+    assert workflow.visited == ["chat_agent", "chat_agent"]
+    refusals = [
+        message
+        for message in final["messages"]
+        if isinstance(message, ToolMessage) and message.tool_call_id == "call-1"
+    ]
+    assert len(refusals) == 1 and refusals[0].status == "error"
+    assert [t.to_agent_id for t in final["agent_history"]] == ["chat_agent"]
+    assert final["final_agent_id"] == "chat_agent"
+
+
+# ----------------------------------------------------------------------
+# the production entry points: execute_request and execute_request_stream
+# ----------------------------------------------------------------------
+
+
+class _Documents:
+    """The document repository's routing lookup, scripted."""
+
+    def __init__(self, rows=(), *, error: Exception | None = None):
+        self._rows = list(rows)
+        self._error = error
+        self.calls = 0
+
+    async def aget_routing_descriptors(self, _conversation_id, _limit=20):
+        self.calls += 1
+        if self._error is not None:
+            raise self._error
+        return self._rows
+
+
+class _CanvasHistory:
+    """The history provider's canvas lookup, scripted."""
+
+    def __init__(self, snapshot=None):
+        self._snapshot = snapshot
+
+    async def get_latest_canvas_artifact(self, **_kwargs):
+        return self._snapshot
+
+    async def build_context(self, **_kwargs):
+        return SimpleNamespace(messages=[], memory=None)
+
+
+def _chat_specialist_factory(*, research: bool):
+    """The real factory, so Chat's web capability is the predicate ``_build`` uses."""
+    from app.ai.workflow.specialists import SpecialistDefinition, SpecialistFactory
+
+    chat = SpecialistDefinition(
+        agent_id="chat_agent",
+        agent_type=AgentType.CHAT,
+        model_config_key="chat",
+        system_prompt_factory=lambda _request: "",
+        tool_factory=lambda _request: [],
+    )
+    return SpecialistFactory(
+        definitions={"chat_agent": chat},
+        runtime_model_resolver=None,
+        model_factory=None,
+        settings=SimpleNamespace(web_research_enabled=True),
+        web_research_service=object() if research else None,
+    )
+
+
+def _production_workflow(router, *, outcomes=None, documents=None, canvas=None, research=True):
+    """The real ``MultiAgentWorkflow`` entry points over the real graph.
+
+    ``__new__`` because the full constructor needs Qdrant and live models;
+    only the specialists' model loops are scripted, counted per call.
+    """
+    from app.ai.graph import MultiAgentWorkflow
+
+    scripted = ScriptedWorkflow(outcomes or {"chat_agent": [_answer("chat_agent", "hi")]})
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    workflow.agents = dict.fromkeys(BASE_AGENT_IDS)
+    workflow.checkpointer = InMemorySaver()
+    workflow.routing_service = router
+    workflow.routing_context_builder = ScriptedContextBuilder()
+    workflow.history_provider = _CanvasHistory(canvas)
+    workflow.document_repository = documents if documents is not None else _Documents()
+    workflow._specialist_factory = _chat_specialist_factory(research=research)
+    workflow.chat_image_service = None
+    workflow.planning_node_factory = scripted.planning_node_factory
+    workflow.invoke_specialist_subgraph = scripted.invoke_specialist_subgraph
+    workflow.graph = workflow._build_graph()
+    return workflow, scripted
+
+
+def _request(message: str = "Explain recursion simply.", **overrides):
+    from app.ai.schemas import WorkflowExecutionRequest
+
+    values = {
+        "message": message,
+        "conversation_id": "conversation-1",
+        "user_id": "user-1",
+        "user_message_id": "message-1",
+        "assistant_message_id": "assistant-message-1",
+        "turn_id": "message-1",
+        "request_id": "request-1",
+    }
+    values.update(overrides)
+    return WorkflowExecutionRequest(**values)
+
+
+async def _saved_state(workflow):
+    config = workflow._build_graph_config(build_checkpoint_thread_id("conversation-1", "message-1"))
+    return (await workflow.graph.aget_state(config)).values
+
+
+async def _stream(workflow, request):
+    return [event async for event in workflow.execute_request_stream(request)]
+
+
+async def test_execute_request_answers_a_chat_turn_without_the_router():
+    router = RouterMustNotRun()
+    workflow, scripted = _production_workflow(
+        router, outcomes={"chat_agent": [_answer("chat_agent", "direct answer")]}
+    )
+
+    response = await workflow.execute_request(_request())
+
+    assert router.calls == 0
+    assert scripted.visited == ["chat_agent"]
+    assert response.message.content == "direct answer"
+    state = await _saved_state(workflow)
+    assert state["routing_decision"].reason == "automatic_chat"
+    assistant = [message for message in state["messages"] if getattr(message, "type", None) == "ai"]
+    assert [message.id for message in assistant] == ["assistant-message-1"]
+
+
+async def test_execute_request_stream_answers_a_chat_turn_without_the_router():
+    router = RouterMustNotRun()
+    workflow, scripted = _production_workflow(
+        router, outcomes={"chat_agent": [_answer("chat_agent", "direct answer")]}
+    )
+
+    events = await _stream(workflow, _request())
+
+    assert router.calls == 0
+    assert scripted.visited == ["chat_agent"]
+    assert not [event for event in events if event.type == "error"], events
+    selected = [event for event in events if event.type == "agent_selected"]
+    assert [(event.agent, event.data["cause"]) for event in selected] == [("chat_agent", "route")]
+    complete = [event for event in events if event.type == "complete"]
+    assert len(complete) == 1
+    assert complete[0].data["response"].message.content == "direct answer"
+
+
+@pytest.mark.parametrize("entry", ["execute_request", "execute_request_stream"])
+async def test_a_web_required_turn_enters_chat_through_both_entry_points(entry):
+    router = RouterMustNotRun()
+    workflow, scripted = _production_workflow(router)
+    request = _request("What is the latest Python release?")
+
+    if entry == "execute_request":
+        await workflow.execute_request(request)
+    else:
+        await _stream(workflow, request)
+
+    assert router.calls == 0
+    decision = scripted.states_seen[0]["routing_decision"]
+    assert (decision.agent_id, decision.requires_web, decision.research_mode) == (
+        "chat_agent",
+        True,
+        "quick",
+    )
+
+
+def _canvas_snapshot():
+    return SimpleNamespace(descriptor=lambda: {"artifact_id": "canvas:main", "revision": 2})
+
+
+@pytest.mark.parametrize("entry", ["execute_request", "execute_request_stream"])
+@pytest.mark.parametrize(
+    ("label", "workflow_kwargs", "request_kwargs", "target"),
+    [
+        ("documents", {"documents": _Documents([{"document_id": "d1"}])}, {}, "rag_agent"),
+        ("unknown documents", {"documents": _Documents(error=OSError("down"))}, {}, "chat_agent"),
+        ("canvas", {"canvas": _canvas_snapshot()}, {}, "canvas_agent"),
+        ("research off", {"research": False}, {"message": "Latest Python news?"}, "search_agent"),
+        (
+            "planning",
+            {},
+            {"planning": {"planning_mode_enabled": True, "has_existing_plan": True}},
+            "planning_agent",
+        ),
+        (
+            "attachment",
+            {},
+            {"attachments": [{"name": "a.png", "mime": "image/png", "data": "AAAA"}]},
+            "chat_agent",
+        ),
+        (
+            "custom agent",
+            {},
+            {"custom_agents": {"custom_agent:writer": {"name": "Writer", "enabled": True}}},
+            "custom_agent:writer",
+        ),
+    ],
+)
+async def test_an_unresolved_turn_routes_once_through_both_entry_points(
+    entry, label, workflow_kwargs, request_kwargs, target
+):
+    routing = ScriptedRoutingService(target)
+    workflow, scripted = _production_workflow(
+        routing, outcomes={target: [_answer(target, f"{label} answer")]}, **workflow_kwargs
+    )
+    if target == "planning_agent":
+        # The scripted planning factory answers from the same outcome queue.
+        scripted._outcomes[PLANNING_AGENT_ID] = [_answer(PLANNING_AGENT_ID, "planned")]
+    request = _request(**request_kwargs)
+
+    if entry == "execute_request":
+        await workflow.execute_request(request)
+    else:
+        await _stream(workflow, request)
+
+    assert routing.calls == 1, label
+    assert scripted.visited == [target], label
+
+
+@pytest.mark.parametrize("entry", ["execute_request", "execute_request_stream"])
+async def test_a_router_failure_outside_the_cohort_is_still_typed(entry):
+    """Policy never substitutes Chat for a turn the router could not place."""
+    error = WorkflowError(code="routing_target_unavailable", retriable=True, request_id="request-1")
+    routing = ScriptedRoutingService(error=error)
+    workflow, scripted = _production_workflow(
+        routing, documents=_Documents([{"document_id": "d1"}])
+    )
+
+    if entry == "execute_request":
+        await workflow.execute_request(_request())
+    else:
+        await _stream(workflow, _request())
+
+    assert routing.calls == 1
+    assert scripted.visited == []
+    state = await _saved_state(workflow)
+    assert state["workflow_error"].code == "routing_target_unavailable"
+    assert state.get("routing_decision") is None

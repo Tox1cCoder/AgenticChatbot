@@ -100,3 +100,73 @@ def test_enumeration_never_produces_a_prefix_wildcard():
         assert "*" not in thread_id
         assert "%" not in thread_id
         assert is_v2_checkpoint_thread_id(thread_id)
+
+
+# ----------------------------------------------------------------------
+# a policy-selected entry stays in the current checkpoint structure
+# ----------------------------------------------------------------------
+
+
+def _policy_entry_values() -> dict:
+    """Exactly what the route node writes when server policy chose Chat."""
+    from app.ai.workflow.contracts import AgentTransition, RoutingDecision
+
+    return {
+        "routing_decision": RoutingDecision(
+            agent_id="chat_agent", confidence=0.0, reason="automatic_chat"
+        ),
+        "routing_inventory_version": "v" * 64,
+        "active_agent_id": "chat_agent",
+        "agent_history": [
+            AgentTransition(from_agent_id=None, to_agent_id="chat_agent", source="router")
+        ],
+    }
+
+
+@pytest.mark.parametrize("key", ["routing_decision", "agent_history"])
+def test_a_policy_entry_round_trips_through_the_production_serializer(key):
+    """No new types: the allowlisted serializer restores the same classes."""
+    from app.ai.checkpoint import _build_checkpoint_serializer
+
+    serde = _build_checkpoint_serializer()
+    value = _policy_entry_values()[key]
+
+    assert serde.loads_typed(serde.dumps_typed(value)) == value
+
+
+def test_a_router_written_checkpoint_still_decodes_beside_a_policy_one():
+    """In-flight turns from before the policy keep their router decisions."""
+    from app.ai.checkpoint import _build_checkpoint_serializer
+    from app.ai.workflow.contracts import RoutingDecision
+
+    serde = _build_checkpoint_serializer()
+    older = RoutingDecision(
+        agent_id="search_agent",
+        confidence=0.83,
+        reason="needs current sources",
+        requires_web=True,
+        research_mode="agentic",
+    )
+
+    assert serde.loads_typed(serde.dumps_typed(older)) == older
+
+
+def test_the_policy_decision_is_set_once_like_a_router_decision():
+    """A replayed entry is accepted; a second, different entry is a state error."""
+    from app.ai.workflow.contracts import InvalidWorkflowStateUpdate, RoutingDecision
+    from app.ai.workflow.state import set_routing_decision_once
+
+    entry = _policy_entry_values()["routing_decision"]
+
+    assert set_routing_decision_once(entry, entry) == entry
+    with pytest.raises(InvalidWorkflowStateUpdate):
+        set_routing_decision_once(
+            entry, RoutingDecision(agent_id="search_agent", confidence=0.9, reason="router")
+        )
+
+
+def test_the_policy_entry_adds_no_state_channel():
+    """Every key it writes is one a router decision already writes."""
+    from app.ai.workflow.state import WorkflowState
+
+    assert set(_policy_entry_values()) <= set(WorkflowState.__annotations__)

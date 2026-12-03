@@ -380,6 +380,10 @@ class SpecialistBuild:
 #: own roster, or returns ``None`` when the agent is not attached to it.
 CustomDefinitionResolver = Callable[[SpecialistRequest], SpecialistDefinition | None]
 
+#: Model configs whose agents bind ``web_search``/``web_open``; see
+#: ``BaseAgent._internal_tools_for_binding``.
+_WEB_RESEARCH_CONFIG_KEYS = frozenset({"chat", "search", "canvas"})
+
 
 class SpecialistFactory:
     """Compiles and runs one specialist subgraph per invocation.
@@ -440,6 +444,29 @@ class SpecialistFactory:
         if definition is None:
             raise UnavailableSpecialist(f"no specialist definition for {agent_id!r}")
         return definition
+
+    def researches_web(self, agent_id: str, *, conversation_id: Any, user_id: Any) -> bool:
+        """Whether this base specialist gets web research for this caller.
+
+        The same predicate ``_build`` applies, so the entry policy can tell
+        before the turn runs whether the specialist can satisfy a mandatory
+        web requirement, without a second copy of the rule to drift.
+        """
+        definition = self._definitions.get(agent_id)
+        if definition is None:
+            return False
+        return self._web_research_available(definition.model_config_key, conversation_id, user_id)
+
+    def _web_research_available(
+        self, model_config_key: str, conversation_id: Any, user_id: Any
+    ) -> bool:
+        return bool(
+            self._web_research_service is not None
+            and getattr(self._settings, "web_research_enabled", True)
+            and model_config_key in _WEB_RESEARCH_CONFIG_KEYS
+            and conversation_id
+            and user_id
+        )
 
     # -- public invocation -----------------------------------------------
 
@@ -673,12 +700,8 @@ class SpecialistFactory:
             tools = worker_scope.filter_tools(tools)
 
         web_research_session = None
-        if (
-            self._web_research_service is not None
-            and web_research_enabled
-            and definition.model_config_key in {"chat", "search", "canvas"}
-            and request.conversation_id
-            and request.user_id
+        if self._web_research_available(
+            definition.model_config_key, request.conversation_id, request.user_id
         ):
             provider_tools = {
                 tool.name: tool

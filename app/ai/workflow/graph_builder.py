@@ -19,7 +19,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
 from app.ai.utils import coerce_response_text
-from app.ai.web_research.policy import message_requires_web
+from app.ai.web_research.policy import enforce_web_requirement, message_requires_web
 from app.ai.workflow.continuation import make_continuation_pause_node
 from app.ai.workflow.contracts import (
     AgentTransition,
@@ -35,6 +35,8 @@ from app.ai.workflow.state import WorkflowState, is_reply_only
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "AUTOMATIC_ENTRY_AGENT_ID",
+    "AUTOMATIC_ENTRY_REASON",
     "BASE_SPECIALIST_NODES",
     "PLANNING_ENTRY_NODE",
     "PLANNING_NODE_NAMES",
@@ -42,10 +44,14 @@ __all__ = [
     "SUBGRAPH_SPECIALIST_NODES",
     "SPECIALIST_NODE_NAMES",
     "TOOL_STAGE_NODES",
+    "POLICY_CONFIDENCE",
     "REPLY_ONLY_AGENT_ID",
+    "REPLY_ONLY_REASON",
+    "automatic_entry_decision",
     "build_workflow_graph",
     "make_route_node",
     "reply_only_route",
+    "unresolved_entry_conditions",
 ]
 
 # The one Planning node a router or a handoff may enter. Planning is six
@@ -86,13 +92,17 @@ TOOL_STAGE_NODES: tuple[str, ...] = ()
 def make_route_node():
     """Build the single new-turn routing node.
 
-    The node calls ``RoutingService.route`` exactly once and returns a
-    ``Command``. On failure it records a typed error and goes to ``finalize``:
-    it never selects an agent, and never falls back to chat.
+    Server policy decides the turns it can decide from authoritative context,
+    before any model runs:
 
-    A Reply only turn is decided by ``reply_only_route`` instead, before the
-    router provider is called: the user chose the agent, so asking a model to
-    choose it would only add latency.
+    * Reply only goes to Chat, or fails with a typed conflict
+      (``reply_only_route``).
+    * An Automatic turn with no unresolved routing decision enters Chat, which
+      can use its tools or hand off (``automatic_entry_decision``).
+
+    Every other turn calls ``RoutingService.route`` exactly once. On failure
+    the node records a typed error and goes to ``finalize``: it never selects
+    an agent, and never falls back to chat.
     """
 
     async def route(state: dict[str, Any], runtime: Any) -> Command:
@@ -107,9 +117,9 @@ def make_route_node():
                 raise WorkflowRoutingException(
                     _routing_error("routing_provider_unavailable", request_id, "runtime_missing")
                 )
-            reply_only = reply_only_route(state, inventory, request_id)
-            if reply_only is not None:
-                return reply_only
+            policy_route = _policy_route(state, context, inventory, request_id)
+            if policy_route is not None:
+                return policy_route
             routing_context = await _build_routing_context(context, state, inventory, request_id)
             decision = await routing_service.route(
                 routing_context,
@@ -151,6 +161,119 @@ def make_route_node():
 #: with an empty effective tool list (see ``MultiAgentWorkflow._specialist_request_for``).
 REPLY_ONLY_AGENT_ID = "chat_agent"
 
+#: The specialist a first-cohort Automatic turn enters. It keeps its tools and
+#: its ``hand_off`` tool, so entering it decides who starts, not who answers.
+AUTOMATIC_ENTRY_AGENT_ID = "chat_agent"
+
+#: Server-authored ``RoutingDecision.reason`` values, one per policy rule. They
+#: double as the bounded metric label for the rule.
+REPLY_ONLY_REASON = "reply_only"
+AUTOMATIC_ENTRY_REASON = "automatic_chat"
+
+#: ``RoutingDecision.confidence`` is a router self-report kept for telemetry
+#: only. A policy selection has none; ``0.0`` keeps the field readable.
+POLICY_CONFIDENCE = 0.0
+
+
+def _policy_route(
+    state: dict[str, Any], context: Any, inventory: Any, request_id: str
+) -> Command | None:
+    """The route server policy decides for this turn, or ``None`` for the router."""
+    routing_service = getattr(context, "routing_service", None)
+    reply_only = reply_only_route(state, inventory, request_id)
+    if reply_only is not None:
+        _record_policy_selection(routing_service, reply_only, inventory)
+        return reply_only
+
+    decision = automatic_entry_decision(state, getattr(context, "entry_facts", None), inventory)
+    if decision is None:
+        return None
+    command = _routed(decision, inventory, inventory.resolve_node(decision.agent_id))
+    _record_policy_selection(routing_service, command, inventory)
+    return command
+
+
+def automatic_entry_decision(
+    state: dict[str, Any], facts: Any, inventory: Any
+) -> RoutingDecision | None:
+    """Chat for a first-cohort Automatic turn, or ``None`` to keep the router.
+
+    The cohort is every Automatic turn with no unresolved document, project,
+    planning, canvas, custom-agent, or attachment routing decision. Each is
+    read from server context (``facts``, the request fields in ``state``, and
+    the attached inventory), never from the message's wording. The one
+    message-derived input is the existing server web policy, and it only
+    narrows the cohort: a web-required turn enters Chat only when Chat's own
+    tools can satisfy it, and carries ``requires_web`` exactly as a router
+    decision would (``enforce_web_requirement``).
+
+    An unavailable Chat agent leaves the turn to the router rather than
+    failing it: Automatic never named Chat, so the router choosing among what
+    is available is still the user's request.
+    """
+    if facts is None or is_reply_only(state):
+        return None
+    unresolved = unresolved_entry_conditions(state, facts, inventory)
+    if unresolved:
+        logger.debug("Automatic turn left to the router: %s", ",".join(unresolved))
+        return None
+    if not inventory.is_routable(AUTOMATIC_ENTRY_AGENT_ID):
+        return None
+    message = _current_user_text(state)
+    if message_requires_web(message) and not facts.chat_web_research:
+        return None
+    decision = RoutingDecision(
+        agent_id=AUTOMATIC_ENTRY_AGENT_ID,
+        confidence=POLICY_CONFIDENCE,
+        reason=AUTOMATIC_ENTRY_REASON,
+    )
+    return enforce_web_requirement(decision, message)
+
+
+def unresolved_entry_conditions(
+    state: dict[str, Any], facts: Any, inventory: Any
+) -> tuple[str, ...]:
+    """The routing decisions this turn still leaves open, as bounded labels.
+
+    Project scope reaches the workflow two ways, and both are covered: a
+    project's default agents are the conversation's attached custom agents,
+    and its instructions are the persona Chat itself receives.
+    """
+    checks = (
+        ("documents", facts.has_documents),
+        ("planning", _planning_in_play(state)),
+        ("canvas", facts.has_active_canvas),
+        ("custom_agents", any(agent.kind == "custom" for agent in inventory.agents)),
+        ("attachments", bool(state.get("attachments"))),
+    )
+    return tuple(label for label, present in checks if present)
+
+
+def _planning_in_play(state: dict[str, Any]) -> bool:
+    """Plan mode, a plan, or plan work exists for this conversation."""
+    return bool(
+        state.get("planning_mode_enabled")
+        or state.get("has_existing_plan")
+        or state.get("current_task")
+        or state.get("todos")
+        or state.get("all_tasks")
+        or state.get("plan_lifecycle") is not None
+    )
+
+
+def _record_policy_selection(routing_service: Any, command: Command, inventory: Any) -> None:
+    """Count a policy selection apart from provider-backed decisions.
+
+    A refusal (no decision in the update) is not a selection. A routing
+    service without the hook -- a test double -- records nothing.
+    """
+    update = command.update if isinstance(command.update, dict) else {}
+    decision = update.get("routing_decision")
+    record = getattr(routing_service, "record_policy_selection", None)
+    if decision is None or not callable(record):
+        return
+    record(decision, inventory_version=inventory.version)
+
 
 def reply_only_route(state: dict[str, Any], inventory: Any, request_id: str) -> Command | None:
     """The route for a Reply only turn, or ``None`` to leave it to the router.
@@ -191,7 +314,9 @@ def reply_only_route(state: dict[str, Any], inventory: Any, request_id: str) -> 
             },
             goto="finalize",
         )
-    decision = RoutingDecision(agent_id=REPLY_ONLY_AGENT_ID, confidence=1.0, reason="reply_only")
+    decision = RoutingDecision(
+        agent_id=REPLY_ONLY_AGENT_ID, confidence=POLICY_CONFIDENCE, reason=REPLY_ONLY_REASON
+    )
     return _routed(decision, inventory, inventory.resolve_node(REPLY_ONLY_AGENT_ID))
 
 
