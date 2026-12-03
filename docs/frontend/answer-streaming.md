@@ -2,7 +2,9 @@
 
 The AI SDK chat stream now passes the SDK's strict parser and reports failed or cut-off answers
 explicitly. Sections 1-2 apply to every AI SDK client. Section 3 (progressive web answers) is
-opt-in. Endpoints, auth and request bodies are otherwise unchanged. Full event catalog:
+opt-in, but its reconcile part can arrive on any response (see "Reconciliation outside web
+drafts"). Sections 4-5 (Reply only, progress) are optional. Endpoints, auth and request bodies
+are otherwise unchanged. Full event catalog:
 [`plans/AI_SDK_FE_CONTRACT.md`](../../plans/AI_SDK_FE_CONTRACT.md).
 
 Deploy the updated local sidecar together with the updated server.
@@ -92,6 +94,20 @@ Rules:
 4. On error, abort or Stop, drop the draft and repair text and refetch history. Never save a draft
    as the assistant message. On history load, persisted content wins.
 
+### Reconciliation outside web drafts
+
+`data-answer-reconcile` is not only for web drafts. Every AI SDK client can receive it, once per
+response, whenever the text it showed is not the saved message:
+
+| Case | `content` |
+| --- | --- |
+| A provider retry or fallback after answer text was shown (the retry's text is not streamed) | The saved answer |
+| Stop, an error, or a stream that ended with no outcome, after answer text was shown | `""`: drop the shown text and refetch history |
+| An approval pause or a budget pause whose saved message differs from what streamed | The saved message |
+
+A response whose shown text already equals the saved message gets no reconcile part. Apply it with
+the same rule as above: `data.content` replaces the SDK text, and `""` is a real value.
+
 ### Answer visuals without `answerVisualsV1`
 
 `data-answer-reconcile` also arrives on a non-web answer when the server withheld an
@@ -101,6 +117,62 @@ Handle it exactly as above; a client that ignores it keeps a draft without the v
 gets the fallback on the next history load. See `plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md`
 section 2 for the flag.
 
+## 4. Reply only (optional)
+
+Automatic stays the default: the server routes the turn and the answering agent may use tools, so
+a turn that might call a tool shows activity first and its answer when it is ready. **Reply only**
+answers with the Chat agent and no tools, so its answer streams from the model's first token.
+
+Send it per message. Omit it (or send `"auto"`) for Automatic.
+
+| Endpoint | Field |
+| --- | --- |
+| `POST /api/chat/{conversationId}` (AI SDK) | `"responseMode": "answer_only"` |
+| `POST /messages/stream` (internal) | `"response_mode": "answer_only"` (`responseMode` also accepted) |
+
+`/ai/resume-interrupt` and `/ai/continue` take no mode: a resumed or continued turn keeps the mode
+it started with. Any other value is a `422`.
+
+If server policy requires the message to be answered from the web (an explicit search request,
+current facts such as prices or news, or a URL), Reply only refuses it before any model call. The
+turn completes normally with a saved assistant message that tells the user to switch to Automatic;
+the typed error is on that message:
+
+```text
+data: {"type":"text-delta","id":"t-1","delta":"Reply only can't answer this message because it needs a web search. Switch to Automatic and send it again."}
+data: {"type":"data-assistant-message","data":{"message":{"id":"m-1","role":"assistant","metadata":{"workflow":{"execution_phase":"failed","error":{"code":"response_mode_conflict","retriable":false,"request_id":"...","details":{"reason":"web_grounding_required"}}}}}}}
+```
+
+Read `metadata.workflow.error.code === "response_mode_conflict"` to offer a one-click resend in
+Automatic. Retrying the same request in Reply only fails the same way.
+
+## 5. Progress before the answer
+
+Show progress from parts that already arrive; none of them is answer text and none is saved:
+
+| Part | Show |
+| --- | --- |
+| `data-generation` with `phase: "start"` | "Working" (the turn was accepted) |
+| `tool-input-start` | What the tool does, for example "Searching the web" for `web_search`, "Reading a web page" for `web_open` |
+| `tool-output-available` | The tool finished |
+| `data-agent-selected`, `data-subagent`, `reasoning-*` | Agent, subagent and reasoning activity |
+| `: keepalive` comment | Nothing: it only keeps the connection open |
+
+Clear the progress line when answer text starts or the response finishes.
+
+## Latency measures
+
+The server records two separately labelled histograms, both labelled only by `operation`
+(`chat`, `resume`, `continue`):
+
+| Metric | From response start to |
+| --- | --- |
+| `ai_sdk_stream_first_activity_seconds` | The first public activity frame: generation accepted, agent selected, a tool, reasoning, a subagent, an image preview, or answer text. Never a keepalive or the `start`/`start-step`/`text-start` preamble. |
+| `ai_sdk_stream_first_answer_seconds` | The first frame carrying answer text (`text-delta` or an answer preview). |
+
+Reply only is expected to bring the second close to the first. Neither records prompts, IDs or
+content.
+
 ## Stop and recovery
 
 1. Call `stop()`, then `POST /messages/stop` with `generationId`, `conversationId`,
@@ -109,6 +181,8 @@ section 2 for the flag.
 2. `202` means accepted, not confirmed: poll
    `GET /messages/generations/{generationId}?conversation_id={conversationId}`.
 3. Aborting the fetch alone ends the turn as a disconnect, not a user Stop.
+4. Text shown before a Stop is provisional: the response ends with `data-answer-reconcile`
+   `content: ""`. Refetch history for what was saved.
 
 ## Send back
 
@@ -117,4 +191,6 @@ section 2 for the flag.
 2. Confirmation that error codes and tool renders work from the new parts.
 3. If web drafts are enabled: the final text matches history after a reload, and a Stop or failure
    never leaves a spinner.
-4. Any frame the SDK rejected, with the raw `data:` line.
+4. If Reply only is offered: a Reply only answer starts streaming without a tool step, and a
+   `response_mode_conflict` message offers Automatic.
+5. Any frame the SDK rejected, with the raw `data:` line.

@@ -834,6 +834,41 @@ async def test_continue_appends_no_user_message_and_does_not_route():
     assert all(event.type != "agent_selected" for event in events)
 
 
+async def test_continue_supplies_no_response_mode_of_its_own():
+    """A continued epoch runs under the mode its turn checkpointed (Reply only or not)."""
+    control = build_control_service()
+    service = _service(control)
+    running = await service._amark_generation_running(await _started(control), user_id=USER_ID)
+    offered = await service._amark_generation_continuable(
+        running, user_id=USER_ID, assistant_message_id=uuid4()
+    )
+    calls: list[dict] = []
+
+    async def resume_generation_control_stream(**kwargs):
+        calls.append(kwargs)
+        yield make_event("complete", sequence=1, data={"response": None})
+
+    service.ai_service = SimpleNamespace(
+        resume_generation_control_stream=resume_generation_control_stream
+    )
+
+    [
+        event
+        async for event in service.continue_message_generation_stream(
+            generation_id=offered.generation_id,
+            continuation_id=offered.continuation_id,
+            conversation_id=CONVERSATION_ID,
+            user_id=USER_ID,
+            idempotency_key="continue-key-0001",
+            expected_version=offered.version,
+        )
+    ]
+
+    [kwargs] = calls
+    assert not any("response_mode" in str(key) for key in kwargs)
+    assert not any("response_mode" in str(value) for value in kwargs.values())
+
+
 async def test_a_continue_for_a_used_continuation_is_a_typed_refusal():
     """One continuation, one use. The second attempt must not open an epoch."""
     control = build_control_service()

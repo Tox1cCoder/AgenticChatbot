@@ -717,6 +717,8 @@ def _reply_only_source(gate: dict[str, Any], saved: dict[str, Any]):
 
 
 @pytest.mark.asyncio
+# The app silences this at import, but pytest resets filters per test.
+@pytest.mark.filterwarnings("ignore:.*v3 streaming protocol on Pregel is experimental")
 async def test_reply_only_text_reaches_the_client_while_the_model_call_is_open(
     monkeypatch,
 ):
