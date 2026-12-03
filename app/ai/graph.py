@@ -469,21 +469,35 @@ class MultiAgentWorkflow(
         user_id: str | None,
     ) -> CanvasArtifactSnapshot | None:
         """Return durable canvas state without exposing failures to routing."""
+        _known, snapshot = await self._probe_active_canvas(conversation_id, user_id)
+        return snapshot
+
+    async def _probe_active_canvas(
+        self,
+        conversation_id: str | None,
+        user_id: str | None,
+    ) -> tuple[bool, CanvasArtifactSnapshot | None]:
+        """``(known, snapshot)``: whether the lookup answered, and what it found.
+
+        ``known`` is False when the lookup could not run or failed, so the
+        entry policy can tell "no canvas" from "could not tell". The snapshot
+        is ``None`` in both cases, which is all the other callers need.
+        """
+        if not conversation_id:
+            return True, None
         provider = getattr(self, "history_provider", None)
-        if not conversation_id or not user_id or provider is None:
-            return None
         loader = getattr(provider, "get_latest_canvas_artifact", None)
-        if not callable(loader):
-            return None
+        if not user_id or not callable(loader):
+            return False, None
         try:
-            return await loader(conversation_id=conversation_id, user_id=user_id)
+            return True, await loader(conversation_id=conversation_id, user_id=user_id)
         except Exception as exc:
             logger.warning(
                 "Canvas state lookup failed for conversation=%s: %s",
                 conversation_id,
                 exc,
             )
-            return None
+            return False, None
 
     def invalidate_history_cache(self, conversation_id: str) -> None:
         """Invalidate cached history for a conversation (call when new messages added)."""
@@ -927,8 +941,8 @@ class MultiAgentWorkflow(
         the route node can tell a turn no routing decision is open for.
         """
         conversation_id = state.get("conversation_id")
-        active_canvas, has_documents = await asyncio.gather(
-            self._get_active_canvas_snapshot(conversation_id, state.get("user_id")),
+        (canvas_known, active_canvas), has_documents = await asyncio.gather(
+            self._probe_active_canvas(conversation_id, state.get("user_id")),
             self._conversation_has_documents(conversation_id),
         )
         active_canvas_descriptor = active_canvas.descriptor() if active_canvas else None
@@ -948,9 +962,11 @@ class MultiAgentWorkflow(
             routing_context_builder=self.routing_context_builder,
             active_canvas=active_canvas_descriptor,
             runtime_time=build_runtime_time_context_block().strip() or None,
+            # Either lookup failing leaves the facts unknown, and an unknown
+            # fact keeps the turn on the router.
             entry_facts=(
                 None
-                if has_documents is None
+                if has_documents is None or not canvas_known
                 else TurnEntryFacts(
                     has_documents=has_documents,
                     has_active_canvas=bool(active_canvas_descriptor),

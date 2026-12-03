@@ -1076,13 +1076,48 @@ async def test_an_automatic_continuation_never_calls_the_router():
     assert final["routing_decision"].agent_id == "chat_agent"
 
 
+def _tool_handoff_subgraph(*, source: str, target: str, call_id: str):
+    """A one-node subgraph that runs the real ``hand_off`` tool.
+
+    The tool's own parent command carries the pending transition *and* the
+    ToolMessage answering the call, which is what pairing is checked against.
+    """
+    from app.ai.hand_off_tool import HAND_OFF_TOOL_NAME, create_hand_off_tool
+
+    tool = create_hand_off_tool(source_agent_id=source, allowed_targets=[target])
+
+    def call_tool(_state):
+        return tool.invoke(
+            {
+                "name": HAND_OFF_TOOL_NAME,
+                "args": {"target_agent": target, "reason": "needs current sources"},
+                "id": call_id,
+                "type": "tool_call",
+            }
+        )
+
+    graph = StateGraph(dict)
+    graph.add_node("hand_off", call_tool)
+    graph.add_edge(START, "hand_off")
+    return graph.compile()
+
+
 async def test_a_handoff_from_a_policy_entry_keeps_the_initial_decision():
-    workflow = ScriptedWorkflow(
-        {
-            "chat_agent": [_pending("search_agent")],
-            "search_agent": [_answer("search_agent", "searched")],
-        }
-    )
+    from langchain_core.messages import ToolMessage
+
+    from app.ai.graph import MultiAgentWorkflow
+
+    class ToolHandoffWorkflow(ScriptedWorkflow):
+        async def invoke_specialist_subgraph(self, node_name, state):
+            if state.get("active_agent_id") != "chat_agent":
+                return await super().invoke_specialist_subgraph(node_name, state)
+            self.visited.append("chat_agent")
+            await _tool_handoff_subgraph(
+                source="chat_agent", target="search_agent", call_id="call-7"
+            ).ainvoke({})
+            raise AssertionError("the hand_off command did not leave the subgraph")
+
+    workflow = ToolHandoffWorkflow({"search_agent": [_answer("search_agent", "searched")]})
     router = RouterMustNotRun()
 
     final, _ = await _run_turn(
@@ -1096,7 +1131,24 @@ async def test_a_handoff_from_a_policy_entry_keeps_the_initial_decision():
         ("router", None, "chat_agent"),
         ("handoff", "chat_agent", "search_agent"),
     ]
+    assert final["agent_history"][1].tool_call_id == "call-7"
     assert final["final_agent_id"] == "search_agent"
+
+    # The accepted call has exactly one result, answering it by id ...
+    results = [
+        message
+        for message in final["messages"]
+        if isinstance(message, ToolMessage) and message.tool_call_id == "call-7"
+    ]
+    assert [(m.id, m.name, m.status) for m in results] == [
+        ("handoff:call-7", "hand_off", "success")
+    ]
+    assert final.get("pending_transition") is None
+    # ... and the delegate is never sent that result without its call.
+    scoped = MultiAgentWorkflow.__new__(MultiAgentWorkflow)._messages_for_active_agent(
+        final, "search_agent", final["messages"]
+    )
+    assert not [message for message in scoped if isinstance(message, ToolMessage)]
 
 
 async def test_a_handoff_from_a_policy_entry_reaches_only_authorized_targets():
@@ -1151,6 +1203,8 @@ class _CanvasHistory:
         self._snapshot = snapshot
 
     async def get_latest_canvas_artifact(self, **_kwargs):
+        if isinstance(self._snapshot, Exception):
+            raise self._snapshot
         return self._snapshot
 
     async def build_context(self, **_kwargs):
@@ -1291,6 +1345,7 @@ def _canvas_snapshot():
     [
         ("documents", {"documents": _Documents([{"document_id": "d1"}])}, {}, "rag_agent"),
         ("unknown documents", {"documents": _Documents(error=OSError("down"))}, {}, "chat_agent"),
+        ("unknown canvas", {"canvas": OSError("canvas store down")}, {}, "chat_agent"),
         ("canvas", {"canvas": _canvas_snapshot()}, {}, "canvas_agent"),
         ("research off", {"research": False}, {"message": "Latest Python news?"}, "search_agent"),
         (
@@ -1353,3 +1408,38 @@ async def test_a_router_failure_outside_the_cohort_is_still_typed(entry):
     state = await _saved_state(workflow)
     assert state["workflow_error"].code == "routing_target_unavailable"
     assert state.get("routing_decision") is None
+
+
+class _NoCanvasLoader:
+    """A history provider that cannot look canvases up at all."""
+
+
+@pytest.mark.parametrize(
+    ("label", "history", "expected"),
+    [
+        ("no canvas", _CanvasHistory(None), False),
+        ("canvas", _CanvasHistory(_canvas_snapshot()), True),
+        ("lookup raised", _CanvasHistory(OSError("down")), None),
+        ("no loader", _NoCanvasLoader(), None),
+        ("no provider", None, None),
+    ],
+)
+async def test_the_canvas_fact_is_unknown_unless_the_lookup_answered(label, history, expected):
+    """``None`` means no entry facts at all, so the turn stays on the router."""
+    workflow, _ = _production_workflow(RouterMustNotRun())
+    workflow.history_provider = history
+    state = workflow._build_initial_state_from_request(_request())
+
+    context = await workflow._prepare_turn_runtime_context(state)
+
+    facts = context.entry_facts
+    assert (None if facts is None else facts.has_active_canvas) == expected, label
+
+
+@pytest.mark.parametrize("history", [_CanvasHistory(OSError("down")), _NoCanvasLoader(), None])
+async def test_the_canvas_snapshot_still_reads_none_when_the_lookup_cannot_answer(history):
+    """Its other callers (canvas edit mode) keep their behavior."""
+    workflow, _ = _production_workflow(RouterMustNotRun())
+    workflow.history_provider = history
+
+    assert await workflow._get_active_canvas_snapshot("conversation-1", "user-1") is None
