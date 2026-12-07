@@ -119,9 +119,11 @@ section 2 for the flag.
 
 ## 4. Reply only (optional)
 
-Automatic stays the default: the server routes the turn and the answering agent may use tools, so
-a turn that might call a tool shows activity first and its answer when it is ready. **Reply only**
-answers with the Chat agent and no tools, so its answer streams from the model's first token.
+Automatic stays the default. When the model router chooses Chat and determines that the request
+needs no tools, Chat streams from the first answer token. A tool-capable turn shows activity first
+and its answer when it is ready. **Reply only**
+answers with the Chat agent and no tools, so its answer streams from the answering model's first
+token after the same model router has evaluated the request.
 
 Send it per message. Omit it (or send `"auto"`) for Automatic.
 
@@ -133,18 +135,18 @@ Send it per message. Omit it (or send `"auto"`) for Automatic.
 `/ai/resume-interrupt` and `/ai/continue` take no mode: a resumed or continued turn keeps the mode
 it started with. Any other value is a `422`.
 
-If server policy requires the message to be answered from the web (an explicit search request,
-current facts such as prices or news, or a URL), Reply only refuses it before any model call. The
-turn completes normally with a saved assistant message that tells the user to switch to Automatic;
-the typed error is on that message:
+If the router determines that the request needs tools or another specialist, Reply only emits a
+typed conflict before the answering model runs. The turn fails without creating an assistant
+message. The same routing policy applies in every language.
 
 ```text
-data: {"type":"text-delta","id":"t-1","delta":"Reply only can't answer this message because it needs a web search. Switch to Automatic and send it again."}
-data: {"type":"data-assistant-message","data":{"message":{"id":"m-1","role":"assistant","metadata":{"workflow":{"execution_phase":"failed","error":{"code":"response_mode_conflict","retriable":false,"request_id":"...","details":{"reason":"web_grounding_required"}}}}}}}
+data: {"type":"data-stream-error","data":{"statusCode":409,"errorCode":"response_mode_conflict"},"transient":true}
+data: {"type":"error","errorText":"This request needs tools or another specialist. Switch to Automatic and send it again."}
 ```
 
-Read `metadata.workflow.error.code === "response_mode_conflict"` to offer a one-click resend in
-Automatic. Retrying the same request in Reply only fails the same way.
+Read `data.errorCode === "response_mode_conflict"` on the `data-stream-error` part to offer a
+resend in Automatic. When a turn requires web evidence and the final answer has no admitted source,
+the same error part carries `web_evidence_unavailable` and status code 503.
 
 ## 5. Progress before the answer
 
@@ -170,8 +172,8 @@ The server records two separately labelled histograms, both labelled only by `op
 | `ai_sdk_stream_first_activity_seconds` | The first public activity frame: generation accepted, agent selected, a tool, reasoning, a subagent, an image preview, or answer text. Never a keepalive or the `start`/`start-step`/`text-start` preamble. |
 | `ai_sdk_stream_first_answer_seconds` | The first frame carrying answer text (`text-delta` or an answer preview). |
 
-Reply only is expected to bring the second close to the first. Neither records prompts, IDs or
-content.
+For Reply only, first-answer latency includes routing plus the time to the first token of the
+answering model. Neither measure records prompts, IDs or content.
 
 ## Stop and recovery
 
@@ -191,6 +193,6 @@ content.
 2. Confirmation that error codes and tool renders work from the new parts.
 3. If web drafts are enabled: the final text matches history after a reload, and a Stop or failure
    never leaves a spinner.
-4. If Reply only is offered: a Reply only answer starts streaming without a tool step, and a
-   `response_mode_conflict` message offers Automatic.
+4. If Reply only is offered, its answer starts streaming without a tool step and a
+   `response_mode_conflict` error offers to resend in Automatic.
 5. Any frame the SDK rejected, with the raw `data:` line.

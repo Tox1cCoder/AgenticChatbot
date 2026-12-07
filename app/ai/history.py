@@ -268,12 +268,7 @@ class ConversationHistoryProvider:
         conversation_id: UUID | str,
         user_id: UUID | str,
     ) -> CanvasArtifactSnapshot | None:
-        """Load the latest valid canvas independently of prompt-history bounds.
-
-        ``None`` means the store answered and holds no canvas. A failed read
-        raises instead: the caller has to tell "no canvas" from "could not
-        tell", and only the workflow's canvas probe decides what that means.
-        """
+        """Load the latest valid canvas independently of prompt-history bounds."""
         conversation_uuid = self._coerce_uuid(conversation_id)
         # Preserve the provider's identifier validation at this trusted boundary.
         self._coerce_uuid(user_id)

@@ -22,7 +22,11 @@ from fastapi import status as http_status
 from app.ai.suggestion_generator import generate_follow_up_suggestions
 from app.ai.utils import resolve_interrupt_decision_id
 from app.ai.workflow.contracts import WorkflowRoutingException
-from app.ai.workflow.errors import workflow_error, workflow_error_payload
+from app.ai.workflow.errors import (
+    WORKFLOW_FAILURE_HTTP_STATUS,
+    workflow_error,
+    workflow_error_payload,
+)
 from app.core.config import settings
 from app.core.exceptions import CustomHTTPException, PauseReason
 from app.core.response_constants import (
@@ -131,6 +135,17 @@ def _service_event_from_ai_event(
     public stream strictly monotonic.
     """
     return event.model_copy(update={"sequence": sequence})
+
+
+def _require_publishable_response(response: WorkflowResponse | None) -> None:
+    error = getattr(response, "error", None)
+    code = error.get("code") if isinstance(error, dict) else None
+    if code in WORKFLOW_FAILURE_HTTP_STATUS:
+        raise CustomHTTPException(
+            status_code=WORKFLOW_FAILURE_HTTP_STATUS[code],
+            detail=extract_response_content(response),
+            error_code=code,
+        )
 
 
 def _client_error_text(exc: Exception) -> str:
@@ -2601,8 +2616,25 @@ class MessageService(IMessageService):
             )
 
     async def _afail_user_turn(self, turn: _UserTurn, exc: Exception) -> V3StreamEvent:
-        """Persist the failure as the answer, fail the row, and build the error event."""
+        """Fail the row, keeping workflow precondition failures out of history."""
         error_text = _client_error_text(exc)
+        if isinstance(exc, CustomHTTPException) and exc.error_code in WORKFLOW_FAILURE_HTTP_STATUS:
+            turn.inflight.resolve(None)
+            turn.registry.remove(turn.registry_key)
+            await self._amark_generation_failed(
+                turn.generation, user_id=turn.owner_id, terminal_reason=exc.error_code
+            )
+            return make_event(
+                "error",
+                sequence=turn.next_sequence(),
+                conversation_id=str(turn.conversation_id),
+                data={
+                    "error": error_text,
+                    "status_code": exc.status_code,
+                    "error_code": exc.error_code,
+                },
+            )
+
         error_message = self._create_bot_response_message(
             conversation_id=turn.conversation_id,
             content=f"Error generating response: {error_text}",
@@ -3149,11 +3181,18 @@ class MessageService(IMessageService):
         except (asyncio.CancelledError, GeneratorExit):
             await await_to_completion(self._apersist_disconnected_resume(resume))
             return
-        except CustomHTTPException:
-            self._release_resume_claim(resume, "approval_resume_refused")
+        except CustomHTTPException as exc:
+            if exc.error_code in WORKFLOW_FAILURE_HTTP_STATUS:
+                self._clear_redis_interrupt(resume.conversation_id, resume.interrupt_id)
+                self._mark_resume_interrupt_resolved(resume)
+                self._clear_paused_resume_entry(resume)
+                terminal_reason = exc.error_code
+            else:
+                self._release_resume_claim(resume, "approval_resume_refused")
+                terminal_reason = "approval_claim_refused"
             await await_to_completion(
                 self._amark_generation_failed(
-                    resume.generation, user_id=user_id, terminal_reason="approval_claim_refused"
+                    resume.generation, user_id=user_id, terminal_reason=terminal_reason
                 )
             )
             raise
@@ -3837,9 +3876,17 @@ class MessageService(IMessageService):
             raise
         except Exception as exc:
             registry.remove(generation_id)
+            error_data = {"error": _client_error_text(exc)}
+            terminal_reason = "stream_exception"
+            if (
+                isinstance(exc, CustomHTTPException)
+                and exc.error_code in WORKFLOW_FAILURE_HTTP_STATUS
+            ):
+                terminal_reason = exc.error_code
+                error_data.update(status_code=exc.status_code, error_code=exc.error_code)
             await await_to_completion(
                 self._amark_generation_failed(
-                    lease.snapshot, user_id=user_id, terminal_reason="stream_exception"
+                    lease.snapshot, user_id=user_id, terminal_reason=terminal_reason
                 )
             )
             yield make_event(
@@ -3847,7 +3894,7 @@ class MessageService(IMessageService):
                 sequence=_next_sequence(),
                 conversation_id=str(conversation_id),
                 message_id=str(bot_message_id),
-                data={"error": _client_error_text(exc)},
+                data=error_data,
             )
             return
 
@@ -4043,6 +4090,7 @@ class MessageService(IMessageService):
         next_sequence,
     ):
         """Persist the continued answer and resolve Stop callers before publishing it."""
+        _require_publishable_response(bot_response)
         bot_response_content = fix_markdown_code_blocks(
             str(getattr(getattr(bot_response, "message", None), "content", "") or "")
             or inflight.partial_text
@@ -5161,6 +5209,7 @@ class MessageService(IMessageService):
         ``workflow_request`` is None on the resume path, which has no original
         request object — planning-context enrichment is skipped there.
         """
+        _require_publishable_response(bot_response)
         bot_response_content = fix_markdown_code_blocks(
             extract_response_content(bot_response, fallback_content)
         )

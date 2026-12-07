@@ -422,9 +422,7 @@ class V3ProtocolTranslator:
             content = message_event.get("content") or {}
             ctype = content.get("type")
             if ctype == "non_standard":
-                # A provider-specific thought block (e.g. Gemini ``thinking``)
-                # that reached the wire unnormalized emits no delta at all, so
-                # the terminal block is the only chance to surface it.
+                # A provider-specific thought block may arrive only at finish.
                 yield from self._reasoning_from_non_standard(
                     content, node=node, namespace=namespace, run_id=run_id
                 )
@@ -474,12 +472,9 @@ class V3ProtocolTranslator:
     ) -> Iterable[V3StreamEvent]:
         """Recover a thought summary from a ``non_standard`` content block.
 
-        ``langchain-core`` wraps any provider-specific block it does not
-        recognize — Gemini's ``{"type": "thinking"}`` among them — as
-        ``{"type": "non_standard", "value": {...}}``. The model boundary
-        normalizes these into standard ``reasoning`` blocks; this is the
-        backstop for anything that slips through, so a summary degrades to
-        one late delta rather than vanishing.
+        LangChain can send a provider-specific summary in a
+        ``{"type": "non_standard", "value": {...}}`` block instead of a
+        standard reasoning delta.
 
         Text already surfaced for the same value is not re-emitted, because the
         bridge can deliver the same accumulated block twice (delta + finish).

@@ -150,7 +150,7 @@ def test_gemini_runtime_reasoning_reaches_provider_constructor(monkeypatch):
     # The subclass is what this path constructs; patching the plain class
     # would patch a name the factory no longer calls.
     monkeypatch.setattr(
-        "app.ai.model_factory.ReasoningNormalizedChatGoogleGenerativeAI", constructor
+        "app.ai.model_factory.GeminiChatModel", constructor
     )
 
     ModelFactory.create_model_from_runtime(

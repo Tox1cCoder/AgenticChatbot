@@ -78,6 +78,7 @@ WorkflowErrorCode = Literal[
     "response_persistence_failed",
     "conversation_turn_conflict",
     "response_mode_conflict",
+    "web_evidence_unavailable",
 ]
 
 WORKFLOW_ERROR_CODES: tuple[WorkflowErrorCode, ...] = (
@@ -92,6 +93,7 @@ WORKFLOW_ERROR_CODES: tuple[WorkflowErrorCode, ...] = (
     "response_persistence_failed",
     "conversation_turn_conflict",
     "response_mode_conflict",
+    "web_evidence_unavailable",
 )
 
 #: ``partial`` is a worker that hit its execution ceiling with real evidence in
@@ -116,6 +118,8 @@ class RoutingDecision(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
     requires_web: bool = False
     research_mode: Literal["none", "quick", "agentic"] = "none"
+    # An omitted value keeps tools available, including for older checkpoints.
+    requires_tools: bool | None = None
 
 
 class TurnIdentity(BaseModel):

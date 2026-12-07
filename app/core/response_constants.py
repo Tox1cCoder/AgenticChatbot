@@ -36,13 +36,17 @@ ERROR_RESPONSE_AFTER_RESUME = "Error: No response after resuming"
 # === General Errors ===
 UNKNOWN_ERROR = "Unknown error"
 
-#: Display copy for typed workflow failures a user can act on. Keyed by the
-#: stable ``code``; every other code keeps its existing persisted form.
+#: Display copy for typed workflow failures a user can act on.
 _WORKFLOW_ERROR_DISPLAY_TEXT = {
+    "routing_timeout": "The request took too long to route. Try again.",
+    "routing_provider_unavailable": "The routing model is unavailable. Try again.",
+    "routing_invalid_output": "The routing model couldn't classify this request. Try again.",
+    "routing_target_unavailable": "The agent selected for this request is unavailable. Try again.",
     "response_mode_conflict": (
-        "Reply only can't answer this message because it needs a web search. "
+        "This request needs tools or another specialist. "
         "Switch to Automatic and send it again."
     ),
+    "web_evidence_unavailable": "I couldn't verify this answer with a web source. Try again.",
 }
 
 

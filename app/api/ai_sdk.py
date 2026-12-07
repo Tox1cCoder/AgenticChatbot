@@ -100,8 +100,8 @@ class AISDKChatRequest(BaseModel):
         alias="responseMode",
         description=(
             "`auto` (default) or `answer_only` (Reply only: Chat with no tools, "
-            "streamed from the first token). A message the server requires to be "
-            "web-grounded fails with `response_mode_conflict`; send it as `auto`."
+            "streamed from the first answer token after routing). A turn that needs tools "
+            "or another specialist fails with `response_mode_conflict`; send it as `auto`."
         ),
     )
 

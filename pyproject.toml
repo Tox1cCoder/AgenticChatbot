@@ -45,11 +45,11 @@ dependencies = [
     "prometheus-client>=0.21.0",
     
     # AI & LangChain Ecosystem
-    "langchain>=1.3.4,<2.0.0",
-    "langchain-core>=1.4.2,<2.0.0",
-    "langgraph>=1.2.4,<2.0.0",
-    "langgraph-checkpoint>=4.1.1,<5.0.0",
-    "langgraph-checkpoint-postgres>=3.1.0,<4.0.0",
+    "langchain>=1.5.2,<2.0.0",
+    "langchain-core>=1.9.2,<2.0.0",
+    "langgraph>=1.2.25,<1.3.0",
+    "langgraph-checkpoint>=4.3.2,<5.0.0",
+    "langgraph-checkpoint-postgres>=3.2.1,<4.0.0",
     # SmithDB-backed run queries and tracing.
     "langsmith>=0.16.4,<1.0.0",
     "langchain-google-genai>=4.2.4,<5.0.0",

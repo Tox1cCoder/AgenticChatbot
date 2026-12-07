@@ -46,7 +46,7 @@ def test_model_factory_gemini_disables_retries(monkeypatch):
     from app.ai import model_factory
 
     capture = _Capture()
-    monkeypatch.setattr(model_factory, "ReasoningNormalizedChatGoogleGenerativeAI", capture)
+    monkeypatch.setattr(model_factory, "GeminiChatModel", capture)
     model_factory.ModelFactory.create_model(provider="gemini", model="gemini-3-flash", api_key="k")
     assert capture.kwargs["max_retries"] == 0
 
@@ -67,7 +67,7 @@ def test_agent_config_langchain_model_disables_retries(monkeypatch):
     from app.ai import agent_config
 
     capture = _Capture()
-    monkeypatch.setattr(agent_config, "ReasoningNormalizedChatGoogleGenerativeAI", capture)
+    monkeypatch.setattr(agent_config, "GeminiChatModel", capture)
     agent_config.create_langchain_model("chat", api_key_override="k")
     assert capture.kwargs["max_retries"] == 0
 

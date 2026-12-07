@@ -3,14 +3,8 @@
 Two things here are easy to get wrong and expensive to get wrong:
 
 * **Tool suppression cannot live in this middleware.**
-  ``ToolExecutionMiddleware.awrap_model_call`` is the innermost model-call
-  wrapper in ``build_specialist_middleware`` and unconditionally re-offers the
-  live factory's tools, so a ``tools=[]`` set here is overwritten. The
-  repository already suppresses at the request boundary — ``disable_tools`` in
-  ``request.extras``, which every agent's ``tool_factory`` honours — and
-  because that happens *inside* the factory it also survives provider retries
-  and fallbacks. This middleware therefore only reports that synthesis is
-  forced; it does not try to win an override race it would lose.
+  The live tool factory observes the accountant's forced-synthesis flag
+  after the budget hook runs, including on provider retries and fallbacks.
 
 * **The refused tool call must still be answered.** Providers reject a
   transcript with an unanswered tool call, so refusing one without pairing a
@@ -26,6 +20,7 @@ import pytest
 from langchain_core.messages import AIMessage, ToolMessage
 
 from app.ai.workflow.execution_budget import (
+    FORCED_SYNTHESIS_INSTRUCTION,
     ExecutionBudgetAccountant,
     ExecutionBudgetLimits,
 )
@@ -222,6 +217,27 @@ async def test_reaching_the_soft_model_limit_marks_forced_synthesis():
     assert accountant.state.exhausted_by == "model_calls"
 
 
+async def test_each_synthesis_attempt_gets_the_instruction():
+    middleware = _middleware(_accountant(soft_model_calls=1))
+    original_request = _model_request()
+    observed = []
+
+    async def primary(request):
+        observed.append([message.content for message in request.messages])
+        raise ConnectionError("primary provider down")
+
+    async def fallback(request):
+        observed.append([message.content for message in request.messages])
+        return await _answered(request)
+
+    with pytest.raises(ConnectionError):
+        await middleware.awrap_model_call(original_request, primary)
+    await middleware.awrap_model_call(original_request, fallback)
+
+    assert observed == [[FORCED_SYNTHESIS_INSTRUCTION], [FORCED_SYNTHESIS_INSTRUCTION]]
+    assert original_request.messages == []
+
+
 async def test_the_budget_snapshot_is_readable_after_the_run():
     """The specialist wrapper copies this onto the workflow state."""
     accountant = _accountant()
@@ -314,22 +330,6 @@ async def test_a_call_within_budget_is_told_nothing():
     assert seen[0] == []
 
 
-async def test_the_instruction_is_added_once_not_on_every_retry():
-    """A provider fallback re-enters this chain; two copies is prompt noise."""
-    accountant = _accountant(soft_model_calls=1)
-    middleware = _middleware(accountant)
-    seen: list = []
-
-    async def handler(request):
-        seen.append(len(request.messages))
-        return await _answered(request)
-
-    await middleware.awrap_model_call(_model_request(), handler)
-    await middleware.awrap_model_call(_model_request(), handler)
-
-    assert seen == [1, 0]
-
-
 async def test_a_refused_tool_already_carries_the_instruction():
     """No second copy: the paired ToolMessage said it in band."""
     accountant = _accountant(soft_tool_calls=1)
@@ -342,7 +342,7 @@ async def test_a_refused_tool_already_carries_the_instruction():
         seen.append(len(request.messages))
         return await _answered(request)
 
-    await middleware.awrap_model_call(_model_request(), handler)
+    await middleware.awrap_model_call(_ModelRequest(messages=[refusal]), handler)
 
     assert "answer now" in str(refusal.content).lower()
-    assert seen == [0]
+    assert seen == [1]

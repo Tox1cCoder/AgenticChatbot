@@ -298,104 +298,8 @@ async def test_route_node_failure_never_substitutes_chat_agent():
 
 
 # ----------------------------------------------------------------------
-# policy selections: same update shape, separate metrics
+# model routing metrics
 # ----------------------------------------------------------------------
-
-
-def _entry_facts(**overrides):
-    from app.ai.workflow.runtime_context import TurnEntryFacts
-
-    values = {"has_documents": False, "has_active_canvas": False, "chat_web_research": True}
-    values.update(overrides)
-    return TurnEntryFacts(**values)
-
-
-def _metered_service():
-    from app.ai.workflow.routing import RoutingService
-    from app.observability.routing import RoutingMetricsRecorder
-
-    recorder = RoutingMetricsRecorder()
-    service = RoutingService(
-        runtime_model_resolver=None,
-        model_factory=None,
-        settings=SimpleNamespace(),
-        metrics=recorder,
-    )
-    service.route = AsyncMock(side_effect=AssertionError("no provider call for a policy route"))
-    return service, recorder
-
-
-def _policy_runtime(service, inventory=None, facts=None):
-    from app.ai.workflow.runtime_context import WorkflowRuntimeContext
-
-    return SimpleNamespace(
-        context=WorkflowRuntimeContext(
-            routing_service=service,
-            inventory=inventory or _inventory(),
-            entry_facts=facts or _entry_facts(),
-        )
-    )
-
-
-def _turn(text="Explain recursion simply.", **extra):
-    from langchain_core.messages import HumanMessage
-
-    return {"turn_identity": _turn_identity(), "messages": [HumanMessage(content=text)], **extra}
-
-
-async def test_a_policy_entry_writes_the_router_update_shape():
-    """Readers of the initial route cannot tell the two apart except by reason."""
-    service, _ = _metered_service()
-    inventory = _inventory()
-
-    command = await make_route_node()(_turn(), _policy_runtime(service, inventory))
-
-    service.route.assert_not_awaited()
-    assert command.goto == "chat_agent"
-    assert set(command.update) == {
-        "routing_decision",
-        "routing_inventory_version",
-        "active_agent_id",
-        "agent_history",
-        "execution_phase",
-    }
-    assert command.update["routing_decision"] == RoutingDecision(
-        agent_id="chat_agent", confidence=0.0, reason="automatic_chat"
-    )
-    assert command.update["routing_inventory_version"] == inventory.version
-    assert command.update["agent_history"] == [
-        AgentTransition(from_agent_id=None, to_agent_id="chat_agent", source="router")
-    ]
-
-
-@pytest.mark.parametrize(
-    ("state_extra", "rule"),
-    [({}, "automatic_chat"), ({"response_mode": "answer_only"}, "reply_only")],
-)
-async def test_a_policy_selection_is_counted_apart_from_provider_routing(state_extra, rule):
-    service, recorder = _metered_service()
-
-    await make_route_node()(_turn(**state_extra), _policy_runtime(service))
-
-    counters = recorder.export()["counters"]
-    assert counters["routing.decided_by.policy"] == 1
-    assert counters[f"routing.policy.{rule}.chat_agent"] == 1
-    assert "routing.decided_by.provider" not in counters
-    provider_keys = ("routing.completed.", "routing.attempts")
-    assert not [key for key in counters if key.startswith(provider_keys)]
-    assert recorder.latency_count == 0
-
-
-async def test_a_policy_refusal_is_not_counted_as_a_selection():
-    service, recorder = _metered_service()
-
-    command = await make_route_node()(
-        _turn("Search the web for today's news", response_mode="answer_only"),
-        _policy_runtime(service),
-    )
-
-    assert command.update["workflow_error"].code == "response_mode_conflict"
-    assert "routing.decided_by.policy" not in recorder.export()["counters"]
 
 
 def test_provider_routing_is_labelled_as_provider_backed():
@@ -413,18 +317,6 @@ def test_provider_routing_is_labelled_as_provider_backed():
     )
 
     assert recorder.export()["counters"]["routing.decided_by.provider"] == 1
-
-
-def test_a_policy_rule_label_is_bounded():
-    """An unexpected reason never becomes a metric label."""
-    from app.observability.routing import RoutingMetricsRecorder
-
-    recorder = RoutingMetricsRecorder()
-    recorder.routing_policy_selected(
-        agent_id="custom_agent:1234", rule="the user's own words", inventory_version="v1"
-    )
-
-    assert recorder.export()["counters"]["routing.policy.unknown.custom_agent"] == 1
 
 
 # ----------------------------------------------------------------------

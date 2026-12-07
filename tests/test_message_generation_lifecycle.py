@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import pytest
@@ -104,6 +104,69 @@ async def _started(control):
             active_agent_id="chat_agent",
         )
     )
+
+
+@pytest.mark.parametrize(
+    ("code", "status_code"),
+    [("response_mode_conflict", 409), ("web_evidence_unavailable", 503), ("routing_timeout", 504)],
+)
+async def test_a_precondition_failure_is_streamed_without_an_assistant_message(code, status_code):
+    from app.schemas.workflow import WorkflowResponse
+
+    control = build_control_service()
+    service = _service(control)
+    service._create_bot_response_message = Mock()
+    generation = await _started(control)
+    turn = SimpleNamespace(
+        bot_response=WorkflowResponse(error={"code": code}),
+        conversation_id=CONVERSATION_ID,
+        user_message_id=uuid4(),
+        resolved_user_id=USER_ID,
+        owner_id=USER_ID,
+        sanitized_persona=None,
+        workflow_request=None,
+        bot_message_id=uuid4(),
+        cancel_title_task=lambda: None,
+        generation=generation,
+        registry_key="turn-1",
+        registry=SimpleNamespace(remove=lambda _: None),
+        inflight=SimpleNamespace(resolve=lambda _: None),
+        next_sequence=lambda: 1,
+    )
+
+    message, failure = await service._apersist_finished_user_turn(
+        turn, SimpleNamespace(content="test prompt")
+    )
+
+    assert message is None
+    assert failure.type == "error"
+    assert failure.data["error_code"] == code
+    assert failure.data["status_code"] == status_code
+    assert "message" not in failure.data
+    assert not service.persisted
+    service._create_bot_response_message.assert_not_called()
+
+
+async def test_continue_does_not_save_draft_text_after_failed_web_validation():
+    from app.core.exceptions import CustomHTTPException
+    from app.schemas.workflow import WorkflowResponse
+
+    service = _service(build_control_service())
+    response = WorkflowResponse(error={"code": "web_evidence_unavailable"})
+
+    with pytest.raises(CustomHTTPException) as excinfo:
+        await service._acomplete_continuation(
+            response,
+            lease=SimpleNamespace(),
+            inflight=SimpleNamespace(partial_text="Unverified draft"),
+            user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+            bot_message_id=uuid4(),
+            next_sequence=lambda: 1,
+        )
+
+    assert excinfo.value.error_code == "web_evidence_unavailable"
+    assert not service.persisted
 
 
 def _pause_event(*, epoch: int = 0, content: str = "Partial findings so far."):

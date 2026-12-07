@@ -614,12 +614,6 @@ class Settings(BaseSettings):
         description="Max concurrent Gemini embed_content requests during indexing.",
     )
 
-    # Gemini code execution (agentic vision)
-    enable_gemini_code_execution: bool = Field(
-        default=True,
-        description="Enable Gemini code execution tool for agentic vision workflows across agents",
-    )
-
     # Image Generation Configuration
     enable_image_generation: bool = Field(
         default=True,

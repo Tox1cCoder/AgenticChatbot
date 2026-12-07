@@ -82,8 +82,8 @@ class MessageCreate(BaseModel):
         description=(
             "`auto` (default) routes the turn and lets the answering agent use tools. "
             "`answer_only` (Reply only) answers with Chat and no tools, streaming from "
-            "the first token; a turn the server requires to be web-grounded fails with "
-            "`response_mode_conflict` before any model call. Accepted as `responseMode`."
+            "the first answer token after routing. If the router requires tools or another "
+            "specialist, the turn fails with `response_mode_conflict`. Accepted as `responseMode`."
         ),
     )
 

@@ -1,9 +1,8 @@
 """Reply only: an explicit, checkpointed request for an answer-only Chat turn.
 
-Automatic stays the default. Reply only is carried from the API boundary into
-the turn's checkpointed ``WorkflowState`` and decided once, inside the existing
-route node: Chat with an empty tool list, no router call, and a typed conflict
--- before any model call -- when server policy requires web grounding.
+Automatic stays the default. The same model router reads both modes. For a
+Reply only turn, the graph permits the selected Chat path with no tools or
+reports a conflict before an answering model is called.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import ValidationError
 
 from app.ai.workflow.contracts import AgentTransition, RoutingDecision, TurnIdentity
-from app.ai.workflow.graph_builder import make_route_node, reply_only_route
+from app.ai.workflow.graph_builder import make_route_node
 from app.ai.workflow.inventory import build_routing_inventory
 from app.ai.workflow.state import build_checkpoint_thread_id
 from app.schemas.message import (
@@ -173,19 +172,32 @@ async def test_an_omitted_mode_keeps_the_automatic_router():
 
 
 @pytest.mark.asyncio
-async def test_reply_only_enters_chat_without_calling_the_router():
+async def test_reply_only_respects_the_model_for_a_benign_keyword_match():
     router = _Router()
+    decision = RoutingDecision(agent_id="chat_agent", confidence=0.8, reason="rewrite")
+    router.route.return_value = decision
+
+    command = await make_route_node()(
+        _state("Rewrite this in standard English.", response_mode="answer_only"), _runtime(router)
+    )
+
+    router.route.assert_awaited_once()
+    assert command.goto == "chat_agent"
+    assert command.update["routing_decision"] is decision
+
+
+@pytest.mark.asyncio
+async def test_reply_only_checkpoints_the_model_selected_chat_route():
+    router = _Router()
+    router.route.return_value = RoutingDecision(
+        agent_id="chat_agent", confidence=0.9, reason="chat", requires_tools=False
+    )
 
     command = await make_route_node()(_state(response_mode="answer_only"), _runtime(router))
 
-    router.route.assert_not_awaited()
+    router.route.assert_awaited_once()
     assert command.goto == "chat_agent"
-    decision = command.update["routing_decision"]
-    assert decision.agent_id == "chat_agent"
-    assert decision.requires_web is False
-    assert decision.research_mode == "none"
-    assert command.update["active_agent_id"] == "chat_agent"
-    assert command.update["execution_phase"] == "executing"
+    assert command.update["routing_decision"] is router.route.return_value
     assert command.update["agent_history"] == [
         AgentTransition(from_agent_id=None, to_agent_id="chat_agent", source="router")
     ]
@@ -193,40 +205,35 @@ async def test_reply_only_enters_chat_without_calling_the_router():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "text",
+    ("text", "agent_id", "requires_web", "requires_tools", "reason"),
     [
-        "Search the web for the latest Python release",
-        "What is the current price of gold?",
-        "Summarize https://example.com/post",
+        ("Giá vàng hôm nay là bao nhiêu?", "chat_agent", True, True, "web_grounding_required"),
+        ("今日の金価格はいくらですか？", "search_agent", True, True, "web_grounding_required"),
+        ("ราคาทองวันนี้เท่าไร?", "chat_agent", True, True, "web_grounding_required"),
+        ("Email the file to Ana.", "chat_agent", False, True, "tools_required"),
+        ("Summarize the uploaded PDF.", "rag_agent", False, False, "tools_required"),
     ],
 )
-async def test_reply_only_conflicts_with_mandatory_web_grounding(text):
+async def test_reply_only_conflicts_when_the_model_requires_tools_or_a_specialist(
+    text, agent_id, requires_web, requires_tools, reason
+):
     router = _Router()
+    router.route.return_value = RoutingDecision(
+        agent_id=agent_id, confidence=0.9, reason=reason, requires_web=requires_web,
+        requires_tools=requires_tools, research_mode="quick" if requires_web else "none",
+    )
 
     command = await make_route_node()(_state(text, response_mode="answer_only"), _runtime(router))
 
-    router.route.assert_not_awaited()
+    router.route.assert_awaited_once()
     assert command.goto == "finalize"
     assert command.update["execution_phase"] == "failed"
     error = command.update["workflow_error"]
     assert error.code == "response_mode_conflict"
     assert error.retriable is False
     assert error.request_id == "request-1"
-    assert error.details == {"reason": "web_grounding_required"}
+    assert error.details == {"reason": reason}
     assert "routing_decision" not in command.update
-
-
-@pytest.mark.asyncio
-async def test_reply_only_never_substitutes_an_unavailable_chat_agent():
-    router = _Router()
-
-    command = await make_route_node()(
-        _state(response_mode="answer_only"), _runtime(router, _inventory(chat_enabled=False))
-    )
-
-    router.route.assert_not_awaited()
-    assert command.goto == "finalize"
-    assert command.update["workflow_error"].code == "routing_target_unavailable"
 
 
 @pytest.mark.asyncio
@@ -238,23 +245,6 @@ async def test_reply_only_still_requires_a_wired_runtime():
 
     assert command.goto == "finalize"
     assert command.update["workflow_error"].code == "routing_provider_unavailable"
-
-
-def test_the_helper_leaves_an_automatic_turn_to_the_router():
-    assert reply_only_route(_state(), _inventory(), "request-1") is None
-    assert reply_only_route(_state(response_mode="auto"), _inventory(), "request-1") is None
-
-
-def test_the_helper_reads_the_last_user_message_only():
-    """Earlier turns are history; only what was asked now decides grounding."""
-    state = _state(response_mode="answer_only")
-    state["messages"] = [
-        HumanMessage(content="What is today's news?"),
-        AIMessage(content="Here is the news."),
-        HumanMessage(content="Thanks, now explain recursion."),
-    ]
-
-    assert reply_only_route(state, _inventory(), "request-1").goto == "chat_agent"
 
 
 def test_the_conflict_is_typed_and_not_retriable_by_default():
@@ -320,6 +310,38 @@ async def test_an_automatic_chat_request_keeps_its_tools():
     request = await _request_workflow()._specialist_request_for("chat_agent", state)
 
     assert request.extras["disable_tools"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("requires_tools", "requires_web", "handoff", "disabled"),
+    [(False, False, False, True), (True, False, False, False),
+     (False, True, False, False), (False, False, True, False)],
+)
+async def test_automatic_chat_streams_directly_only_for_the_models_tool_free_decision(
+    requires_tools, requires_web, handoff, disabled
+):
+    state = {
+        "active_agent_id": "chat_agent",
+        "messages": [HumanMessage(content="hi")],
+        "routing_decision": RoutingDecision(
+            agent_id="chat_agent", confidence=0.9, reason="routed", requires_tools=requires_tools,
+            requires_web=requires_web,
+        ),
+        "agent_history": (
+            [
+                AgentTransition(
+                    from_agent_id="search_agent", to_agent_id="chat_agent", source="handoff"
+                )
+            ]
+            if handoff else []
+        ),
+    }
+
+    request = await _request_workflow()._specialist_request_for("chat_agent", state)
+
+    assert request.extras["disable_tools"] is disabled
+    assert ("no_tools_notice" in request.extras["system_prompt_kwargs"]) is disabled
 
 
 @pytest.mark.asyncio

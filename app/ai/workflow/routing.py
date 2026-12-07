@@ -25,7 +25,6 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.ai.reasoning_controls import validate_reasoning_effort
-from app.ai.web_research.policy import enforce_web_requirement
 from app.ai.workflow.contracts import (
     RoutingDecision,
     WorkflowError,
@@ -552,9 +551,20 @@ How to choose:
   does not change how your choice is used.
 - `reason` is a short, factual justification of the capability match.
 - Set `requires_web=true` when the user explicitly asks to browse/search/look
-  something up, or when the answer depends on current or changeable facts.
+  something up, or when the requested answer depends on information that may
+  have changed. Apply this to any language, including implied requests and
+  follow-ups whose subject comes from history. A URL included only as text to
+  edit, translate, or quote does not require opening it. Use the user's
+  meaning to distinguish a request for live facts from a mention of them.
   Use `research_mode=quick` for a focused lookup and `agentic` for multi-part
   research. Otherwise use `requires_web=false` and `research_mode=none`.
+- Set `requires_tools=true` when fulfilling the request needs retrieval from an
+  external source or workspace, an action, a change to product state, or
+  generating an artifact. Set it for required web research as well. Writing,
+  translating, or reasoning from information already supplied in the prompt
+  usually needs no tools. Set `requires_tools=false` only if the complete
+  request can be answered using the information already available. If uncertain,
+  leave tools available by setting `requires_tools=true`.
   Supplied example data does not require web research merely because a visual
   was requested.
 
@@ -783,8 +793,16 @@ class RoutingService:
                 if isinstance(exc, (ValidationError, RoutingInvalidOutput)):
                     self._record_schema_invalid()
                 continue
+            except Exception as exc:
+                # Provider adapters expose HTTP status as either status_code or code.
+                status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+                if not isinstance(status, int) or not 400 <= status <= 599:
+                    raise
+                last_failure = exc
+                if status in {408, 429, 500, 502, 503, 504}:
+                    continue
+                break
 
-            decision = enforce_web_requirement(decision, context.message)
             latency_ms = (time.monotonic() - started) * 1000.0
             self._record_success(
                 decision=decision,
@@ -973,22 +991,6 @@ class RoutingService:
         )
 
     # -- metrics ---------------------------------------------------------
-
-    def record_policy_selection(self, decision: RoutingDecision, *, inventory_version: str) -> None:
-        """Count a route server policy chose, without a provider call.
-
-        Kept apart from ``routing_completed`` so provider-backed routing
-        volume, latency, and attempts describe only real router calls. The
-        rule label is the decision's server-authored reason, which the
-        recorder allowlists.
-        """
-        if self._metrics is None:
-            return
-        self._metrics.routing_policy_selected(
-            agent_id=decision.agent_id,
-            rule=decision.reason,
-            inventory_version=inventory_version,
-        )
 
     def _record_success(
         self,

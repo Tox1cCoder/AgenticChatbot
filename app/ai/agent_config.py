@@ -14,7 +14,7 @@ from google.genai import types
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from ..core.config import settings
-from .gemini_content import ReasoningNormalizedChatGoogleGenerativeAI
+from .gemini_content import GeminiChatModel
 from .reasoning_controls import gemini_reasoning_kwargs
 
 logger = logging.getLogger(__name__)
@@ -181,4 +181,4 @@ def create_langchain_model(
             model_kwargs["thinking_level"] = _resolve_thinking_level(
                 agent_type, thinking_level_override
             )
-    return ReasoningNormalizedChatGoogleGenerativeAI(**model_kwargs)
+    return GeminiChatModel(**model_kwargs)

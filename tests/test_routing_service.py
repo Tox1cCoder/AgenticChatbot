@@ -55,8 +55,9 @@ class FakeStructuredModel:
         if self._owner.side_effect is not None:
             effect = self._owner.side_effect
             if isinstance(effect, list):
-                raise effect[min(self._owner.calls, len(effect)) - 1]
-            raise effect
+                effect = effect[min(self._owner.calls, len(effect)) - 1]
+            if effect is not None:
+                raise effect
         results = self._owner.structured_results
         if results:
             parsed = results[min(self._owner.calls, len(results)) - 1]
@@ -160,6 +161,36 @@ async def test_routes_with_configured_provider_and_structured_output(context, in
     assert model.structured_schema is RoutingDecision
     assert model.structured_kwargs.get("include_raw") is True
     assert model.calls == 1
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["Rewrite this in standard English.", "Quote https://example.test literally."],
+)
+async def test_routing_uses_the_models_web_decision_without_keyword_overrides(inventory, message):
+    model = FakeModel()
+    model.structured_result = RoutingDecision(agent_id="chat_agent", confidence=0.9, reason="edit")
+
+    result = await _service(model=model).route(
+        RoutingContext(message=message), inventory,
+        user_id=USER_ID, model_request=None, request_id=REQUEST_ID,
+    )
+
+    assert result is model.structured_result
+
+
+async def test_provider_unavailable_is_retried_on_the_same_router(context, inventory):
+    from google.genai.errors import ServerError
+
+    model = FakeModel()
+    model.side_effect = [ServerError(503, {"error": {"message": "unavailable"}}), None]
+    model.structured_result = RoutingDecision(agent_id="chat_agent", confidence=0.9, reason="chat")
+    result = await _service(model=model).route(
+        context, inventory, user_id=USER_ID, model_request=None, request_id=REQUEST_ID
+    )
+
+    assert result.agent_id == "chat_agent"
+    assert model.calls == 2
 
 
 async def test_router_sends_instructions_and_data_as_separate_messages(context, inventory):

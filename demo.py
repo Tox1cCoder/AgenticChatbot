@@ -11661,8 +11661,8 @@ def render_chat_view():
             "Reply only",
             key="reply_only_mode",
             help=(
-                "Answer directly, without tools or web search, streaming from the first "
-                "word. Questions that need the web are refused; switch back to answer them."
+                "Stream Chat's answer after routing with tools turned off. Switch to "
+                "Automatic for requests that need tools or another specialist."
             ),
         )
 

@@ -27,7 +27,7 @@ persistent profile volume, mounted read-only by the demo. Trust checks remain
 enabled. Published API, sidecar, and demo ports bind to host loopback only.
 
 Persist databases, uploaded content, parse artifacts, temporary staged files,
-sidecar profile, separate `/home/chatbot/workspace`, model caches, and Beat
+sidecar profile, separate `~/workspace` inside the container, model caches, and Beat
 schedule in named volumes. Keep the workspace outside the credential-bearing
 profile so the existing file-tool credential guard permits ordinary file access.
 Keep existing host databases and containers untouched. The old Redis-only

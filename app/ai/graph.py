@@ -64,7 +64,7 @@ from .image_generation import (
     use_media_delivery_service,
 )
 from .model_factory import ModelFactory
-from .prompts import REPLY_ONLY_NO_TOOLS_NOTICE
+from .prompts import CHAT_NO_TOOLS_NOTICE
 from .research_budget import reset_research_budget
 from .schemas import (
     AgentMessage,
@@ -95,9 +95,9 @@ from .workflow.contracts import (
     WorkflowRoutingException,
 )
 from .workflow.custom_agents import CustomAgentsMixin
+from .workflow.errors import WORKFLOW_FAILURE_HTTP_STATUS
 from .workflow.execution_budget import ExecutionBudgetLimits
 from .workflow.graph_builder import (
-    AUTOMATIC_ENTRY_AGENT_ID,
     REPLY_ONLY_AGENT_ID,
     build_workflow_graph,
 )
@@ -118,7 +118,6 @@ from .workflow.rag_execution import (
 )
 from .workflow.routing import RoutingContextBuilder, RoutingService
 from .workflow.runtime_context import (
-    TurnEntryFacts,
     WorkflowRuntimeContext,
     build_runtime_inventory,
 )
@@ -307,7 +306,6 @@ class MultiAgentWorkflow(
         }
 
         self.checkpointer = checkpointer
-        self.document_repository = document_repository
         # Stored so per-turn CustomAgent instances resolve models the same way
         # base agents do. Custom agents are built on demand from workflow state.
         self._runtime_model_resolver = runtime_model_resolver
@@ -469,36 +467,18 @@ class MultiAgentWorkflow(
         conversation_id: str | None,
         user_id: str | None,
     ) -> CanvasArtifactSnapshot | None:
-        """Return durable canvas state without exposing failures to routing."""
-        _known, snapshot = await self._probe_active_canvas(conversation_id, user_id)
-        return snapshot
-
-    async def _probe_active_canvas(
-        self,
-        conversation_id: str | None,
-        user_id: str | None,
-    ) -> tuple[bool, CanvasArtifactSnapshot | None]:
-        """``(known, snapshot)``: whether the lookup answered, and what it found.
-
-        ``known`` is False when the lookup could not run or failed, so the
-        entry policy can tell "no canvas" from "could not tell". The snapshot
-        is ``None`` in both cases, which is all the other callers need.
-        """
-        if not conversation_id:
-            return True, None
+        """Load the current canvas, when the conversation has one."""
         provider = getattr(self, "history_provider", None)
         loader = getattr(provider, "get_latest_canvas_artifact", None)
-        if not user_id or not callable(loader):
-            return False, None
+        if not conversation_id or not user_id or not callable(loader):
+            return None
         try:
-            return True, await loader(conversation_id=conversation_id, user_id=user_id)
+            return await loader(conversation_id=conversation_id, user_id=user_id)
         except Exception as exc:
             logger.warning(
-                "Canvas state lookup failed for conversation=%s: %s",
-                conversation_id,
-                exc,
+                "Canvas state lookup failed for conversation=%s: %s", conversation_id, exc
             )
-            return False, None
+            return None
 
     def invalidate_history_cache(self, conversation_id: str) -> None:
         """Invalidate cached history for a conversation (call when new messages added)."""
@@ -934,17 +914,9 @@ class MultiAgentWorkflow(
         )
 
     async def _prepare_turn_runtime_context(self, state: GraphState) -> WorkflowRuntimeContext:
-        """Snapshot the routable inventory and descriptive context for one turn.
-
-        Canvas state and attached custom agents are *context*: they widen what
-        the router can choose, and never preselect an agent. They and the
-        conversation's documents are also what ``TurnEntryFacts`` records, so
-        the route node can tell a turn no routing decision is open for.
-        """
-        conversation_id = state.get("conversation_id")
-        (canvas_known, active_canvas), has_documents = await asyncio.gather(
-            self._probe_active_canvas(conversation_id, state.get("user_id")),
-            self._conversation_has_documents(conversation_id),
+        """Snapshot the routable inventory and canvas context for the router."""
+        active_canvas = await self._get_active_canvas_snapshot(
+            state.get("conversation_id"), state.get("user_id")
         )
         active_canvas_descriptor = active_canvas.descriptor() if active_canvas else None
         if active_canvas_descriptor:
@@ -963,49 +935,6 @@ class MultiAgentWorkflow(
             routing_context_builder=self.routing_context_builder,
             active_canvas=active_canvas_descriptor,
             runtime_time=build_runtime_time_context_block().strip() or None,
-            # Either lookup failing leaves the facts unknown, and an unknown
-            # fact keeps the turn on the router.
-            entry_facts=(
-                None
-                if has_documents is None or not canvas_known
-                else TurnEntryFacts(
-                    has_documents=has_documents,
-                    has_active_canvas=bool(active_canvas_descriptor),
-                    chat_web_research=self._chat_researches_web(state),
-                )
-            ),
-        )
-
-    async def _conversation_has_documents(self, conversation_id: str | None) -> bool | None:
-        """Whether the conversation holds uploaded documents; ``None`` if unknown.
-
-        Unknown keeps the turn on the router, so a missing repository or a
-        failed lookup can never send a document conversation past it.
-        """
-        if not conversation_id:
-            return False
-        repository = getattr(self, "document_repository", None)
-        lookup = getattr(repository, "aget_routing_descriptors", None)
-        if not callable(lookup):
-            return None
-        try:
-            return bool(await lookup(conversation_id, 1))
-        except Exception as exc:
-            logger.warning(
-                "Document lookup for routing failed for conversation=%s: %s", conversation_id, exc
-            )
-            return None
-
-    def _chat_researches_web(self, state: GraphState) -> bool:
-        """Whether Chat's tools can satisfy a web requirement on this turn."""
-        factory = getattr(self, "_specialist_factory", None)
-        researches_web = getattr(factory, "researches_web", None)
-        if not callable(researches_web):
-            return False
-        return researches_web(
-            AUTOMATIC_ENTRY_AGENT_ID,
-            conversation_id=state.get("conversation_id"),
-            user_id=state.get("user_id"),
         )
 
     async def _compact_checkpoint_after_terminal_response(
@@ -1673,13 +1602,21 @@ class MultiAgentWorkflow(
             **self._final_response_kwargs(state),
             **self._multi_agent_kwargs(state, active_agent_id),
         }
-        # Reply only is Chat with no tools: the empty list is what makes its
-        # one model call an answer-only round that streams from its first token.
-        # Its prompt must say so too, or it names tools that are not bound.
-        reply_only = node_name == REPLY_ONLY_AGENT_ID and is_reply_only(state)
-        if reply_only:
-            invocation_kwargs["no_tools_notice"] = REPLY_ONLY_NO_TOOLS_NOTICE
-        disable_tools = bool(invocation_kwargs.pop("disable_tools", False)) or reply_only
+        # The model can also choose an answer-only Chat round in Automatic.
+        # A handoff has its own tool scope, independent of the initial decision.
+        decision = state.get("routing_decision")
+        direct_chat = node_name == REPLY_ONLY_AGENT_ID and (
+            is_reply_only(state)
+            or (
+                getattr(decision, "agent_id", None) == node_name
+                and getattr(decision, "requires_tools", None) is False
+                and not decision.requires_web
+                and not any(t.source == "handoff" for t in state.get("agent_history", ()))
+            )
+        )
+        if direct_chat:
+            invocation_kwargs["no_tools_notice"] = CHAT_NO_TOOLS_NOTICE
+        disable_tools = bool(invocation_kwargs.pop("disable_tools", False)) or direct_chat
         internal_tools = invocation_kwargs.pop("internal_tools", None)
         excluded_tool_names = invocation_kwargs.pop("excluded_tool_names", None)
         include_hand_off = invocation_kwargs.pop("include_hand_off", None)
@@ -2038,7 +1975,7 @@ class MultiAgentWorkflow(
         self,
         state: dict[str, Any] | None,
     ) -> AgentResponse | None:
-        """Return the finalizer's validated response, or nothing.
+        """Return the validated response or the finalizer's typed request failure.
 
         Named for what it does. Its predecessor salvaged assistant-looking
         text out of stream chunks and checkpoint messages -- a path around
@@ -2059,6 +1996,13 @@ class MultiAgentWorkflow(
         response = state.get("response")
         if not response:
             return None
+
+        error_code = getattr(state.get("workflow_error"), "code", None)
+        if (
+            error_code in WORKFLOW_FAILURE_HTTP_STATUS
+            and getattr(response, "error", None) == error_code
+        ):
+            return response
 
         # A response still carrying tool calls is mid-flight, not an answer.
         response_message = getattr(response, "message", None)
@@ -2370,6 +2314,11 @@ class MultiAgentWorkflow(
 
         if response is None:
             yield make_event("error", sequence=0, data={"error": NO_RESPONSE_GENERATED})
+            return
+
+        if getattr(response, "error", None) in WORKFLOW_FAILURE_HTTP_STATUS:
+            # Carry the typed failure to MessageService without publishing answer text.
+            yield make_event("complete", sequence=0, data={"response": response})
             return
 
         metadata = response.metadata if isinstance(response.metadata, dict) else {}

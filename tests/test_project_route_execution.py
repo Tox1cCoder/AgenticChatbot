@@ -47,9 +47,9 @@ def test_project_list_service_runs_outside_event_loop():
 # ----------------------------------------------------------------------
 
 
-def _route_runtime(custom_agents):
+def _route_runtime(custom_agents, *, target="custom_agent:analyst"):
     from app.ai.workflow.inventory import build_routing_inventory
-    from app.ai.workflow.runtime_context import TurnEntryFacts, WorkflowRuntimeContext
+    from app.ai.workflow.runtime_context import WorkflowRuntimeContext
 
     class _Router:
         calls = 0
@@ -58,7 +58,7 @@ def _route_runtime(custom_agents):
             from app.ai.workflow.contracts import RoutingDecision
 
             self.calls += 1
-            return RoutingDecision(agent_id="custom_agent:analyst", confidence=0.7, reason="r")
+            return RoutingDecision(agent_id=target, confidence=0.7, reason="r")
 
     async def _context(_state, _inventory):
         return SimpleNamespace(message="", inventory_version=_inventory.version)
@@ -68,9 +68,6 @@ def _route_runtime(custom_agents):
         routing_service=router,
         inventory=build_routing_inventory(
             base_agent_ids=["chat_agent", "search_agent"], custom_agents=custom_agents
-        ),
-        entry_facts=TurnEntryFacts(
-            has_documents=False, has_active_canvas=False, chat_web_research=True
         ),
     )
     context.build_routing_context = _context
@@ -96,13 +93,13 @@ async def test_a_project_default_agent_keeps_the_turn_on_the_router():
     assert command.goto == "custom_agent"
 
 
-async def test_project_instructions_alone_leave_no_routing_decision_open():
+async def test_project_instructions_are_routed_without_attached_specialists():
     """Instructions are prompt text Chat reads, not a server-side route."""
     from app.ai.workflow.graph_builder import make_route_node
 
-    router, runtime = _route_runtime({})
+    router, runtime = _route_runtime({}, target="chat_agent")
 
     command = await make_route_node()(_project_turn("Project: weekly reports."), runtime)
 
-    assert router.calls == 0
+    assert router.calls == 1
     assert command.goto == "chat_agent"

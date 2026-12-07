@@ -307,6 +307,7 @@ def select_policies(
     # evidence there is that the claim was invented.
     response = outcome.response
     metadata = response.metadata or {}
+    routing_decision = (state or {}).get("routing_decision")
     for present, policy_id in (
         (
             provenance.evidence or _CITATION_PATTERN.search(response.message.content or ""),
@@ -315,7 +316,7 @@ def select_policies(
         (provenance.artifacts or response.tool_artifacts, "artifact_provenance"),
         (provenance.images or metadata.get("images"), "image_delivery"),
         (
-            provenance.web_sources,
+            provenance.web_sources or getattr(routing_decision, "requires_web", False),
             "web_evidence",
         ),
     ):
@@ -416,11 +417,17 @@ def make_validate_output_node(
             logger.warning(
                 "Output validation failed: %s agent=%s (%s)", exc.reason, agent_id, exc.detail
             )
+            requires_web = getattr(state.get("routing_decision"), "requires_web", False)
+            code = (
+                "web_evidence_unavailable"
+                if requires_web and exc.reason == "missing_web_citation"
+                else "response_validation_failed"
+            )
             return Command(
                 update={
                     "execution_phase": "failed",
                     "workflow_error": workflow_error(
-                        "response_validation_failed",
+                        code,
                         retriable=exc.retriable,
                         request_id=request_id,
                         details={"reason": exc.reason, "agent": agent_id},

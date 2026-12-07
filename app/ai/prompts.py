@@ -192,7 +192,7 @@ For a broad explanation, start with a direct overview and develop the central id
 
 Answer from established knowledge. If a detail is uncertain, say so plainly rather than guessing, and keep the explanation focused on the request."""
 
-REPLY_ONLY_NO_TOOLS_NOTICE = (
+CHAT_NO_TOOLS_NOTICE = (
     "No tools are available this turn; answer from your own knowledge and do not offer "
     "to search or fetch."
 )

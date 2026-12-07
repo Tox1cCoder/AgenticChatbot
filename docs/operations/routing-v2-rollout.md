@@ -202,7 +202,7 @@ provider or model id containing a dot cannot break a scrape.
 | Schema rejects | `routing.schema.invalid` vs `routing.schema.ok` | The structured-output contract is being violated outright |
 | Target races | `routing.target_race` | A custom agent was detached between inventory build and execution |
 | Route volume | `routing.completed.{agent}`, `routing.provider.{provider}.{model}`, `routing.inventory.{version}` | Distribution shift after a prompt or inventory change |
-| Who decided | `routing.decided_by.provider` vs `routing.decided_by.policy`; `routing.policy.{reply_only,automatic_chat}.{agent}` | Policy selections make no provider call, so they never appear in latency, attempts, or `routing.completed.*`. A drop in the policy share means more turns carry documents, plans, canvas, custom agents, or attachments, or Chat lost web research |
+| Who decided | `routing.decided_by.provider` | The configured model router decides every new turn. Reply only accepts Chat decisions that require no tools. |
 | Turn failures | `finalization.failed.*` by code | **Any non-zero value is a turn that produced no answer.** The matching `workflow.error.<code>.{retriable,terminal}` says whether a client retry can help |
 | Handoffs | `transition.accepted.<from>.<to>` vs `transition.rejected.*` | `revisited_target` or `over_depth` spikes mean agents are ping-ponging |
 | Workers | `worker.<status>.<agent>`, `worker.evidence_total` | A rising `worker.failed.*` share means dispatched work is not completing; `agent_execution_limit` is broken out under `execution.limit.<agent>.<kind>` |

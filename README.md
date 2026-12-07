@@ -38,8 +38,8 @@ requires its own credentials and configuration.
 
 The sidecar runs as an unprivileged Linux user. Its shell, MCP servers, skills,
 and workspace operate **inside the container**. Its persistent workspace is
-`/home/chatbot/workspace`, and skill uploads install under
-`/home/chatbot/profile/skills`. It does not run commands in the Windows host.
+`~/workspace` inside the container, and skill uploads install under
+`~/profile/skills`. It does not run commands in the Windows host.
 Node.js/npm are included for MCP servers started with `npx`. The demo shares
 the sidecar's launch token through a read-only profile mount; sidecar trust
 checks remain enabled.
@@ -128,7 +128,6 @@ The native Python setup below remains available. Use
 | **Durable conversation compaction** | PostgreSQL-backed compacted memory with sequence cursors, leased Celery jobs, request-budget preflight, and a bounded emergency path. |
 | **Bounded execution** | A per-epoch soft budget reserves one tool-free model call, so a turn that runs long answers from the evidence it has instead of being cut off. The framework's own ceiling sits above it as a last resort and produces a server-owned partial, never a generic execution error. A delegated Planning worker that exhausts its budget reports `partial` to its parent; only the top-level turn pauses for a Continue decision. |
 | **Thinking / reasoning** | First-class support for Gemini 3 thinking levels (`minimal` / `low` / `medium` / `high`) and Gemini 2.5 thinking budgets, surfaced as streaming `reasoning` events. |
-| **Gemini code execution** | Optional native tool for agentic vision + computation across agents (`enable_gemini_code_execution`). |
 | **Observability** | Opt-in LangSmith tracing, centralised exception handler, per-service health endpoints (`/health`, `/health/celery`, `/health/redis`, `/health/qdrant`, `/health/all`), and structured stream events. |
 
 ---
@@ -408,7 +407,6 @@ The API resolves both keys at startup, right after the migrations, and each Cele
 | `ENABLE_THINKING` | `true` | |
 | `THINKING_LEVEL` | `high` | `minimal` / `low` / `medium` / `high` (Gemini 3) |
 | `THINKING_BUDGET` | `-1` | Token budget for Gemini 2.5 (-1 dynamic, 0 off) |
-| `ENABLE_GEMINI_CODE_EXECUTION` | `true` | Native code-execution tool |
 
 ### Model usage analytics
 

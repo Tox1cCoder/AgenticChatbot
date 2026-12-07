@@ -10,7 +10,7 @@ from langchain_openai import ChatOpenAI
 
 from ..core.config import settings
 from ..core.runtime_modeling import ResolvedRuntimeModelConfig, StrictRuntimeResolutionError
-from .gemini_content import ReasoningNormalizedChatGoogleGenerativeAI
+from .gemini_content import GeminiChatModel
 from .reasoning_controls import gemini_reasoning_kwargs, resolve_reasoning_control
 
 logger = logging.getLogger(__name__)
@@ -69,7 +69,7 @@ class ModelFactory:
         logger.info("Creating Gemini model %s with temperature=%s", model, temperature)
         # The same subclass `create_langchain_model` builds: it refuses AFC,
         # which the SDK otherwise enables by default on every LangChain call.
-        return ReasoningNormalizedChatGoogleGenerativeAI(**model_kwargs)
+        return GeminiChatModel(**model_kwargs)
 
     @staticmethod
     def _create_openai_model(
@@ -127,10 +127,9 @@ class ModelFactory:
         if provider == "gemini" and effort:
             runtime_kwargs.update(gemini_reasoning_kwargs(model_id, effort))
             if effort != "none":
-                # Enabling thinking is not the same as being shown it: without
-                # `include_thoughts` the provider reasons and returns no thought
-                # parts at all, so the reasoning channel has nothing to stream.
-                runtime_kwargs.setdefault("include_thoughts", True)
+                # Answering agents can stream summaries. The router only
+                # needs its structured decision.
+                runtime_kwargs.setdefault("include_thoughts", config.agent_key != "router")
                 # `thinking_level` is not a field on ChatGoogleGenerativeAI and
                 # the model config ignores extras, so on its own it configures
                 # nothing. `reasoning_effort` is the supported control and takes

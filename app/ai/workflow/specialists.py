@@ -445,18 +445,6 @@ class SpecialistFactory:
             raise UnavailableSpecialist(f"no specialist definition for {agent_id!r}")
         return definition
 
-    def researches_web(self, agent_id: str, *, conversation_id: Any, user_id: Any) -> bool:
-        """Whether this base specialist gets web research for this caller.
-
-        The same predicate ``_build`` applies, so the entry policy can tell
-        before the turn runs whether the specialist can satisfy a mandatory
-        web requirement, without a second copy of the rule to drift.
-        """
-        definition = self._definitions.get(agent_id)
-        if definition is None:
-            return False
-        return self._web_research_available(definition.model_config_key, conversation_id, user_id)
-
     def _web_research_available(
         self, model_config_key: str, conversation_id: Any, user_id: Any
     ) -> bool:
@@ -700,6 +688,7 @@ class SpecialistFactory:
             tools = worker_scope.filter_tools(tools)
 
         web_research_session = None
+        routing_decision = request.state.get("routing_decision")
         if self._web_research_available(
             definition.model_config_key, request.conversation_id, request.user_id
         ):
@@ -730,7 +719,6 @@ class SpecialistFactory:
                 else (),
             )
             logical_turn_id = _extra_str(request, "turn_id") or request.conversation_id
-            routing_decision = request.state.get("routing_decision")
             requested_mode = getattr(routing_decision, "research_mode", "none")
             session_mode = (
                 requested_mode
@@ -764,6 +752,13 @@ class SpecialistFactory:
                     except Exception:
                         logger.warning("Ignored invalid carried web source")
                 web_research_session.import_sources(parsed_sources)
+
+            if getattr(routing_decision, "requires_web", False):
+                system_prompt += (
+                    "\n\nThis request requires web evidence. Use available web tools for any "
+                    "facts that still need verification. Cite admitted source IDs beside the "
+                    "claims they support and omit any claims that remain unverified."
+                )
 
         if web_research_session is not None and any(
             getattr(tool, "name", None) == CREATE_ANSWER_VISUAL_TOOL_NAME for tool in tools

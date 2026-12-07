@@ -28,7 +28,6 @@ from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
-from app.ai.context_overflow import is_context_overflow_error
 from app.ai.hitl_config import (
     build_tool_interrupt_payload,
     calls_requiring_approval,
@@ -263,9 +262,8 @@ class RuntimeModelMiddleware(AgentMiddleware):
     """Resolve the model for this invocation and own provider recovery.
 
     Resolution happens per invocation because provider, model, and credential
-    are user-scoped. Recovery is deliberately narrow: one context-overflow
-    retry with compacted messages, then at most one configured fallback
-    provider. Nothing here changes the *agent*.
+    are user-scoped. A failed request can use one configured fallback provider.
+    Each provider runs its own request preflight, including context compaction.
     """
 
     def __init__(
@@ -276,7 +274,6 @@ class RuntimeModelMiddleware(AgentMiddleware):
         agent_key: str,
         user_id: str | None,
         model_request: dict[str, Any] | None,
-        compact_messages: Callable[[list[Any]], list[Any]] | None = None,
     ) -> None:
         super().__init__()
         self._resolver = runtime_model_resolver
@@ -284,7 +281,6 @@ class RuntimeModelMiddleware(AgentMiddleware):
         self._agent_key = agent_key
         self._user_id = user_id
         self._model_request = model_request
-        self._compact_messages = compact_messages
         self._runtime_config: ResolvedRuntimeModelConfig | None = None
 
     @property
@@ -307,10 +303,6 @@ class RuntimeModelMiddleware(AgentMiddleware):
         try:
             return await handler(attempt)
         except Exception as exc:
-            if self._compact_messages is not None and is_context_overflow_error(exc):
-                compacted = attempt.override(messages=self._compact_messages(attempt.messages))
-                return await handler(compacted)
-
             fallback = getattr(config, "fallback_config", None)
             if fallback is None or not (getattr(fallback, "api_key", "") or "").strip():
                 raise
@@ -902,37 +894,19 @@ def build_specialist_middleware(
     approval: ToolApprovalMiddleware | None = None,
     worker_tool_scope: WorkerToolScopeMiddleware | None = None,
     preflight: PreflightCallable | None = None,
-    compact_messages: Callable[[list[Any]], list[Any]] | None = None,
     web_research_session: Any = None,
     answer_visibility: AnswerVisibilityMiddleware | None = None,
 ) -> list[AgentMiddleware]:
     """Assemble one specialist's middleware stack.
 
-    Composition order is the contract. First in the list is the outermost
-    layer, so model calls run limits -> provider recovery -> budget -> usage
-    recording -> live tool binding, which puts one usage record around each
-    real provider attempt and offers the tool set as it stands at that moment.
+    Each provider attempt injects evidence, applies the execution budget,
+    binds live tools, and filters them by worker scope before token preflight.
+    Usage and answer visibility then wrap inference using that prepared request.
 
-    ``budget`` sits immediately before ``tool_execution``, and that position is
-    the contract rather than a preference. It must be *before* for tool calls,
-    because ``ToolExecutionMiddleware.awrap_tool_call`` runs ordinary tools
-    itself and never calls the next handler -- an inner budget would never see
-    a tool call at all. It cannot suppress the tool list from here either:
-    ``tool_execution`` is the innermost model-call wrapper and re-offers the
-    live factory's tools, so suppression is the factory's job and the budget
-    only records that synthesis is forced.
-
-    Approval runs after the model and before the tool node dispatches, so a
-    gated call is decided on before its implementation can run.
-
-    ``after_model`` hooks run in reverse list order, so the worker tool scope
-    is appended last in order to run *first* — an unauthorized call is refused
-    before it can be presented to a human for approval.
-
-    ``answer_visibility`` goes after everything, as the innermost model-call
-    wrapper: it judges the tool list after live binding and worker filtering.
-    It has no ``after_model`` hook, so it does not disturb the order above.
-    Without it no attempt is stamped and every live answer delta is withheld.
+    The execution budget goes outside tool execution because ordinary tools run
+    in that wrapper. Worker scope goes after approval in the list because the
+    framework runs ``after_model`` hooks in reverse. This refuses unauthorized
+    calls before the approval gate can ask a human about them.
     """
     runtime_model = RuntimeModelMiddleware(
         runtime_model_resolver=runtime_model_resolver,
@@ -940,7 +914,6 @@ def build_specialist_middleware(
         agent_key=agent_key,
         user_id=user_id,
         model_request=model_request,
-        compact_messages=compact_messages,
     )
 
     stack: list[AgentMiddleware] = [
@@ -951,6 +924,16 @@ def build_specialist_middleware(
 
     if web_research_session is not None:
         stack.append(WebEvidenceMiddleware(session=web_research_session))
+
+    if budget is not None:
+        stack.append(budget)
+    stack.append(tool_execution)
+
+    if approval is not None and _policy_is_active(hitl_policy):
+        stack.append(approval)
+
+    if worker_tool_scope is not None:
+        stack.append(worker_tool_scope)
 
     if preflight is not None:
         stack.append(
@@ -967,16 +950,6 @@ def build_specialist_middleware(
             runtime_config_provider=lambda: runtime_model.runtime_config,
         )
     )
-    if budget is not None:
-        stack.append(budget)
-    stack.append(tool_execution)
-
-    if approval is not None and _policy_is_active(hitl_policy):
-        stack.append(approval)
-
-    if worker_tool_scope is not None:
-        stack.append(worker_tool_scope)
-
     if answer_visibility is not None:
         stack.append(answer_visibility)
 

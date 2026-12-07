@@ -2018,11 +2018,8 @@ class BaseAgent(ABC):
         if hasattr(response, "thinking") and response.thinking:
             thinking = response.thinking
         if not thinking:
-            # Gemini thought blocks are normalized to standard ``reasoning``
-            # blocks so they survive the streaming pipeline, so accept both
-            # shapes here. OpenAI ``reasoning`` blocks are excluded: they are
-            # harvested into ``reasoning_summary`` and must not also
-            # land in ``thinking_summary``.
+            # Gemini messages can carry raw thinking or standardized reasoning.
+            # The OpenAI path records reasoning separately.
             thinking_block_types = {"thinking"}
             if provider != "openai":
                 thinking_block_types.add("reasoning")
