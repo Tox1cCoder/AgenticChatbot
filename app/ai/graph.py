@@ -2384,10 +2384,11 @@ class MultiAgentWorkflow(
         # A web turn previewed drafts at most, and a turn whose answer text was
         # withheld (a tool-capable round that ended with its answer) streamed
         # none: either way the validated answer is published here, whole. A
-        # turn that streamed an answer attempt only flushes what the marker
-        # filters still hold -- never appends the answer a second time, not
-        # even when a retry superseded it (that is reconciled from the saved
-        # response).
+        # turn that streamed an answer attempt in any epoch only flushes what
+        # the marker filters still hold -- never appends the answer after text
+        # already shown, not even when a retry or a later (auto-continued,
+        # possibly web) epoch replaced it: that is reconciled from the saved
+        # response.
         if publishes_answer_at_terminal(ctx):
             rich_items = metadata.get("_rich_item_candidates")
             if isinstance(rich_items, list) and rich_items:

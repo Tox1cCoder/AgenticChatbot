@@ -10,6 +10,7 @@ from app.services.event_streaming.graph_public_projection import (
     GraphPublicStreamProjector,
     StreamProjectionContext,
     flush_answer_text,
+    publishes_answer_at_terminal,
 )
 
 
@@ -218,7 +219,7 @@ def test_worker_text_stays_out_of_the_parent_answer() -> None:
     assert [item.type for item in public] == ["subagent_message_delta"]
 
 
-def test_a_retry_after_public_text_is_withheld_and_marked_for_reconciliation() -> None:
+def test_a_retry_after_public_text_is_withheld_and_left_to_reconciliation() -> None:
     """A fallback attempt may say something different; it never appends."""
     context = StreamProjectionContext()
     public = _public(
@@ -227,7 +228,7 @@ def test_a_retry_after_public_text_is_withheld_and_marked_for_reconciliation() -
     )
 
     assert [item.data["text"] for item in public] == ["Partial from the first"]
-    assert context.answer_superseded is True
+    assert publishes_answer_at_terminal(context) is False
 
 
 def test_a_retry_before_any_public_text_streams_normally() -> None:
@@ -237,7 +238,7 @@ def test_a_retry_before_any_public_text_streams_normally() -> None:
     )
 
     assert [item.data["text"] for item in public] == ["Final"]
-    assert context.answer_superseded is False
+    assert context.live_attempt_id == "a2"
 
 
 def test_withheld_text_never_reaches_the_marker_filters() -> None:
@@ -511,3 +512,98 @@ async def test_an_incomplete_stream_discards_provisional_text():
 
     assert _answer_text(public) == ["Partial"]
     assert public[-1].type == "error"
+
+
+# ----------------------------------------------------------------------
+# an auto-continued turn: a new execution epoch is not a retry
+# ----------------------------------------------------------------------
+
+
+def _epoch(epoch: int, sequence: int = 1):
+    """The root ``values`` snapshot the continuation node leaves behind."""
+    return make_event(
+        "state_snapshot",
+        sequence=sequence,
+        data={"kind": "values", "values": {"execution_epoch": epoch}, "new_messages": []},
+    )
+
+
+def _web_round(sequence: int):
+    return [
+        make_event(
+            "tool_call_available",
+            sequence=sequence,
+            tool_call_id="w-1",
+            tool_name="web_search",
+            data={"args": {"query": "q"}},
+        ),
+        make_event(
+            "tool_execution_end",
+            sequence=sequence + 1,
+            tool_call_id="w-1",
+            tool_name="web_search",
+            data={"output": {"results": 1}},
+        ),
+    ]
+
+
+def test_a_new_epochs_answer_streams_after_the_last_epochs() -> None:
+    """Without this the first epoch's partial was all the user saw for the second."""
+    public = _public(
+        [
+            _epoch(0),
+            _delta("Partial so far.", "answer", "e0"),
+            _epoch(1, 2),
+            _delta("The continued answer.", "answer", "e1", 3),
+        ]
+    )
+
+    assert [item.data["text"] for item in public if item.type == "message_delta"] == [
+        "Partial so far.",
+        "The continued answer.",
+    ]
+
+
+def test_a_retry_inside_one_epoch_is_still_withheld() -> None:
+    """A snapshot that repeats the epoch is not a rollover."""
+    public = _public(
+        [
+            _epoch(1),
+            _delta("First attempt", "answer", "a1"),
+            _epoch(1, 2),
+            _delta("Retry", "answer", "a2", 3),
+        ]
+    )
+
+    assert [item.data["text"] for item in public if item.type == "message_delta"] == [
+        "First attempt"
+    ]
+
+
+async def test_a_web_epoch_after_live_text_is_reconciled_not_appended():
+    """The validated answer would otherwise follow the partial the user already saw."""
+    public = await _finish(
+        [
+            _delta("Partial so far.", "answer", "e0"),
+            _epoch(1, 2),
+            *_web_round(3),
+            _delta("Grounded draft", "draft", "e1", 5),
+        ],
+        _finalized_state("The grounded answer."),
+    )
+
+    assert _answer_text(public) == ["Partial so far."]
+    assert public[-1].data["response"].message.content == "The grounded answer."
+
+
+async def test_a_withheld_epoch_after_live_text_is_reconciled_not_appended():
+    public = await _finish(
+        [
+            _delta("Partial so far.", "answer", "e0"),
+            _epoch(1, 2),
+            _delta("Tool-capable round", "private", "e1", 3),
+        ],
+        _finalized_state("The final answer."),
+    )
+
+    assert _answer_text(public) == ["Partial so far."]

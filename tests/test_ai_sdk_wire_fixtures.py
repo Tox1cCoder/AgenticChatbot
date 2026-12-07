@@ -879,3 +879,70 @@ async def test_an_interrupted_answer_ends_once_under_one_message_id(
         assert message_ids == {"m-1"}
         assert _visible_text(wire) == visible
     assert payloads(proxied) == payloads(direct)
+
+
+def _auto_continue_source(saved: dict[str, Any]):
+    """An auto-continued turn as the real projector publishes it.
+
+    The second epoch's answer is a new attempt; before the fix it was taken for
+    a retry of the first epoch's and withheld, so the first epoch's partial was
+    all the client showed until the turn ended.
+    """
+    from app.services.event_streaming.events import ANSWER_ATTEMPT_KEY, ANSWER_VISIBILITY_KEY
+    from app.services.event_streaming.graph_public_projection import (
+        GraphPublicStreamProjector,
+        StreamProjectionContext,
+    )
+
+    def epoch(number: int):
+        return make_event(
+            "state_snapshot",
+            sequence=0,
+            data={"kind": "values", "values": {"execution_epoch": number}, "new_messages": []},
+        )
+
+    def answer(text: str, attempt: str):
+        return make_event(
+            "message_delta",
+            sequence=0,
+            run_id=attempt,
+            data={"text": text},
+            metadata={ANSWER_VISIBILITY_KEY: "answer", ANSWER_ATTEMPT_KEY: attempt},
+        )
+
+    upstream = [
+        epoch(0),
+        answer("Partial so far. ", "epoch-0"),
+        epoch(1),
+        answer("The continued answer.", "epoch-1"),
+    ]
+
+    async def source():
+        projector = GraphPublicStreamProjector()
+        ctx = StreamProjectionContext()
+        yield make_event("run_start", sequence=0, data={"generation_id": "g-1", "version": 1})
+        for event in upstream:
+            for public in projector.map_event(event, ctx):
+                yield public
+        yield make_event("complete", sequence=99, data={"message": saved})
+
+    return source
+
+
+@pytest.mark.asyncio
+async def test_an_auto_continued_epoch_streams_and_is_reconciled(monkeypatch):
+    saved = {"id": "m-1", "content": "The continued answer."}
+    shown = "Partial so far. The continued answer."
+
+    direct = await direct_wire(_auto_continue_source(saved))
+    proxied = await proxy_wire(direct, monkeypatch)
+    record_fixture("auto-continue-rollover-direct", direct, sdk_text=shown)
+    record_fixture("auto-continue-rollover-proxied", proxied, sdk_text=shown)
+
+    for wire in (direct, proxied):
+        assert_standard_frames_are_strict(wire)
+        frames = payloads(wire)
+        assert "".join(p["delta"] for p in frames if p["type"] == "text-delta") == shown
+        assert _visible_text(wire) == saved["content"]
+        assert types(wire).count("finish") == 1
+    assert payloads(proxied) == payloads(direct)

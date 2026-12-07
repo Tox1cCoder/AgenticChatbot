@@ -69,13 +69,17 @@ class StreamProjectionContext:
     preview_started: bool = False
     preview_attempt_id: str | None = None
     # Answer visibility (see ``ANSWER_VISIBILITY_KEY``). ``live_attempt_id`` is
-    # the one attempt whose text went out as ``message_delta``; any other
-    # attempt after it is a retry or fallback and is withheld, which sets
-    # ``answer_superseded`` so the saved response can reconcile the display.
-    # ``answer_withheld`` records that some text was held back, so the terminal
-    # path knows the validated answer still has to be published.
+    # the one attempt of the current execution epoch whose text went out as
+    # ``message_delta``; any other attempt after it in that epoch is a retry or
+    # fallback and is withheld, and the saved response reconciles the display.
+    # A new epoch (an auto-continued turn) is not a retry, so it clears the
+    # attempt and its answer may stream. ``answer_streamed`` records that some
+    # answer text went out live in any epoch, and ``answer_withheld`` that some
+    # was held back: together they tell the terminal path whether the validated
+    # answer still has to be published, or would land after text already shown.
+    execution_epoch: int = 0
     live_attempt_id: str | None = None
-    answer_superseded: bool = False
+    answer_streamed: bool = False
     answer_withheld: bool = False
     # Applies the server's citation rule to answer text as it arrives, using
     # the same helper the renderer uses on the finished answer. The stream
@@ -130,11 +134,23 @@ def _admit_answer_text(
         return None
     if ctx.live_attempt_id is None:
         ctx.live_attempt_id = attempt_id
+        ctx.answer_streamed = True
     elif ctx.live_attempt_id != attempt_id:
-        ctx.answer_superseded = True
         ctx.answer_withheld = True
         return None
     return "answer"
+
+
+def _enter_execution_epoch(epoch: Any, ctx: StreamProjectionContext) -> None:
+    """Open answer streaming for a new execution epoch.
+
+    An auto-continued turn rolls into its next epoch inside the same stream.
+    That epoch's answer is the turn going on, not a retry of the last epoch's,
+    so it gets its own live attempt instead of being withheld behind it.
+    """
+    if isinstance(epoch, int) and epoch != ctx.execution_epoch:
+        ctx.execution_epoch = epoch
+        ctx.live_attempt_id = None
 
 
 def _publish_answer_text(
@@ -168,11 +184,14 @@ def publishes_answer_at_terminal(ctx: StreamProjectionContext) -> bool:
     """Whether the validated answer has to be published whole when the turn ends.
 
     True for a web turn, whose live text was a draft at most, and for a turn
-    whose answer text was withheld with nothing streamed in its place. A turn
-    that streamed an answer attempt keeps it; a superseded one is reconciled
-    from the saved response instead of being appended to.
+    whose answer text was withheld -- as long as no answer text streamed live
+    in any epoch. A turn that streamed an answer keeps it; when a retry or a
+    later epoch replaced it, the saved response reconciles the display instead
+    of being appended after text the user already saw.
     """
-    return ctx.requires_web or (ctx.answer_withheld and ctx.live_attempt_id is None)
+    if ctx.answer_streamed:
+        return False
+    return ctx.requires_web or ctx.answer_withheld
 
 
 def flush_answer_text(ctx: StreamProjectionContext):
@@ -425,6 +444,7 @@ class GraphPublicStreamProjector:
             decision = values.get("routing_decision")
             if bool(getattr(decision, "requires_web", False)):
                 ctx.requires_web = True
+            _enter_execution_epoch(values.get("execution_epoch"), ctx)
 
         if isinstance(active_agent_id, str) and active_agent_id != ctx.last_emitted_agent:
             cause = self._selection_cause(ctx)
