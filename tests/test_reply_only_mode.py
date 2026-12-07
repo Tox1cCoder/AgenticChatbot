@@ -403,3 +403,51 @@ async def test_automatic_chat_still_offers_its_tools():
     await factory.invoke(_request())
 
     assert [tool.name for tool in model.bound_tools] == ["lookup"]
+
+
+# ----------------------------------------------------------------------
+# the Chat prompt for a turn with no tools
+# ----------------------------------------------------------------------
+
+_TOOL_ADVERTISING = (
+    "web_search",
+    "web_open",
+    "tool_search",
+    "Call tools proactively",
+    "TOOLS AND ENVIRONMENT",
+)
+
+
+async def _chat_prompt_for(state: dict) -> str:
+    from app.ai.agents.chat_agent import ChatAgent, build_chat_specialist_definition
+
+    request = await _request_workflow()._specialist_request_for("chat_agent", state)
+    definition = build_chat_specialist_definition(ChatAgent())
+    return await definition.system_prompt_factory(request)
+
+
+@pytest.mark.asyncio
+async def test_a_reply_only_chat_prompt_advertises_no_tools_and_says_so():
+    """An unbound tool the prompt names is a search the model promises and cannot run."""
+    prompt = await _chat_prompt_for(
+        {
+            "active_agent_id": "chat_agent",
+            "messages": [HumanMessage(content="hi")],
+            "response_mode": "answer_only",
+        }
+    )
+
+    assert "No tools are available this turn" in prompt
+    for line in _TOOL_ADVERTISING:
+        assert line not in prompt
+
+
+@pytest.mark.asyncio
+async def test_an_automatic_chat_prompt_still_advertises_its_tools():
+    prompt = await _chat_prompt_for(
+        {"active_agent_id": "chat_agent", "messages": [HumanMessage(content="hi")]}
+    )
+
+    assert "No tools are available this turn" not in prompt
+    for line in _TOOL_ADVERTISING:
+        assert line in prompt

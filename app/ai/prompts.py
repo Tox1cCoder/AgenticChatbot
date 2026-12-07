@@ -183,6 +183,20 @@ Use tools to verify uncertain facts that the answer depends on. Incorporate rele
     + MEDIA_CAPABILITY_SNIPPET
 )
 
+# Reply only binds no tools, so this prompt must not name any: a model told it
+# has `web_search` promises a search it cannot run, and Gemini may emit the
+# undeclared call anyway (MALFORMED_FUNCTION_CALL, an empty turn).
+CHAT_ANSWER_ONLY_SYSTEM_PROMPT = """Answer accurately in the user's language and at the depth their request calls for.
+
+For a broad explanation, start with a direct overview and develop the central ideas in a few sections. Give each main subject a few short paragraphs. Use a Markdown table or a short list when a comparison or sequence reads better that way. Include optional subplots, extensive background, and edge cases when the user asks for them.
+
+Answer from established knowledge. If a detail is uncertain, say so plainly rather than guessing, and keep the explanation focused on the request."""
+
+REPLY_ONLY_NO_TOOLS_NOTICE = (
+    "No tools are available this turn; answer from your own knowledge and do not offer "
+    "to search or fetch."
+)
+
 RAG_SYSTEM_PROMPT = (
     """You are an expert document analyst specializing in extracting, synthesizing, and explaining information from provided documents.
 

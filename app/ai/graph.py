@@ -64,6 +64,7 @@ from .image_generation import (
     use_media_delivery_service,
 )
 from .model_factory import ModelFactory
+from .prompts import REPLY_ONLY_NO_TOOLS_NOTICE
 from .research_budget import reset_research_budget
 from .schemas import (
     AgentMessage,
@@ -1674,9 +1675,11 @@ class MultiAgentWorkflow(
         }
         # Reply only is Chat with no tools: the empty list is what makes its
         # one model call an answer-only round that streams from its first token.
-        disable_tools = bool(invocation_kwargs.pop("disable_tools", False)) or (
-            node_name == REPLY_ONLY_AGENT_ID and is_reply_only(state)
-        )
+        # Its prompt must say so too, or it names tools that are not bound.
+        reply_only = node_name == REPLY_ONLY_AGENT_ID and is_reply_only(state)
+        if reply_only:
+            invocation_kwargs["no_tools_notice"] = REPLY_ONLY_NO_TOOLS_NOTICE
+        disable_tools = bool(invocation_kwargs.pop("disable_tools", False)) or reply_only
         internal_tools = invocation_kwargs.pop("internal_tools", None)
         excluded_tool_names = invocation_kwargs.pop("excluded_tool_names", None)
         include_hand_off = invocation_kwargs.pop("include_hand_off", None)

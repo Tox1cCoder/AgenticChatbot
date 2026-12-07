@@ -2202,6 +2202,37 @@ class BaseAgent(ABC):
         has_tool_context: bool,
         **_: Any,
     ) -> str:
+        no_tools_notice = _.get("no_tools_notice")
+        if no_tools_notice:
+            system_prompt = self._build_no_tools_prompt(
+                str(no_tools_notice), _.get("rich_response_inventory")
+            )
+        else:
+            system_prompt = self._build_tool_capable_prompt(has_tool_context, **_)
+
+        if persona:
+            system_prompt = f"Custom Persona:\n{persona.strip()}\n\n---\n{system_prompt}"
+
+        return system_prompt
+
+    def _get_no_tools_system_prompt(self) -> str:
+        """The base prompt for a turn that binds no tools; an agent whose base
+        prompt names tools overrides this."""
+        return self._get_base_system_prompt()
+
+    def _build_no_tools_prompt(self, notice: str, rich_response_inventory: Any) -> str:
+        """Every block that advertises a tool, a skill, memory or a hand-off is
+        left out: none of them is bound, and naming one invites a call."""
+        system_prompt = (
+            f"{self._get_no_tools_system_prompt()}{MARKDOWN_CURRENCY_GUIDANCE}"
+            f"{build_runtime_time_context_block()}"
+            f"\n\nNO TOOLS THIS TURN:\n{notice.strip()}"
+        )
+        if rich_response_inventory:
+            system_prompt = f"{system_prompt}\n\n{str(rich_response_inventory).strip()}"
+        return system_prompt
+
+    def _build_tool_capable_prompt(self, has_tool_context: bool, **_: Any) -> str:
         system_prompt = f"{self._get_base_system_prompt()}{MARKDOWN_CURRENCY_GUIDANCE}"
 
         user_id = _.get("user_id")
@@ -2252,9 +2283,6 @@ class BaseAgent(ABC):
 
         if has_tool_context:
             system_prompt = f"{system_prompt}\n\n{TOOL_CONTEXT_SUFFIX}"
-
-        if persona:
-            system_prompt = f"Custom Persona:\n{persona.strip()}\n\n---\n{system_prompt}"
 
         return system_prompt
 

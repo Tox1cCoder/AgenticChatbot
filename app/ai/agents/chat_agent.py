@@ -1,7 +1,7 @@
 from typing import TYPE_CHECKING
 
 from ...interfaces.runtime_model_resolver_interface import IRuntimeModelResolver
-from ..prompts import CHAT_SYSTEM_PROMPT
+from ..prompts import CHAT_ANSWER_ONLY_SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT
 from ..schemas import AgentType
 from .base_agent import BaseAgent, has_tool_context
 
@@ -32,6 +32,9 @@ class ChatAgent(BaseAgent):
 
     def _get_base_system_prompt(self) -> str:
         return CHAT_SYSTEM_PROMPT
+
+    def _get_no_tools_system_prompt(self) -> str:
+        return CHAT_ANSWER_ONLY_SYSTEM_PROMPT
 
 
 def build_chat_specialist_definition(agent: "ChatAgent") -> "SpecialistDefinition":
