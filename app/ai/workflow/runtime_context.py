@@ -13,6 +13,7 @@ from typing import Any
 from app.ai.utils import coerce_response_text
 from app.ai.workflow.inventory import RoutingInventory, build_routing_inventory
 from app.ai.workflow.routing import RoutingContextRequest
+from app.ai.workflow.state import REPLY_ONLY, is_reply_only
 
 __all__ = ["WorkflowRuntimeContext", "build_runtime_inventory"]
 
@@ -91,6 +92,7 @@ class WorkflowRuntimeContext:
                 active_canvas=active_canvas,
                 planning=planning,
                 attachment_count=len(attachments) if isinstance(attachments, list) else 0,
+                response_mode=REPLY_ONLY if is_reply_only(state) else "auto",
                 locale=self.locale,
                 runtime_time=self.runtime_time,
             )

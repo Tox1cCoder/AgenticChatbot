@@ -237,6 +237,41 @@ async def test_reply_only_conflicts_when_the_model_requires_tools_or_a_specialis
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["answer_only", "auto"])
+async def test_the_router_is_told_which_response_mode_the_user_chose(mode):
+    """Reply only refuses on the router's decision, so the router has to know
+    the turn is Reply only. Otherwise its "if uncertain, keep tools" default
+    becomes a conflict for a request Chat could answer."""
+    from app.ai.workflow.routing import RoutingContextBuilder
+    from app.ai.workflow.runtime_context import WorkflowRuntimeContext
+    from app.core.config import settings
+
+    runtime = WorkflowRuntimeContext(
+        routing_service=None,
+        inventory=_inventory(),
+        routing_context_builder=RoutingContextBuilder(
+            history_provider=None, document_repository=None, settings=settings
+        ),
+    )
+
+    context = await runtime.build_routing_context(
+        _state("Explain this error message.", response_mode=mode), runtime.inventory
+    )
+
+    assert context.response_mode == mode
+    assert f'"response_mode":"{mode}"' in context.serialized_json.replace(" ", "")
+
+
+def test_the_router_prompt_scopes_its_tool_default_to_automatic():
+    from app.ai.workflow.routing import ROUTER_SYSTEM_PROMPT
+
+    prompt = " ".join(ROUTER_SYSTEM_PROMPT.split())
+
+    assert "`response_mode` is `answer_only`" in prompt
+    assert "If uncertain in `answer_only`, choose chat_agent with `requires_tools=false`" in prompt
+
+
+@pytest.mark.asyncio
 async def test_reply_only_still_requires_a_wired_runtime():
     command = await make_route_node()(
         _state(response_mode="answer_only"),
