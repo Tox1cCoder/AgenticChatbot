@@ -24,7 +24,10 @@ from app.ai.workflow.execution_budget import (
     ExecutionBudgetAccountant,
     ExecutionBudgetLimits,
 )
-from app.ai.workflow.execution_budget_middleware import SoftExecutionBudgetMiddleware
+from app.ai.workflow.execution_budget_middleware import (
+    _REFUSAL_TEXT,
+    SoftExecutionBudgetMiddleware,
+)
 
 
 def _accountant(**overrides) -> ExecutionBudgetAccountant:
@@ -328,6 +331,28 @@ async def test_a_call_within_budget_is_told_nothing():
     await middleware.awrap_model_call(_model_request(), handler)
 
     assert seen[0] == []
+
+
+async def test_a_refusal_carried_from_an_earlier_epoch_does_not_instruct_this_one():
+    """Continuation carries complete tool rounds, refusals included, into the
+    next epoch. That stale refusal answered a call this epoch never made."""
+    carried = [
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "old-call", "name": "web_search", "args": {}}],
+        ),
+        ToolMessage(content=_REFUSAL_TEXT, tool_call_id="old-call", name="web_search"),
+    ]
+    middleware = _middleware(_accountant(soft_model_calls=1))
+    seen: list = []
+
+    async def handler(request):
+        seen.append([str(getattr(m, "content", m)) for m in request.messages])
+        return await _answered(request)
+
+    await middleware.awrap_model_call(_ModelRequest(messages=carried), handler)
+
+    assert FORCED_SYNTHESIS_INSTRUCTION in seen[0]
 
 
 async def test_a_refused_tool_already_carries_the_instruction():

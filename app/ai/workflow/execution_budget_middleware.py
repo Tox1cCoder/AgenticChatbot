@@ -53,6 +53,10 @@ class SoftExecutionBudgetMiddleware(AgentMiddleware):
     def __init__(self, *, accountant: ExecutionBudgetAccountant) -> None:
         super().__init__()
         self._accountant = accountant
+        # One instance serves one specialist invocation, which is one epoch.
+        # Continuation carries earlier epochs' refusals into the transcript,
+        # so only a refusal made here says "stop gathering" for this epoch.
+        self._refused_in_this_epoch = False
 
     @property
     def accountant(self) -> ExecutionBudgetAccountant:
@@ -74,6 +78,7 @@ class SoftExecutionBudgetMiddleware(AgentMiddleware):
             self._accountant.state.tool_calls,
             self._accountant.state.execution_epoch,
         )
+        self._refused_in_this_epoch = True
         return ToolMessage(
             content=_REFUSAL_TEXT,
             tool_call_id=str(call.get("id") or ""),
@@ -83,10 +88,7 @@ class SoftExecutionBudgetMiddleware(AgentMiddleware):
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         decision = self._accountant.note_model_call()
-        if decision.tools_suppressed and not any(
-            isinstance(message, ToolMessage) and message.content == _REFUSAL_TEXT
-            for message in request.messages
-        ):
+        if decision.tools_suppressed and not self._refused_in_this_epoch:
             # The override belongs to this attempt. A fallback receives the
             # original request and needs its own synthesis instruction.
             request = request.override(
