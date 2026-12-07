@@ -998,6 +998,7 @@ class SpecialistFactory:
                 web_sources=web_sources,
                 rich_items=admitted_items,
                 private_messages=tuple(produced),
+                web_research_available=web_research_session is not None,
             ),
         )
 

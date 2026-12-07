@@ -316,7 +316,11 @@ def select_policies(
         (provenance.artifacts or response.tool_artifacts, "artifact_provenance"),
         (provenance.images or metadata.get("images"), "image_delivery"),
         (
-            provenance.web_sources or getattr(routing_decision, "requires_web", False),
+            provenance.web_sources
+            or (
+                provenance.web_research_available
+                and getattr(routing_decision, "requires_web", False)
+            ),
             "web_evidence",
         ),
     ):

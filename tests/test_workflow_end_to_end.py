@@ -1249,7 +1249,11 @@ async def test_execute_request_stream_uses_the_router_for_plain_chat():
 @pytest.mark.parametrize("entry", ["execute_request", "execute_request_stream"])
 async def test_a_web_required_turn_enters_chat_through_both_entry_points(entry):
     router = ScriptedRoutingService("chat_agent", requires_web=True)
-    workflow, scripted = _production_workflow(router)
+    # Chat with web research enabled, whose answer admitted no source.
+    workflow, scripted = _production_workflow(
+        router,
+        outcomes={"chat_agent": [_answer("chat_agent", "hi", web_research_available=True)]},
+    )
     request = _request("Giá vàng hôm nay là bao nhiêu?")
 
     if entry == "execute_request":
@@ -1268,6 +1272,26 @@ async def test_a_web_required_turn_enters_chat_through_both_entry_points(entry):
         True,
         "quick",
     )
+
+
+@pytest.mark.parametrize("entry", ["execute_request", "execute_request_stream"])
+async def test_a_web_required_turn_without_research_still_answers(entry):
+    """RAG, custom agents and Chat with research disabled cannot gather web
+    evidence, so the router's requires_web cannot fail their answer."""
+    router = ScriptedRoutingService("chat_agent", requires_web=True)
+    workflow, _scripted = _production_workflow(
+        router, outcomes={"chat_agent": [_answer("chat_agent", "knowledge answer")]}
+    )
+    request = _request("Giá vàng hôm nay là bao nhiêu?")
+
+    if entry == "execute_request":
+        response = await workflow.execute_request(request)
+    else:
+        events = await _stream(workflow, request)
+        response = next(event.data["response"] for event in events if event.type == "complete")
+
+    assert response.error is None
+    assert response.message.content == "knowledge answer"
 
 
 def _canvas_snapshot():

@@ -171,6 +171,9 @@ class OutcomeProvenance(BaseModel):
     web_sources: tuple[dict[str, JsonValue], ...] = ()
     rich_items: tuple[dict[str, JsonValue], ...] = ()
     private_messages: tuple[AnyMessage, ...] = ()
+    #: The answering specialist had a web research session, so a route that
+    #: requires web evidence can hold this answer to it.
+    web_research_available: bool = False
 
 
 class ResponseOutcome(BaseModel):
