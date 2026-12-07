@@ -3251,6 +3251,24 @@ def _retire_continuation(continuation_id: Any) -> None:
     st.session_state.generation_snapshot = snapshot
 
 
+_DEFERRED_TOAST_KEY = "_deferred_toast"
+
+
+def _defer_toast(text: str, *, icon: str) -> None:
+    """Show a toast on the next script run.
+
+    A toast raised just before ``st.rerun()`` belongs to the run being thrown
+    away, so a branch that must rerun hands its toast to the next one.
+    """
+    st.session_state[_DEFERRED_TOAST_KEY] = {"text": text, "icon": icon}
+
+
+def _show_deferred_toast() -> None:
+    pending = st.session_state.pop(_DEFERRED_TOAST_KEY, None)
+    if isinstance(pending, dict) and pending.get("text"):
+        st.toast(pending["text"], icon=pending.get("icon"))
+
+
 def _render_continue_control(conversation_id: str) -> None:
     """Offer Continue when, and only when, the snapshot says the turn is paused.
 
@@ -12012,10 +12030,13 @@ def render_chat_view():
                         st.rerun()
                     elif event_type != "error" and not interrupt_data:
                         # The stream ended with no outcome. Whatever was shown
-                        # is provisional; history holds what was saved.
+                        # is provisional; history holds what was saved. History
+                        # was drawn earlier in this run, so only a rerun shows
+                        # the reloaded page instead of a blank bubble.
                         stream_renderer.discard()
                         load_messages_page(1)
-                        st.toast("Failed to send message", icon=":material/cancel:")
+                        _defer_toast("Failed to send message", icon=":material/cancel:")
+                        st.rerun()
 
 
 def render_manage_modal():
@@ -13789,6 +13810,7 @@ def main():
         render_login_page()
         return
 
+    _show_deferred_toast()
     usage_enabled = get_usage_capability_enabled()
     st.session_state.usage_capability_enabled = usage_enabled
 
