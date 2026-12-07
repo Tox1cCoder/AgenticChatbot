@@ -27,6 +27,17 @@ The specialist subgraphs use LangChain `create_agent` middleware and the parent 
 - [x] Run the full offline suite against the upgraded framework and frozen AnyIO and Pydantic versions. It passed 7,442 cases, skipped 455, and deselected the 11 opt-in live cases. A subsequent 108-case regression run passed after the private router stopped asking for Gemini thought summaries. The isolated runtime reused the development environment's other packages. The Windows pip check separately resolved the complete frozen requirements.
 - [x] Run the opt-in tests using the configured Gemini key. All 11 cases passed on the pre-upgrade runtime. The upgraded run passed eight cases and returned three routing timeouts. All three passed when rerun after the private router stopped requesting thought summaries. The reruns covered English Automatic streaming, Japanese Reply only streaming, and Vietnamese current-fact routing.
 
+## Review follow-up
+
+A whole-branch review of `ae166d29` found three regressions, now fixed with tests that failed first:
+
+- A `requires_web` route held every answering agent to web citations. RAG, custom agents, Planning without a searching worker, and Chat with research disabled failed with `web_evidence_unavailable`. The policy now applies only when the answering specialist had a web research session (`OutcomeProvenance.web_research_available`).
+- Reply only refuses on the router's tool or agent choice, but the router never saw the response mode. The routing context now carries `response_mode`, and in `answer_only` the router prefers Chat without tools when it is uncertain.
+- A budget refusal carried from an earlier epoch suppressed the forced-synthesis instruction in the next one. Refusals are now tracked per invocation.
+- `CustomAgent` read its spec before assigning it when no default Gemini key existed.
+
+Deferred: `web_evidence_unavailable` ends the turn without an assistant message after tools may have run. A retry repeats side effects, as any validation failure already did before this change.
+
 ## Release verification
 
 - Measure p50 and p95 first public activity and first answer against the base revision using the same provider, models, and multilingual prompts via both HTTP origins. The release check requires a faster first answer for direct chat and acceptable grounding, tool, and specialist outcomes on the reviewed scenario set. The verifier needs a designated server URL, bearer token, and conversation ID for each origin.
