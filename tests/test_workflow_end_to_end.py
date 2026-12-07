@@ -1443,3 +1443,63 @@ async def test_the_canvas_snapshot_still_reads_none_when_the_lookup_cannot_answe
     workflow.history_provider = history
 
     assert await workflow._get_active_canvas_snapshot("conversation-1", "user-1") is None
+
+
+def _real_history_provider(message_repository):
+    from app.ai.history import ConversationHistoryProvider
+
+    return ConversationHistoryProvider(
+        message_repository=message_repository,
+        summary_repository=SimpleNamespace(get_owned_valid_memory=lambda *_args: None),
+        settings=SimpleNamespace(memory_cache_max_conversations=8, memory_cache_ttl_seconds=60),
+    )
+
+
+class _CanvasStoreDown:
+    """The message repository's canvas reads, failing the way a database does."""
+
+    def get_canvas_artifact_candidates(self, _conversation_id):
+        raise OSError("canvas store down")
+
+    def get_latest_assistant_by_conversation(self, _conversation_id):
+        raise OSError("canvas store down")
+
+
+@pytest.mark.parametrize("entry", ["execute_request", "execute_request_stream"])
+async def test_a_failed_canvas_read_in_the_real_provider_keeps_the_turn_on_the_router(entry):
+    """The provider used to swallow the error and answer "no canvas", so a
+    canvas conversation went past the router whenever its store was down."""
+    from uuid import uuid4
+
+    routing = ScriptedRoutingService("chat_agent")
+    workflow, scripted = _production_workflow(routing)
+    workflow.history_provider = _real_history_provider(_CanvasStoreDown())
+    request = _request(conversation_id=str(uuid4()), user_id=str(uuid4()))
+
+    if entry == "execute_request":
+        await workflow.execute_request(request)
+    else:
+        await _stream(workflow, request)
+
+    assert routing.calls == 1
+    assert scripted.visited == ["chat_agent"]
+
+
+async def test_the_real_provider_still_reads_no_canvas_as_known():
+    """The control: an empty store is an answer, so the policy may enter Chat."""
+    from uuid import uuid4
+
+    repository = SimpleNamespace(
+        get_canvas_artifact_candidates=lambda _conversation_id: [],
+        get_latest_assistant_by_conversation=lambda _conversation_id: None,
+    )
+    workflow, _ = _production_workflow(RouterMustNotRun())
+    workflow.history_provider = _real_history_provider(repository)
+    state = workflow._build_initial_state_from_request(
+        _request(conversation_id=str(uuid4()), user_id=str(uuid4()))
+    )
+
+    context = await workflow._prepare_turn_runtime_context(state)
+
+    assert context.entry_facts is not None
+    assert context.entry_facts.has_active_canvas is False
