@@ -227,7 +227,7 @@ class SpyUsageRecorder:
     def __init__(self):
         self.attempts: list[tuple[str, str, str]] = []
 
-    async def record_one_async_attempt(self, *, call, provider, model, operation):
+    async def record_one_async_attempt(self, *, call, provider, model, operation, **_kwargs):
         try:
             result = await call()
         except BaseException:

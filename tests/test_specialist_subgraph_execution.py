@@ -405,7 +405,7 @@ async def test_usage_is_recorded_for_every_model_turn_in_the_loop():
     recorded: list[tuple[str, str]] = []
 
     class Recorder:
-        async def record_one_async_attempt(self, *, call, provider, model, operation):
+        async def record_one_async_attempt(self, *, call, provider, model, operation, **_kwargs):
             recorded.append((provider, model))
             return await call()
 
@@ -570,7 +570,7 @@ async def test_a_provider_error_falls_back_and_records_each_attempt():
     recorded: list[tuple[str, str, str]] = []
 
     class Recorder:
-        async def record_one_async_attempt(self, *, call, provider, model, operation):
+        async def record_one_async_attempt(self, *, call, provider, model, operation, **_kwargs):
             try:
                 result = await call()
             except Exception:

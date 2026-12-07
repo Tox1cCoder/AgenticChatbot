@@ -374,6 +374,7 @@ class UsageRecordingMiddleware(AgentMiddleware):
             return await handler(request)
 
         from app.usage import begin_usage_operation, bind_usage_context, current_usage_context
+        from app.usage.normalizers import normalize_provider_usage
 
         config = self._runtime_config_provider()
         provider = getattr(config, "provider", "unknown")
@@ -382,11 +383,40 @@ class UsageRecordingMiddleware(AgentMiddleware):
         async def _call() -> Any:
             return await handler(request)
 
+        def _provider_usage(response: Any, usage: Any) -> Any:
+            # The handler answers with the framework's ``ModelResponse``, which
+            # wraps the provider's message; its usage is on that message.
+            if getattr(usage, "source", None) != "unavailable":
+                return usage
+            message = _attempt_message(response)
+            if message is None:
+                return usage
+            return normalize_provider_usage(provider=provider, payload=message)
+
         context = current_usage_context().child(agent_id=self._agent_id)
         with bind_usage_context(context), begin_usage_operation() as operation:
             return await self._usage_recorder.record_one_async_attempt(
-                call=_call, provider=provider, model=model, operation=operation
+                call=_call,
+                provider=provider,
+                model=model,
+                operation=operation,
+                usage_transform=_provider_usage,
             )
+
+
+def _attempt_message(response: Any) -> AIMessage | None:
+    """The provider's message inside a model-call result, whichever shape it has.
+
+    ``wrap_model_call`` handlers return an ``AIMessage``, a ``ModelResponse``
+    (``result``), or an ``ExtendedModelResponse`` (``model_response``).
+    """
+    if isinstance(response, AIMessage):
+        return response
+    response = getattr(response, "model_response", response)
+    for message in reversed(getattr(response, "result", None) or ()):
+        if isinstance(message, AIMessage):
+            return message
+    return None
 
 
 class RequestBudgetMiddleware(AgentMiddleware):

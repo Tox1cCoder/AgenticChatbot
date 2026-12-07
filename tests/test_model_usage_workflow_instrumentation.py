@@ -848,3 +848,56 @@ async def test_execute_request_survives_non_uuid_identifiers():
     assert captured.user_id is None
     assert captured.conversation_id is None
     assert captured.operation == "workflow"
+
+
+# --------------------------------------------------------------------------
+# The live specialist path: UsageRecordingMiddleware over the real recorder
+# --------------------------------------------------------------------------
+
+
+async def test_a_specialist_attempt_is_recorded_for_the_bound_user_and_its_agent(
+    monkeypatch,
+):
+    """Only the ledger is a double: the recorder, the bound context and the
+    specialist's middleware stack are the production ones, so a dropped
+    ``agent_id`` binding or a lost ``user_id`` fails here."""
+    from tests.test_specialist_subgraph_execution import _factory, _request, scripted_model
+
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
+    monkeypatch.setattr(settings, "model_usage_tracking_enabled", True)
+    recorder, repo = make_recorder()
+    user_id, conversation_id = uuid4(), uuid4()
+    model = scripted_model(
+        [
+            AIMessage(
+                content="It is 4.",
+                usage_metadata={"input_tokens": 11, "output_tokens": 7, "total_tokens": 18},
+            )
+        ]
+    )
+
+    with bind_usage_context(
+        UsageContext(user_id=user_id, conversation_id=conversation_id, operation="workflow")
+    ):
+        outcome = await _factory(model, usage_recorder=recorder).invoke(_request())
+
+    assert outcome.response.message.content == "It is 4."
+    [command] = repo.commands
+    assert command.context.user_id == user_id
+    assert command.context.conversation_id == conversation_id
+    assert command.context.agent_id == "chat_agent"
+    assert command.context.operation == "workflow"
+    assert (command.provider, command.model, command.status) == (
+        "gemini",
+        "gemini-3-flash-preview",
+        "success",
+    )
+    assert (
+        command.usage.input_tokens,
+        command.usage.output_tokens,
+        command.usage.total_tokens,
+    ) == (11, 7, 18)
+    assert command.usage.source == "provider_reported"
+    # The binding is the attempt's own: the caller's context is untouched.
+    assert current_usage_context().agent_id is None
