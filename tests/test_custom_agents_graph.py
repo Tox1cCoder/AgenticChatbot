@@ -50,6 +50,19 @@ def test_custom_agent_response_metadata_contains_custom_identity():
     assert agent.agent_type.value == "chat"
 
 
+def test_custom_agent_builds_without_a_default_gemini_key(monkeypatch):
+    def missing_key():
+        raise ValueError("GEMINI_API_KEY is not set")
+
+    monkeypatch.setattr("app.ai.agents.base_agent.create_gemini_client", missing_key)
+    spec = _spec()
+
+    agent = CustomAgent(spec)
+
+    assert agent.agent_id == spec.runtime_agent_id
+    assert agent.langchain_model is None
+
+
 def test_custom_agent_resolves_its_own_model_request():
     spec = _spec()
     agent = CustomAgent(spec)
