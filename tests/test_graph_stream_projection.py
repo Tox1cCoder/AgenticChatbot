@@ -3,17 +3,12 @@
 ``GraphPublicStreamProjector`` is constructed directly here (no
 ``MultiAgentWorkflow`` involved) to pin the canonical v3 curation extracted
 from ``app/ai/graph.py``. The projector now emits canonical ``V3StreamEvent``s
-(the service layer no longer re-translates dicts). The tool-loop dependency
-(``tool_end_events_from_node_state``) is injected as a fake to prove the
-projector never reaches back into workflow internals.
+(the service layer no longer re-translates dicts).
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from typing import Any
-
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage
 
 from app.services.event_streaming.events import (
     ANSWER_ATTEMPT_KEY,
@@ -31,14 +26,8 @@ from app.services.event_streaming.graph_public_projection import (
 ANSWER_STAMP = {ANSWER_VISIBILITY_KEY: "answer", ANSWER_ATTEMPT_KEY: "attempt-1"}
 
 
-def _no_tool_end_events(**_kwargs: Any) -> Iterator[dict[str, Any]]:
-    return iter(())
-
-
-def _make_projector(*, tool_end_events_from_node_state=None) -> GraphPublicStreamProjector:
-    return GraphPublicStreamProjector(
-        tool_end_events_from_node_state=(tool_end_events_from_node_state or _no_tool_end_events),
-    )
+def _make_projector() -> GraphPublicStreamProjector:
+    return GraphPublicStreamProjector()
 
 
 def _published_text(projector, ctx, events) -> str:
@@ -171,52 +160,6 @@ def test_tool_call_available_dedupes_by_tool_call_id():
     assert second == []
 
 
-def test_updates_tuple_tool_message_delegates_to_injected_callable():
-    """A ``ToolMessage``-terminated node update must route through the
-    injected ``tool_end_events_from_node_state`` callable rather than any
-    workflow attribute — this is the tool-end → workflow injection seam. The
-    injected callable still yields legacy ``tool_end`` dicts; the projector
-    converts them to canonical ``tool_execution_end`` events."""
-    seen_kwargs: dict[str, Any] = {}
-
-    def fake_tool_end(*, node_state, last_state_values, emitted_tool_result_ids):
-        seen_kwargs["node_state"] = node_state
-        seen_kwargs["last_state_values"] = last_state_values
-        seen_kwargs["emitted_tool_result_ids"] = emitted_tool_result_ids
-        yield {
-            "type": "tool_end",
-            "name": "search_documents",
-            "tool_call_id": "call-1",
-            "result": "result text",
-        }
-
-    projector = _make_projector(tool_end_events_from_node_state=fake_tool_end)
-    ctx = StreamProjectionContext()
-    node_state = {
-        "messages": [
-            ToolMessage(content="result text", tool_call_id="call-1", name="search_documents"),
-        ],
-    }
-    event = make_event(
-        "state_snapshot",
-        sequence=1,
-        node="search_agent",
-        data={"kind": "updates_tuple", "node_state": node_state},
-    )
-
-    events = list(projector.map_event(event, ctx))
-
-    assert len(events) == 1
-    emitted = events[0]
-    assert emitted.type == "tool_execution_end"
-    assert emitted.tool_name == "search_documents"
-    assert emitted.tool_call_id == "call-1"
-    assert emitted.data == {"output": "result text"}
-    assert seen_kwargs["node_state"] is node_state
-    assert seen_kwargs["last_state_values"] == node_state
-    assert seen_kwargs["emitted_tool_result_ids"] is ctx.emitted_tool_result_ids
-
-
 def test_values_snapshot_active_agent_change_emits_a_handoff_selection():
     """A transition after the initial route surfaces as ``cause=handoff``.
 
@@ -294,44 +237,6 @@ def test_internal_token_agents_suppress_public_tokens_on_selection():
     list(projector.map_event(event, ctx))
 
     assert ctx.suppress_tokens is True
-
-
-def test_updates_tuple_planning_agent_tool_calls_emit_node_complete():
-    projector = _make_projector()
-    ctx = StreamProjectionContext()
-    node_state = {
-        "messages": [
-            AIMessage(
-                content="",
-                tool_calls=[{"id": "call-1", "name": "write_todos", "args": {"todos": []}}],
-            )
-        ]
-    }
-    event = make_event(
-        "state_snapshot",
-        sequence=1,
-        node="planning_agent",
-        data={"kind": "updates_tuple", "node_state": node_state},
-    )
-
-    events = list(projector.map_event(event, ctx))
-
-    assert len(events) == 2
-    node_complete, tool_start = events
-
-    # node_complete is carried as a state_snapshot with a legacy_type discriminator.
-    assert node_complete.type == "state_snapshot"
-    assert node_complete.node == "planning_agent"
-    assert node_complete.data == {
-        "node": "planning_agent",
-        "tool_calls": [{"name": "write_todos", "id": "call-1", "args": {"todos": []}}],
-        "legacy_type": "node_complete",
-    }
-
-    assert tool_start.type == "tool_call_available"
-    assert tool_start.tool_name == "write_todos"
-    assert tool_start.tool_call_id == "call-1"
-    assert tool_start.data == {"args": {"todos": []}}
 
 
 def test_planning_node_complete_also_derived_from_values_snapshot():

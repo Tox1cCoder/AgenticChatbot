@@ -108,6 +108,19 @@ REMOVED_RUNTIME_TOKENS = (
     "SEARCH_WITH_RESULTS_SYSTEM_PROMPT",
     "build_gemini_generate_config",
     "_get_full_system_prompt",
+    # The v3 ``updates`` channel: production subscribes to values, messages,
+    # lifecycle and custom only, so this mapping (with its live evidence
+    # learning, tool-end rebuild, and planning todo counts) never ran.
+    "_translate_updates",
+    "updates_tuple",
+    "_map_legacy_update_node",
+    "_learn_turn_evidence",
+    "_tool_end_events_from_node_state",
+    "tool_end_events_from_node_state",
+    "ToolEndEventsFromNodeState",
+    "_lookup_tool_render_payload",
+    "PLANNING_PROGRESS_NODES",
+    "todos_count",
 )
 
 
@@ -201,9 +214,7 @@ def test_only_the_finalizer_reaches_end():
 # runs through it, so the remaining work is visible rather than implied.
 STILL_LIVE_LEGACY_MODULES = {
     "app/ai/workflow/tool_loop.py": (
-        "specialist wrappers still lift rich candidates through it, and the "
-        "projector's ``updates`` mapping still rebuilds tool-end events with it; "
-        "its tool, approval, and handoff helpers are gone"
+        "specialist wrappers still lift rich candidates through it; that is all it holds now"
     ),
     "app/ai/agents/base_agent.py": (
         "specialist definitions delegate prompt and tool assembly to it; only its "

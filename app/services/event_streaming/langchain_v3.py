@@ -190,8 +190,6 @@ class V3ProtocolTranslator:
             yield from self._translate_values(data, namespace, params.get("interrupts"))
         elif method == "lifecycle":
             yield from self._translate_lifecycle(data, namespace)
-        elif method == "updates":
-            yield from self._translate_updates(data, namespace)
         elif method == "custom":
             yield from self._translate_custom(data, namespace)
         # tasks / checkpoints channels are not consumed today.
@@ -593,22 +591,6 @@ class V3ProtocolTranslator:
                 "new_messages": new_messages,
                 "active_agent_id": data.get("active_agent_id"),
                 "interrupts": list(interrupts) if interrupts else [],
-            },
-        )
-
-    def _translate_updates(self, data: Any, namespace: list[str]) -> Iterable[V3StreamEvent]:
-        if not isinstance(data, dict):
-            return
-        node = data.get("node")
-        values = data.get("values")
-        yield make_event(
-            "state_snapshot",
-            sequence=self._next(),
-            namespace=namespace,
-            node=str(node) if node else None,
-            data={
-                "kind": "updates_tuple",
-                "node_state": values if isinstance(values, dict) else {},
             },
         )
 

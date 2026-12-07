@@ -79,9 +79,7 @@ def _messages_event(
 
 
 def _public_text(events) -> str:
-    projector = GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda *_args, **_kwargs: [],
-    )
+    projector = GraphPublicStreamProjector()
     ctx = StreamProjectionContext()
     translator = V3ProtocolTranslator()
     text = []
@@ -222,9 +220,7 @@ async def _project_real_graph(model, tools, *, evidence=None):
     builder.add_edge(START, "search_agent")
     builder.add_edge("search_agent", END)
     graph = builder.compile()
-    projector = GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda *_args, **_kwargs: [],
-    )
+    projector = GraphPublicStreamProjector()
     context = StreamProjectionContext()
     public = []
     async for event in iter_v3_events_from_graph(

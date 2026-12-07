@@ -14,9 +14,7 @@ from app.services.event_streaming.graph_public_projection import (
 
 
 def _projector() -> GraphPublicStreamProjector:
-    return GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda **kwargs: iter(()),
-    )
+    return GraphPublicStreamProjector()
 
 
 def test_web_tool_switches_answer_stream_to_terminal_buffering() -> None:
@@ -96,9 +94,7 @@ def _public(events, context=None):
 
 def test_text_before_a_tool_call_from_the_same_attempt_is_never_published() -> None:
     """The regression: a tool-capable round said something, then called a tool."""
-    projector = GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda **_: [],
-    )
+    projector = GraphPublicStreamProjector()
     context = StreamProjectionContext()
     events = [
         make_event("message_delta", sequence=1, run_id="m1", data={"text": "Premature claim."}),

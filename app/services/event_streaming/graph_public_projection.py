@@ -12,11 +12,11 @@ independently of the graph.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage
 
 from ...ai.utils import coerce_response_text, make_json_safe, normalize_tool_call
 from ...core.rich_response import RichMarkerStreamFilter
@@ -29,21 +29,6 @@ from .events import (
     make_event,
 )
 from .text_chunks import StreamKey, TextChunkAccumulator
-
-# Planning nodes whose state carries user-visible progress. ``planning_package``
-# is where a Planning turn's answer is assembled, so it is what completion is
-# derived from. There is no parent-level tool stage to watch any more -- fan-out
-# is real topology.
-PLANNING_PROGRESS_NODES: frozenset[str] = frozenset(
-    {"planning_agent", "planning_model", "planning_actions", "planning_package"}
-)
-
-# Bound to MultiAgentWorkflow._tool_end_events_from_node_state — stays on the
-# workflow because it is a tool-loop helper shared with non-streaming code. It
-# yields legacy ``tool_end`` dicts; the projector converts them to canonical
-# ``tool_execution_end`` events.
-ToolEndEventsFromNodeState = Callable[..., Iterator[dict[str, Any]]]
-
 
 # Agents whose streamed model tokens are internal (an enhanced image prompt,
 # not an answer). Their tokens are suppressed; the finalized response is the
@@ -93,8 +78,9 @@ class StreamProjectionContext:
     answer_superseded: bool = False
     answer_withheld: bool = False
     # Applies the server's citation rule to answer text as it arrives, using
-    # the same helper the renderer uses on the finished answer. Per stream:
-    # one turn's retrieved ids authorize that turn's citations and no other's.
+    # the same helper the renderer uses on the finished answer. The stream
+    # learns no retrieved ids, so every evidence marker is dropped from live
+    # text; the validated answer published at the end carries the citations.
     citation_filter: CitationStreamFilter = field(default_factory=CitationStreamFilter)
     # Same reason as the citation filter, for the other marker grammar: an
     # unresolvable rich marker used to be published verbatim and only removed
@@ -199,29 +185,6 @@ def flush_answer_text(ctx: StreamProjectionContext):
         yield make_event("message_delta", sequence=0, data={"text": remainder})
 
 
-def _learn_turn_evidence(node_state: dict[str, Any], ctx: StreamProjectionContext) -> None:
-    """Record the evidence ids this turn retrieved, as its tools report them.
-
-    Retrieval completes before the answer is generated, which is the whole
-    reason a citation can be judged mid-stream: by the time the first answer
-    token arrives, the set of ids that could legitimately be cited is closed.
-    """
-    context = node_state.get("context")
-    if not isinstance(context, dict):
-        return
-    for artifact in context.get("tool_artifacts") or ():
-        if not isinstance(artifact, dict):
-            continue
-        evidence = artifact.get("rag_evidence")
-        if not isinstance(evidence, dict):
-            continue
-        ctx.citation_filter.learn(
-            str(record.get("evidence_id"))
-            for record in evidence.get("records") or ()
-            if isinstance(record, dict) and record.get("evidence_id")
-        )
-
-
 def _run_text_key(run_id: Any, ctx: StreamProjectionContext) -> StreamKey:
     if run_id:
         return ("run", str(run_id))
@@ -236,19 +199,7 @@ class GraphPublicStreamProjector:
     between them (answer-visibility enforcement, message-delta dedup, tool-call
     dedup, token suppression, and deriving handoff / node-complete / tool-start
     signals from state snapshots).
-
-    ``tool_end_events_from_node_state`` stays injected rather than moved
-    because it is a tool-loop helper shared with non-streaming workflow code
-    (``MultiAgentWorkflow._tool_end_events_from_node_state``); it yields legacy
-    ``tool_end`` dicts which this projector converts to ``tool_execution_end``.
     """
-
-    def __init__(
-        self,
-        *,
-        tool_end_events_from_node_state: ToolEndEventsFromNodeState,
-    ) -> None:
-        self._tool_end_events_from_node_state = tool_end_events_from_node_state
 
     def map_event(self, event: Any, ctx: StreamProjectionContext) -> Iterator[V3StreamEvent]:
         """Curate one canonical ``V3StreamEvent`` into the service-facing
@@ -256,9 +207,8 @@ class GraphPublicStreamProjector:
 
         ``iter_v3_events_from_graph`` yields canonical events translated from
         the experimental v3 protocol (``message_delta`` / ``tool_call_available``
-        / ``tool_execution_end`` / ``state_snapshot[kind=values]``, plus
-        ``state_snapshot[kind=updates_tuple]`` for a run subscribed to the
-        ``updates`` channel). They are curated here into the canonical stream
+        / ``tool_execution_end`` / ``state_snapshot[kind=values]``). They are
+        curated here into the canonical stream
         the service/adapter layers consume. ``sequence=0`` is fine — the
         service layer re-stamps sequence numbers.
         """
@@ -343,9 +293,7 @@ class GraphPublicStreamProjector:
 
         if etype == "state_snapshot":
             kind = data.get("kind")
-            if kind == "updates_tuple":
-                yield from self._map_legacy_update_node(event.node, data.get("node_state"), ctx)
-            elif kind == "values":
+            if kind == "values":
                 yield from self._map_v3_values_snapshot(data, ctx)
             return
 
@@ -457,93 +405,6 @@ class GraphPublicStreamProjector:
             node=node_info.get("node"),
             data={**node_info, "legacy_type": "node_complete"},
         )
-
-    def _map_legacy_update_node(
-        self, node_name: Any, node_state: Any, ctx: StreamProjectionContext
-    ):
-        """Map one node's ``updates`` payload (``state_snapshot[kind=updates_tuple]``).
-
-        The production stream does not subscribe to ``updates``, so only a run
-        that adds an updates transformer reaches this.
-        """
-        if isinstance(node_state, dict):
-            if ctx.last_state_values is None:
-                ctx.last_state_values = {}
-            ctx.last_state_values.update(node_state)
-            _learn_turn_evidence(node_state, ctx)
-            decision = node_state.get("routing_decision")
-            if bool(getattr(decision, "requires_web", False)):
-                ctx.requires_web = True
-
-            new_agent = node_state.get("active_agent_id")
-            if isinstance(new_agent, str) and new_agent != ctx.last_emitted_agent:
-                cause = self._selection_cause(ctx)
-                ctx.last_emitted_agent = new_agent
-                ctx.emitted_initial_selection = True
-                ctx.suppress_tokens = new_agent in INTERNAL_TOKEN_AGENTS
-                yield self._agent_selected_event(new_agent, cause=cause)
-
-        if node_name in PLANNING_PROGRESS_NODES and isinstance(node_state, dict):
-            node_info: dict[str, Any] = {"node": node_name}
-            if node_name in ("planning_agent", "planning_model") and "messages" in node_state:
-                messages = node_state.get("messages", [])
-                if messages:
-                    last_msg = messages[-1] if isinstance(messages, list) else messages
-                    if (
-                        isinstance(last_msg, AIMessage)
-                        and hasattr(last_msg, "tool_calls")
-                        and last_msg.tool_calls
-                    ):
-                        node_info["tool_calls"] = [
-                            {
-                                "name": normalized_tc.get("name"),
-                                "id": normalized_tc.get("id"),
-                                "args": make_json_safe(normalized_tc.get("args", {})),
-                            }
-                            for normalized_tc in (
-                                normalize_tool_call(tc) for tc in last_msg.tool_calls
-                            )
-                        ]
-            if node_name == "planning_actions":
-                # ``planning_actions`` is where write_todos is applied, so it
-                # is the node whose state carries a changed plan.
-                todos = node_state.get("todos", [])
-                if todos:
-                    node_info["todos_count"] = len(todos)
-                    node_info["current_task_index"] = node_state.get("current_task_index")
-            yield self._node_complete_event(node_info)
-
-        if isinstance(node_state, dict) and "messages" in node_state:
-            messages = node_state["messages"]
-            if messages:
-                last_msg = messages[-1] if isinstance(messages, list) else messages
-                if isinstance(last_msg, AIMessage):
-                    if hasattr(last_msg, "tool_calls") and last_msg.tool_calls:
-                        for tool_call in last_msg.tool_calls:
-                            normalized_tool_call = normalize_tool_call(tool_call)
-                            tool_call_id = normalized_tool_call.get("id")
-                            if tool_call_id and tool_call_id not in ctx.emitted_tool_call_ids:
-                                ctx.emitted_tool_call_ids.add(tool_call_id)
-                                yield self._tool_start_event(
-                                    tool_call_id=tool_call_id,
-                                    tool_name=normalized_tool_call.get("name", "unknown"),
-                                    args=normalized_tool_call.get("args", {}),
-                                )
-                elif isinstance(last_msg, ToolMessage):
-                    for legacy_tool_end in self._tool_end_events_from_node_state(
-                        node_state=node_state,
-                        last_state_values=ctx.last_state_values,
-                        emitted_tool_result_ids=ctx.emitted_tool_result_ids,
-                    ):
-                        if legacy_tool_end.get("name") in {"web_search", "web_open"}:
-                            ctx.requires_web = True
-                            ctx.web_tool_completed = True
-                        yield self._tool_execution_end_event(
-                            tool_call_id=legacy_tool_end.get("tool_call_id"),
-                            tool_name=legacy_tool_end.get("name"),
-                            output=legacy_tool_end.get("result"),
-                            render=legacy_tool_end.get("render"),
-                        )
 
     def _map_v3_values_snapshot(self, data: dict[str, Any], ctx: StreamProjectionContext):
         """Derive handoff / planning node_complete / tool_start from a v3 full-state

@@ -550,9 +550,7 @@ async def test_ordinary_text_survives_projector_adapter_proxy_and_sdk(monkeypatc
     )
 
     expected = "".join(_TRICKY_CHUNKS)
-    projector = GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda **_kwargs: iter(()),
-    )
+    projector = GraphPublicStreamProjector()
     ctx = StreamProjectionContext()
     public = [
         public_event
@@ -699,9 +697,7 @@ def _reply_only_source(gate: dict[str, Any], saved: dict[str, Any]):
     graph = builder.compile()
 
     async def source():
-        projector = GraphPublicStreamProjector(
-            tool_end_events_from_node_state=lambda *_a, **_k: [],
-        )
+        projector = GraphPublicStreamProjector()
         ctx = StreamProjectionContext()
         yield make_event("run_start", sequence=0, data={"generation_id": "g-1", "version": 1})
         async for event in iter_v3_events_from_graph(

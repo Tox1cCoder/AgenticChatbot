@@ -18,9 +18,7 @@ from app.services.event_streaming.graph_public_projection import (
 
 
 def _projector():
-    return GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda **kwargs: iter(()),
-    )
+    return GraphPublicStreamProjector()
 
 
 def _attempt(visibility, attempt_id):
@@ -221,28 +219,33 @@ def test_an_unstamped_web_draft_is_not_previewed():
     assert [event.type for event in _after_search(unstamped)] == ["tool_execution_end"]
 
 
-def test_legacy_web_tool_completion_enables_answer_preview():
-    projector = GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda **kwargs: iter(
-            ({"tool_call_id": "web-1", "name": "web_search", "result": "Results"},)
-        ),
-    )
+def test_a_web_result_in_the_graph_state_enables_the_answer_preview():
+    """The v3 path learns web completion from the ToolMessage in a values snapshot.
+
+    Production subscribes to ``values``, not ``updates``, so this is the only
+    place a finished web search becomes visible to the projector.
+    """
+    from app.services.event_streaming.langchain_v3 import V3ProtocolTranslator
+
+    projector = _projector()
     context = StreamProjectionContext(requires_web=True)
-    update = make_event(
-        "state_snapshot",
-        sequence=1,
-        data={
-            "kind": "updates_tuple",
-            "node_state": {"messages": [ToolMessage(content="Results", tool_call_id="web-1")]},
+    values = {
+        "type": "event",
+        "method": "values",
+        "params": {
+            "namespace": [],
+            "data": {
+                "messages": [
+                    ToolMessage(content="Results", tool_call_id="web-1", name="web_search")
+                ]
+            },
         },
-    )
-    list(projector.map_event(update, context))
-    public = list(
-        projector.map_event(
-            _draft_delta("Hello", "answer", 2),
-            context,
-        )
-    )
+    }
+    for event in V3ProtocolTranslator().translate(values):
+        list(projector.map_event(event, context))
+
+    assert context.web_tool_completed is True
+    public = list(projector.map_event(_draft_delta("Hello", "answer", 2), context))
     assert [event.data for event in public if event.type == "answer_preview"] == [
         {"operation": "replace", "text": "Hello"}
     ]

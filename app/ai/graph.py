@@ -1373,21 +1373,6 @@ class MultiAgentWorkflow(
 
         return bool(restored.get("server_tools") or restored.get("client_tools"))
 
-    @staticmethod
-    def _lookup_tool_render_payload(
-        state_values: dict[str, Any] | None,
-        tool_call_id: Any,
-    ) -> dict[str, Any] | None:
-        if not state_values or not tool_call_id:
-            return None
-        context = state_values.get("context")
-        if not isinstance(context, dict):
-            return None
-        render_results = context.get("tool_render_results")
-        if not isinstance(render_results, dict):
-            return None
-        render = render_results.get(str(tool_call_id))
-        return render if isinstance(render, dict) else None
 
     # ============================================================
     # Planning node collaborators
@@ -2170,9 +2155,7 @@ class MultiAgentWorkflow(
 
         suppressed_nodes: set = {"image_generator_agent"}
         suppress_tokens = active_agent_id in suppressed_nodes
-        projector = GraphPublicStreamProjector(
-            tool_end_events_from_node_state=self._tool_end_events_from_node_state,
-        )
+        projector = GraphPublicStreamProjector()
         ctx = StreamProjectionContext(
             last_emitted_agent=active_agent_id,
             suppress_tokens=suppress_tokens,
@@ -2246,9 +2229,7 @@ class MultiAgentWorkflow(
         active_agent_id = values.get("active_agent_id", "chat_agent")
         conversation_id = values.get("conversation_id")
 
-        projector = GraphPublicStreamProjector(
-            tool_end_events_from_node_state=self._tool_end_events_from_node_state,
-        )
+        projector = GraphPublicStreamProjector()
         ctx = StreamProjectionContext(
             last_emitted_agent=active_agent_id,
             suppress_tokens=active_agent_id == "image_generator_agent",
@@ -2307,9 +2288,7 @@ class MultiAgentWorkflow(
         # Per-stream accumulator state for the canonical event mapper. Token
         # suppression for agents whose raw stream is internal (image
         # generation) is applied once the route lands.
-        projector = GraphPublicStreamProjector(
-            tool_end_events_from_node_state=self._tool_end_events_from_node_state,
-        )
+        projector = GraphPublicStreamProjector()
         ctx = StreamProjectionContext(
             last_emitted_agent=None,
             suppress_tokens=False,
