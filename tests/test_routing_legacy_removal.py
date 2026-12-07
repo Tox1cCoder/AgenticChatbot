@@ -99,6 +99,15 @@ REMOVED_RUNTIME_TOKENS = (
     "_publish_legacy_text",
     "_map_legacy_subagent_chunk",
     "_aclose_quietly",
+    # Prompt builders and direct-SDK helpers only those removed paths called.
+    # Every specialist builds its prompt through BaseAgent._build_system_prompt.
+    "build_chat_prompt",
+    "build_search_prompt",
+    "_build_persona_block",
+    "_select_history_for_prompt",
+    "SEARCH_WITH_RESULTS_SYSTEM_PROMPT",
+    "build_gemini_generate_config",
+    "_get_full_system_prompt",
 )
 
 

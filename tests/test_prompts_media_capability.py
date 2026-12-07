@@ -7,7 +7,6 @@ from app.ai.workflow.routing import ROUTER_SYSTEM_PROMPT
 WEB_CAPABLE_PROMPTS = (
     prompts.CHAT_SYSTEM_PROMPT,
     prompts.SEARCH_SYSTEM_PROMPT,
-    prompts.SEARCH_WITH_RESULTS_SYSTEM_PROMPT,
 )
 ANSWER_PROMPTS = (
     *WEB_CAPABLE_PROMPTS,

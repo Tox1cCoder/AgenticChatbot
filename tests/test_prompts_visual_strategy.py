@@ -16,7 +16,6 @@ ANSWER_PROMPTS = (
     prompts.RAG_SYSTEM_PROMPT,
     prompts.AGENTIC_RAG_SYSTEM_PROMPT,
     prompts.SEARCH_SYSTEM_PROMPT,
-    prompts.SEARCH_WITH_RESULTS_SYSTEM_PROMPT,
 )
 
 # Words that would signal visual routing hardcoded to subject matter rather than

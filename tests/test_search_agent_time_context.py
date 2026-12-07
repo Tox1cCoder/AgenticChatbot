@@ -11,7 +11,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from app.ai.deferred_tool_binding import _get_pinned_specs, build_deferred_tool_list
-from app.ai.prompts import SEARCH_SYSTEM_PROMPT, SEARCH_WITH_RESULTS_SYSTEM_PROMPT
+from app.ai.prompts import SEARCH_SYSTEM_PROMPT
 
 
 class _FakeManager:
@@ -127,7 +127,6 @@ def test_the_search_prompt_no_longer_choreographs_a_time_tool():
     """The old rule made a time lookup mandatory before every web search. It
     cost a turn, and the model still had to remember to apply the answer."""
     assert "get_current_time" not in SEARCH_SYSTEM_PROMPT
-    assert "get_current_time" not in SEARCH_WITH_RESULTS_SYSTEM_PROMPT
 
 
 def test_the_search_prompt_states_the_product_tool_contract():
@@ -142,9 +141,8 @@ def test_the_search_prompt_states_the_product_tool_contract():
 
 
 def test_the_search_prompt_never_names_a_raw_provider():
-    for prompt in (SEARCH_SYSTEM_PROMPT, SEARCH_WITH_RESULTS_SYSTEM_PROMPT):
-        assert "tavily" not in prompt.lower()
-        assert "brave" not in prompt.lower()
+    assert "tavily" not in SEARCH_SYSTEM_PROMPT.lower()
+    assert "brave" not in SEARCH_SYSTEM_PROMPT.lower()
 
 
 def test_search_agent_does_not_pin_any_tavily_tools(monkeypatch):

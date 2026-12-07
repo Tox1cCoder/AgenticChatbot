@@ -2298,24 +2298,6 @@ class BaseAgent(ABC):
         parts.append("\n── End Available Skills ──")
         return "\n".join(parts)
 
-    def _get_full_system_prompt(
-        self,
-        *,
-        user_id: str | None = None,
-        device_id: str | None = None,
-    ) -> str:
-        """Return base system prompt + active skills suffix.
-
-        Used by code paths that call the Gemini SDK directly (e.g. ChatAgent
-        vision, RAGAgent traditional _generate) where _build_system_prompt()
-        is not invoked.
-        """
-        base = f"{self._get_base_system_prompt()}{MARKDOWN_CURRENCY_GUIDANCE}"
-        suffix = self._build_skills_suffix(user_id=user_id, device_id=device_id)
-        if suffix:
-            base = f"{base}{suffix}"
-        return f"{base}{build_runtime_time_context_block()}"
-
     def _build_error_response(
         self,
         message: str,
