@@ -1,8 +1,8 @@
 # Answer streaming: frontend contract
 
 The AI SDK chat stream now passes the SDK's strict parser and reports failed or cut-off answers
-explicitly. Sections 1-2 apply to every AI SDK client. Section 3 (progressive web answers) is
-opt-in. Endpoints, auth and request bodies are otherwise unchanged. Full event catalog:
+explicitly. Sections 1-2 apply to every AI SDK client. Progressive web drafts and Reply only are
+optional. The full event catalog is in
 [`plans/AI_SDK_FE_CONTRACT.md`](../../plans/AI_SDK_FE_CONTRACT.md).
 
 Deploy the updated local sidecar together with the updated server.
@@ -46,12 +46,35 @@ data: [DONE]
 | `stream_incomplete` | Stream ended with no outcome (server dropped, or the turn was stopped). Read generation status and history. |
 | `stream_malformed` | The sidecar received a frame it could not parse. Show the error; refetch history. |
 | `stream_event_too_large` | One event exceeded 8 MiB and was not sent (`statusCode` 413). Show the error; refetch history. |
+| `response_mode_conflict` | Reply only was unavailable for this turn (`statusCode` 409). Let the user resend in Automatic. |
 | other | Domain error (for example the HITL codes in the main contract). |
+
+### Automatic and Reply only
+
+Omit `responseMode` to use Automatic. The stream shows generation and tool activity as it happens.
+Text from a model round that can still call a tool stays private. The client receives the answer
+once the workflow produces a final response, or as text deltas from a tool-free answering round.
+
+Before the first web lookup, Automatic sends a short progress sentence in a transient
+`data-answer-preview` part with `operation: "replace"`. Render it in the answer area. The server
+sends `clear` before the answer takes its place, including when `streamWebAnswerV1` is enabled.
+The progress sentence stays out of message history. The tool input and result still arrive as
+their usual separate parts.
+
+Send `"responseMode": "answer_only"` to `POST /api/chat/{conversationId}` for a plain chat reply
+without tools. The internal `/messages` and `/messages/stream` endpoints accept `response_mode` or
+`responseMode`. A turn that needs specialist routing or required web research returns
+`response_mode_conflict`. The submitted user message remains in history. Resume and Continue use
+the original turn's mode.
+
+Handle `data-answer-reconcile` in both modes. If the saved answer differs from text already sent,
+replace the visible answer with `data.content`. On failure, an empty `content` clears the draft.
 
 ## 3. Progressive web answers (optional)
 
-Web answers can stream as a draft while sources are checked, then get replaced by the saved, cited
-answer. Turn this on only after the handling below works; without it you keep today's behaviour.
+The stream can show a draft after the model finishes an answer using retrieved evidence, or
+progressively during a tool-free synthesis round. The saved, cited answer replaces the draft.
+Enable this capability after implementing the handling below.
 
 Send `"streamWebAnswerV1": true` on all three: `POST /api/chat/{conversationId}`,
 `POST /ai/resume-interrupt`, `POST /ai/continue`.
