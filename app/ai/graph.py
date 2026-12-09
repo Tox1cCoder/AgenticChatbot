@@ -613,6 +613,8 @@ class MultiAgentWorkflow(
         # turn without a connected client must never inherit a previous
         # client's device_id from the checkpoint and dispatch tools there.
         initial_state["device_id"] = request.device_id
+        initial_state["project_scoped"] = request.project_scoped
+        initial_state["response_mode"] = request.response_mode
         if request.model_request is not None:
             initial_state["model_request"] = request.model_request
         if request.user_message_id is not None:
@@ -1615,7 +1617,10 @@ class MultiAgentWorkflow(
             **self._final_response_kwargs(state),
             **self._multi_agent_kwargs(state, active_agent_id),
         }
-        disable_tools = bool(invocation_kwargs.pop("disable_tools", False))
+        disable_tools = bool(
+            invocation_kwargs.pop("disable_tools", False)
+            or (node_name == "chat_agent" and state.get("response_mode") == "answer_only")
+        )
         internal_tools = invocation_kwargs.pop("internal_tools", None)
         excluded_tool_names = invocation_kwargs.pop("excluded_tool_names", None)
         include_hand_off = invocation_kwargs.pop("include_hand_off", None)
@@ -1995,6 +2000,8 @@ class MultiAgentWorkflow(
         response = state.get("response")
         if not response:
             return None
+        if getattr(response, "error", None) == "response_mode_conflict":
+            return response
 
         # A response still carrying tool calls is mid-flight, not an answer.
         response_message = getattr(response, "message", None)
@@ -2097,10 +2104,14 @@ class MultiAgentWorkflow(
         projector = GraphPublicStreamProjector(
             tool_end_events_from_node_state=self._tool_end_events_from_node_state,
             suppress_internal_stream_chunks=settings.suppress_internal_stream_chunks,
+            require_answer_visibility=True,
         )
         ctx = StreamProjectionContext(
             last_emitted_agent=active_agent_id,
             suppress_tokens=suppress_tokens,
+            requires_web=bool(
+                getattr(state_snapshot.values.get("routing_decision"), "requires_web", False)
+            ),
         )
 
         # Rehydrate historical image references for the model on resume too,
@@ -2174,10 +2185,12 @@ class MultiAgentWorkflow(
         projector = GraphPublicStreamProjector(
             tool_end_events_from_node_state=self._tool_end_events_from_node_state,
             suppress_internal_stream_chunks=settings.suppress_internal_stream_chunks,
+            require_answer_visibility=True,
         )
         ctx = StreamProjectionContext(
             last_emitted_agent=active_agent_id,
             suppress_tokens=active_agent_id == "image_generator_agent",
+            requires_web=bool(getattr(values.get("routing_decision"), "requires_web", False)),
         )
 
         chat_image_loader = self._build_chat_image_loader(values.get("user_id"))
@@ -2236,10 +2249,12 @@ class MultiAgentWorkflow(
         projector = GraphPublicStreamProjector(
             tool_end_events_from_node_state=self._tool_end_events_from_node_state,
             suppress_internal_stream_chunks=settings.suppress_internal_stream_chunks,
+            require_answer_visibility=True,
         )
         ctx = StreamProjectionContext(
             last_emitted_agent=None,
             suppress_tokens=False,
+            user_text=request.message,
         )
 
         chat_image_loader = self._build_chat_image_loader(user_id)

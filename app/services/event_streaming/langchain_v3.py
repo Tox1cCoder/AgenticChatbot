@@ -324,6 +324,15 @@ class V3ProtocolTranslator:
             yield from self._translate_dispatch_event(data, namespace)
         elif event_type == "image_preview":
             yield from self._translate_image_preview(data, namespace)
+        elif event_type == "grounded_answer_draft":
+            draft = data.get("text")
+            if isinstance(draft, str) and draft:
+                yield make_event(
+                    "answer_preview",
+                    sequence=self._next(),
+                    namespace=namespace,
+                    data={"operation": "replace", "text": draft},
+                )
         # Any other producer on this shared channel is not ours to publish.
 
     def _translate_image_preview(self, data: dict, namespace: list[str]) -> Iterable[V3StreamEvent]:
@@ -457,7 +466,7 @@ class V3ProtocolTranslator:
         if message_event is None:
             return
         node = _node_from_metadata(metadata)
-        run_id = metadata.get("run_id") if isinstance(metadata, dict) else None
+        run_id = metadata.get("answer_attempt_id") or metadata.get("run_id")
         event_name = message_event.get("event")
 
         if isinstance(metadata, dict):
@@ -490,7 +499,7 @@ class V3ProtocolTranslator:
                         agent=node,
                         namespace=namespace,
                         run_id=run_id,
-                        data={"text": text},
+                        data={"text": text, "answer_visibility": metadata.get("answer_visibility")},
                     )
             elif dtype == "reasoning-delta":
                 reasoning = delta.get("reasoning", "")

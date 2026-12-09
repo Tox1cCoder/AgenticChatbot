@@ -254,6 +254,46 @@ async def test_route_node_resolves_custom_targets_to_the_shared_node():
     assert command.update["active_agent_id"] == "custom_agent:alpha"
 
 
+async def test_ordinary_chat_enters_chat_without_a_router_model_call():
+    from app.ai.workflow.routing import RoutingContext
+
+    service = FakeRoutingService(
+        error=WorkflowRoutingException(
+            WorkflowError(code="routing_timeout", retriable=True, request_id="request-1")
+        )
+    )
+    runtime = _runtime(service)
+
+    async def build_context(state, inventory):
+        return RoutingContext(message="Explain how a rainbow forms.")
+
+    runtime.context.build_routing_context = build_context
+    command = await make_route_node()({"turn_identity": _turn_identity()}, runtime)
+
+    assert command.goto == "chat_agent"
+    assert command.update["routing_decision"].agent_id == "chat_agent"
+    service.route.assert_not_awaited()
+
+
+async def test_reply_only_rejects_a_web_request_before_calling_any_model():
+    from app.ai.workflow.routing import RoutingContext
+
+    service = FakeRoutingService()
+    runtime = _runtime(service)
+
+    async def build_context(state, inventory):
+        return RoutingContext(message="Search the web for today's weather.")
+
+    runtime.context.build_routing_context = build_context
+    command = await make_route_node()(
+        {"turn_identity": _turn_identity(), "response_mode": "answer_only"}, runtime
+    )
+
+    assert command.goto == "finalize"
+    assert command.update["workflow_error"].code == "response_mode_conflict"
+    service.route.assert_not_awaited()
+
+
 async def test_route_node_records_the_inventory_version():
     inventory = _inventory()
     service = FakeRoutingService(

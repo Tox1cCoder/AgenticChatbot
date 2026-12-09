@@ -60,3 +60,26 @@ def test_workflow_request_conversion_preserves_attachments():
     ai_request = AIWorkflowExecutionRequest.model_validate(request.model_dump(mode="python"))
 
     assert ai_request.attachments == attachments
+
+
+def test_reply_only_and_project_scope_reach_checkpoint_state():
+    from app.ai.graph import MultiAgentWorkflow
+    from app.api.ai_sdk import AISDKChatRequest
+    from app.schemas.message import MessageCreate
+
+    payload = AISDKChatRequest.model_validate({"responseMode": "answer_only"})
+    message = MessageCreate.model_validate(
+        {
+            "content": "Explain rainbows.",
+            "conversationId": "45b03cb0-374f-4a03-b46f-fdf2e6215b28",
+            "responseMode": payload.response_mode,
+        }
+    )
+    request = ServiceWorkflowExecutionRequest(
+        message=message.content, response_mode=message.response_mode, project_scoped=True
+    )
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    state = workflow._build_initial_state_from_request(AIService._to_ai_request(request))
+
+    assert state["response_mode"] == "answer_only"
+    assert state["project_scoped"] is True

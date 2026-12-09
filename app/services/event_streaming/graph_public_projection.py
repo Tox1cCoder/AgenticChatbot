@@ -13,6 +13,7 @@ independently of the graph.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -20,6 +21,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
 from ...ai.utils import coerce_response_text, make_json_safe, normalize_tool_call
+from ...ai.web_research.policy import is_vietnamese_web_request
 from ...core.rich_response import RichMarkerStreamFilter
 from ..rag_grounding import CitationStreamFilter
 from .events import SubagentRef, V3StreamEvent, make_event
@@ -56,6 +58,8 @@ class StreamProjectionContext:
     """
 
     last_emitted_agent: str | None = None
+    user_text: str = ""
+    web_progress_emitted: bool = False
     emitted_initial_selection: bool = False
     suppress_tokens: bool = False
     internal_content_only: bool = True
@@ -80,6 +84,7 @@ class StreamProjectionContext:
     web_tool_completed: bool = False
     preview_started: bool = False
     preview_run_id: str | None = None
+    answer_run_id: str | None = None
     # Applies the server's citation rule to answer text as it arrives, using
     # the same helper the renderer uses on the finished answer. Per stream:
     # one turn's retrieved ids authorize that turn's citations and no other's.
@@ -115,7 +120,30 @@ def _publish_answer_text(delta: str, ctx: StreamProjectionContext, *, run_id: st
         return
     publishable = ctx.citation_filter.feed(delta)
     if publishable:
-        yield make_event("message_delta", sequence=0, data={"text": publishable})
+        data: dict[str, Any] = {"text": publishable}
+        if ctx.answer_run_id is not None:
+            data["provisional"] = True
+        yield make_event("message_delta", sequence=0, data=data)
+
+
+def _web_progress_text(supplied: Any, user_text: str, tool_name: str) -> str:
+    if isinstance(supplied, str):
+        sentence = " ".join(supplied.split())
+        if 0 < len(sentence) <= 180 and not re.search(r"[<>{}\[\]`]|https?://", sentence):
+            return sentence
+    if is_vietnamese_web_request(user_text):
+        if tool_name == "web_open":
+            return "Tôi sẽ đọc các nguồn để kiểm tra thông tin."
+        subject = re.fullmatch(
+            r"\s*(?:hãy\s+)?(?:tìm kiếm|tra cứu|tìm|kiểm tra)\s+([\w\s-]{1,65})[.!?]*\s*",
+            user_text,
+            re.IGNORECASE,
+        )
+        target = " ".join(subject[1].split()) if subject else "thông tin trên web"
+        return f"Tôi sẽ tìm {target} và đối chiếu thông tin từ các nguồn."
+    if tool_name == "web_open":
+        return "I’ll read the relevant sources to verify the details."
+    return "I’ll search the web and compare what the sources say."
 
 
 def flush_answer_text(ctx: StreamProjectionContext):
@@ -125,7 +153,10 @@ def flush_answer_text(ctx: StreamProjectionContext):
     remainder = ctx.citation_filter.feed(ctx.rich_marker_filter.flush())
     remainder += ctx.citation_filter.flush()
     if remainder:
-        yield make_event("message_delta", sequence=0, data={"text": remainder})
+        data: dict[str, Any] = {"text": remainder}
+        if ctx.answer_run_id is not None:
+            data["provisional"] = True
+        yield make_event("message_delta", sequence=0, data=data)
 
 
 def _learn_turn_evidence(node_state: dict[str, Any], ctx: StreamProjectionContext) -> None:
@@ -229,9 +260,28 @@ class GraphPublicStreamProjector:
         *,
         tool_end_events_from_node_state: ToolEndEventsFromNodeState,
         suppress_internal_stream_chunks: bool,
+        require_answer_visibility: bool = False,
     ) -> None:
         self._tool_end_events_from_node_state = tool_end_events_from_node_state
         self._suppress_internal_stream_chunks = suppress_internal_stream_chunks
+        self._require_answer_visibility = require_answer_visibility
+
+    def _allows_text(
+        self, visibility: str | None, run_id: str | None, ctx: StreamProjectionContext
+    ) -> bool:
+        if ctx.suppress_tokens or visibility == "private":
+            return False
+        if visibility is None and not self._require_answer_visibility:
+            return True
+        if visibility != "answer" or not run_id:
+            return False
+        if ctx.requires_web and not ctx.web_tool_completed:
+            return False
+        if ctx.answer_run_id is None:
+            ctx.answer_run_id = run_id
+        # A retry can follow an attempt that already streamed text. Complete
+        # settles the saved replacement instead of appending a second answer.
+        return ctx.answer_run_id == run_id
 
     def map_event(self, event: Any, ctx: StreamProjectionContext) -> Iterator[V3StreamEvent]:
         """Curate one canonical ``V3StreamEvent`` into the service-facing
@@ -248,14 +298,25 @@ class GraphPublicStreamProjector:
         etype = event.type
         data = event.data or {}
 
+        if etype == "answer_preview":
+            if not ctx.preview_started and not ctx.suppress_tokens:
+                # The specialist emits this only after a successful model
+                # round with admitted, turn-scoped evidence.
+                ctx.requires_web = True
+                ctx.web_tool_completed = True
+                yield from _publish_answer_text(data["text"], ctx)
+            return
+
         if etype == "message_delta":
+            if not self._allows_text(data.get("answer_visibility"), event.run_id, ctx):
+                return
             ctx.internal_content_only = False
             delta = ctx.text_chunks.consume(
                 coerce_response_text(data.get("text", "")),
                 mode="delta",
                 stream_key=_run_text_key(event.run_id, ctx),
             )
-            if delta and not ctx.suppress_tokens:
+            if delta:
                 yield from _publish_answer_text(delta, ctx, run_id=event.run_id)
             return
 
@@ -289,8 +350,6 @@ class GraphPublicStreamProjector:
             return
 
         if etype == "tool_call_available":
-            if event.tool_name in {"web_search", "web_open"}:
-                ctx.requires_web = True
             yield from self._emit_tool_start_from_canonical(
                 tool_call_id=event.tool_call_id,
                 tool_name=event.tool_name,
@@ -395,6 +454,21 @@ class GraphPublicStreamProjector:
             return
         if tool_call_id:
             ctx.emitted_tool_call_ids.add(tool_call_id)
+        if tool_name in {"web_search", "web_open"}:
+            ctx.requires_web = True
+            args = dict(args) if isinstance(args, dict) else {}
+            progress = args.pop("progress_message", None)
+            if not ctx.web_progress_emitted and (ctx.user_text or progress):
+                ctx.web_progress_emitted = True
+                yield make_event(
+                    "answer_preview",
+                    sequence=0,
+                    data={
+                        "operation": "replace",
+                        "phase": "progress",
+                        "text": _web_progress_text(progress, ctx.user_text, tool_name),
+                    },
+                )
         yield self._tool_start_event(tool_call_id=tool_call_id, tool_name=tool_name, args=args)
 
     @staticmethod
@@ -463,11 +537,14 @@ class GraphPublicStreamProjector:
             return
 
         ctx.internal_content_only = False
+        metadata = metadata if isinstance(metadata, dict) else {}
+        attempt_id = metadata.get("answer_attempt_id") or getattr(message_chunk, "id", None)
+        publish_text = self._allows_text(metadata.get("answer_visibility"), attempt_id, ctx)
 
         # A whole message restates its text, so it is consumed once as a
         # snapshot; a chunk's text blocks are each new text.
         whole_message = _message_text_mode(message_chunk) == "snapshot"
-        if whole_message:
+        if whole_message and publish_text:
             yield from self._publish_legacy_text(
                 message_chunk,
                 coerce_response_text(getattr(message_chunk, "content", "")),
@@ -478,7 +555,7 @@ class GraphPublicStreamProjector:
             for block in message_chunk.content_blocks:
                 block_type = block.get("type")
                 if block_type == "text":
-                    if not whole_message:
+                    if publish_text and not whole_message:
                         yield from self._publish_legacy_text(
                             message_chunk, block.get("text", ""), ctx
                         )
@@ -543,17 +620,18 @@ class GraphPublicStreamProjector:
                             yield make_event(
                                 "reasoning_delta", sequence=0, data={"text": reasoning_content}
                             )
-                    elif part_type == "text" and not whole_message:
+                    elif part_type == "text" and publish_text and not whole_message:
                         yield from self._publish_legacy_text(
                             message_chunk, part.get("text", ""), ctx
                         )
-                elif isinstance(part, str) and part and not whole_message:
+                elif isinstance(part, str) and part and publish_text and not whole_message:
                     yield from self._publish_legacy_text(message_chunk, part, ctx)
 
         elif (
             hasattr(message_chunk, "content")
             and message_chunk.content
             and isinstance(message_chunk.content, str)
+            and publish_text
             and not whole_message
         ):
             yield from self._publish_legacy_text(
@@ -563,17 +641,15 @@ class GraphPublicStreamProjector:
         if hasattr(message_chunk, "chunk_position") and message_chunk.chunk_position == "last":
             for tool_call in ctx.current_tool_calls.values():
                 if tool_call["name"]:
-                    tool_call_id = tool_call["id"]
-                    if tool_call_id and tool_call_id in ctx.emitted_tool_call_ids:
-                        continue
-                    if tool_call_id:
-                        ctx.emitted_tool_call_ids.add(tool_call_id)
                     try:
                         args = json.loads(tool_call["args"]) if tool_call["args"] else {}
                     except Exception:
                         args = tool_call["args"]
-                    yield self._tool_start_event(
-                        tool_call_id=tool_call_id, tool_name=tool_call["name"], args=args
+                    yield from self._emit_tool_start_from_canonical(
+                        tool_call_id=tool_call["id"],
+                        tool_name=tool_call["name"],
+                        args=args,
+                        ctx=ctx,
                     )
             ctx.current_tool_calls = {}
 
@@ -692,12 +768,12 @@ class GraphPublicStreamProjector:
                         for tool_call in last_msg.tool_calls:
                             normalized_tool_call = normalize_tool_call(tool_call)
                             tool_call_id = normalized_tool_call.get("id")
-                            if tool_call_id and tool_call_id not in ctx.emitted_tool_call_ids:
-                                ctx.emitted_tool_call_ids.add(tool_call_id)
-                                yield self._tool_start_event(
+                            if tool_call_id:
+                                yield from self._emit_tool_start_from_canonical(
                                     tool_call_id=tool_call_id,
                                     tool_name=normalized_tool_call.get("name", "unknown"),
                                     args=normalized_tool_call.get("args", {}),
+                                    ctx=ctx,
                                 )
                 elif isinstance(last_msg, ToolMessage):
                     for legacy_tool_end in self._tool_end_events_from_node_state(
@@ -773,10 +849,10 @@ class GraphPublicStreamProjector:
                 for tool_call in msg.tool_calls:
                     normalized_tool_call = normalize_tool_call(tool_call)
                     tool_call_id = normalized_tool_call.get("id")
-                    if tool_call_id and tool_call_id not in ctx.emitted_tool_call_ids:
-                        ctx.emitted_tool_call_ids.add(tool_call_id)
-                        yield self._tool_start_event(
+                    if tool_call_id:
+                        yield from self._emit_tool_start_from_canonical(
                             tool_call_id=tool_call_id,
                             tool_name=normalized_tool_call.get("name", "unknown"),
                             args=normalized_tool_call.get("args", {}),
+                            ctx=ctx,
                         )

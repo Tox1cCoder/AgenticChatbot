@@ -12,7 +12,7 @@ from ...usage import begin_usage_operation, bind_usage_context, current_usage_co
 from ...usage.types import UsageOperation
 from ..agent_config import build_gemini_generate_config
 from ..image_context import build_multimodal_content, normalize_image_attachment
-from ..prompts import CHAT_SYSTEM_PROMPT, build_chat_prompt
+from ..prompts import CHAT_REPLY_ONLY_SYSTEM_PROMPT, CHAT_SYSTEM_PROMPT, build_chat_prompt
 from ..schemas import AgentMessage, AgentResponse, AgentType, MessageRole
 from ..utils import coerce_response_text
 from .base_agent import BaseAgent, has_tool_context
@@ -328,9 +328,12 @@ def build_chat_specialist_definition(agent: "ChatAgent") -> "SpecialistDefinitio
     from ..workflow.specialists import SpecialistDefinition
 
     async def system_prompt_factory(request) -> str:
+        reply_only = request.state.get("response_mode") == "answer_only"
         return agent._build_system_prompt(
             request.persona,
             has_tool_context(request.messages),
+            base_prompt=CHAT_REPLY_ONLY_SYSTEM_PROMPT if reply_only else None,
+            tools_disabled=reply_only,
             user_id=request.user_id,
             device_id=request.device_id,
             **request.extras.get("system_prompt_kwargs", {}),

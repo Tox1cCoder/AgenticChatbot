@@ -11,11 +11,12 @@ is itself a contract — see :func:`build_specialist_middleware`.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -23,6 +24,7 @@ from langchain.agents.middleware import (
     ToolCallLimitMiddleware,
 )
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.runnables.config import ensure_config, merge_configs, set_config_context
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
@@ -447,10 +449,28 @@ class ToolExecutionMiddleware(AgentMiddleware):
         """Bind the tool set as it stands now, not as it stood at compile time."""
         tools = list(await self._tool_factory() or [])
         self._scope.offer(tools)
-        return await handler(request.override(tools=tools))
+        visibility = "private" if tools or request.response_format else "answer"
+        config = merge_configs(
+            ensure_config(),
+            {
+                "metadata": {
+                    "answer_visibility": visibility,
+                    "answer_attempt_id": str(uuid4()),
+                }
+            },
+        )
+        with set_config_context(config) as context:
+            return await asyncio.create_task(
+                handler(request.override(tools=tools)), context=context
+            )
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         call = normalize_tool_call(request.tool_call)
+        args = call.get("args")
+        if call.get("name") in {"web_search", "web_open"} and isinstance(args, dict):
+            args = dict(args)
+            args.pop("progress_message", None)
+            call["args"] = args
         tool_map = await self._scope.tool_map()
 
         if _returns_control_command(tool_map.get(call.get("name"))):

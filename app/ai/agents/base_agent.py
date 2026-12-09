@@ -2210,33 +2210,43 @@ class BaseAgent(ABC):
         self,
         persona: str | None,
         has_tool_context: bool,
+        *,
+        base_prompt: str | None = None,
+        tools_disabled: bool = False,
         **_: Any,
     ) -> str:
-        system_prompt = f"{self._get_base_system_prompt()}{MARKDOWN_CURRENCY_GUIDANCE}"
+        base_prompt = base_prompt or self._get_base_system_prompt()
+        system_prompt = f"{base_prompt}{MARKDOWN_CURRENCY_GUIDANCE}"
 
         user_id = _.get("user_id")
         device_id = _.get("device_id")
 
         # Append active client-side skills
-        skills_suffix = self._build_skills_suffix(user_id=user_id, device_id=device_id)
-        if skills_suffix:
-            system_prompt = f"{system_prompt}{skills_suffix}"
+        if not tools_disabled:
+            skills_suffix = self._build_skills_suffix(user_id=user_id, device_id=device_id)
+            if skills_suffix:
+                system_prompt = f"{system_prompt}{skills_suffix}"
 
         system_prompt = f"{system_prompt}{build_runtime_time_context_block()}"
 
         # Append shared tool-usage guidance.
-        system_prompt = f"{system_prompt}{TOOL_EXPLORATION_SUFFIX}"
+        if not tools_disabled:
+            system_prompt = f"{system_prompt}{TOOL_EXPLORATION_SUFFIX}"
 
         # Only describe memory when the tools are actually bound; otherwise the
         # model is told about capabilities it cannot reach.
-        if getattr(settings, "enable_user_memory_tools", False) and user_id:
+        if not tools_disabled and getattr(settings, "enable_user_memory_tools", False) and user_id:
             system_prompt = f"{system_prompt}{USER_MEMORY_SUFFIX}"
 
-        if getattr(settings, "enable_conversation_search_tools", False) and user_id:
+        if (
+            not tools_disabled
+            and getattr(settings, "enable_conversation_search_tools", False)
+            and user_id
+        ):
             system_prompt = f"{system_prompt}{CONVERSATION_SEARCH_SUFFIX}"
 
         # Append delegation instructions only when the tool is actually bound.
-        hand_off_prompt_enabled = bool(_.get("include_hand_off"))
+        hand_off_prompt_enabled = not tools_disabled and bool(_.get("include_hand_off"))
         if hand_off_prompt_enabled:
             handoff_target_descriptions = _.get("handoff_target_descriptions")
             system_prompt = (

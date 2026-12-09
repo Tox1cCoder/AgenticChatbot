@@ -8,17 +8,44 @@ from dataclasses import dataclass
 from .contracts import ResearchMode, VisualIntent, image_capacity, source_capacity
 
 _EXPLICIT_WEB_REQUEST = re.compile(
-    r"\b(?:browse|search (?:the )?web|web search|look (?:it |this )?up|"
-    r"check online|find (?:the )?latest|latest news|"
-    r"current (?:price|status|schedule)|today(?:'s)?)\b",
+    r"\b(?:browse (?:the web|online)|search (?:the )?web|web search|look (?:it |this )?up|"
+    r"check online|find (?:the )?latest|what(?:'s| is) the latest)\b",
     re.IGNORECASE,
+)
+_FRESH_FACT = (
+    r"(?:news|weather|forecast|prices?|status|schedules?|laws?|regulations?|"
+    r"standards?|(?:software )?versions?|release notes|exchange rates?|"
+    r"prime ministers?|presidents?|governors?|mayors?)"
 )
 _CURRENT_FACT_REQUEST = re.compile(
-    r"\b(?:latest|current|today|news|weather|price|schedule|law|regulation|"
-    r"standard|software version|release notes)\b",
+    rf"\b(?:latest|current|today's|live|up-to-date)\s+(?:[\w-]+\s+){{0,2}}{_FRESH_FACT}\b"
+    rf"|\b{_FRESH_FACT}\b(?:\s+[\w-]+){{0,4}}\s+(?:today|right now|this week)\b",
     re.IGNORECASE,
 )
-_PUBLIC_URL = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+_PUBLIC_URL = re.compile(
+    r"^\s*https?://[^\s]+\s*$|"
+    r"\b(?:open|read|review|summarize|inspect|check|visit|go to|look at)\b[^\n]{0,100}https?://",
+    re.IGNORECASE,
+)
+_LIVE_LOOKUP = re.compile(
+    r"(?:^\s*(?:weather|forecast)\s+(?:in|for|at)\b|"
+    r"\b(?:what(?:'s| is)|how(?:'s| is))\s+the\s+(?:weather|forecast)\b|"
+    r"\bwho(?:'s| is)\s+the\s+(?:prime minister|president|governor|mayor)\s+of\b)",
+    re.IGNORECASE,
+)
+_THAI_WEB_REQUEST = re.compile(
+    r"(?:ค้นหา|ค้น|เสิร์ช)(?:ข้อมูล)?(?:บน|จาก)?(?:เว็บ|ออนไลน์)|"
+    r"(?:สภาพอากาศ|พยากรณ์อากาศ)[^\n]{0,30}(?:วันนี้|พรุ่งนี้|ตอนนี้)"
+)
+_VIETNAMESE_WEB_REQUEST = re.compile(
+    r"\b(?:tìm kiếm|tra cứu|tìm|kiểm tra)\s+(?:(?:thông tin|trực tiếp)\s+)?"
+    r"(?:trên (?:web|mạng|internet)|giá (?:vàng|xăng)|tỷ giá|lãi suất|thời tiết|tin tức)\b",
+    re.IGNORECASE,
+)
+
+
+def is_vietnamese_web_request(message: str) -> bool:
+    return bool(_VIETNAMESE_WEB_REQUEST.search(message))
 
 
 def enforce_web_requirement(decision: object, message: str):
@@ -27,6 +54,9 @@ def enforce_web_requirement(decision: object, message: str):
     requires_web = bool(
         _EXPLICIT_WEB_REQUEST.search(message or "")
         or _CURRENT_FACT_REQUEST.search(message or "")
+        or _LIVE_LOOKUP.search(message or "")
+        or _THAI_WEB_REQUEST.search(message or "")
+        or is_vietnamese_web_request(message or "")
         or _PUBLIC_URL.search(message or "")
     )
     if bool(getattr(decision, "requires_web", False)) or not requires_web:
@@ -62,4 +92,4 @@ class ResearchLimits:
         )
 
 
-__all__ = ["ResearchLimits", "enforce_web_requirement"]
+__all__ = ["ResearchLimits", "enforce_web_requirement", "is_vietnamese_web_request"]

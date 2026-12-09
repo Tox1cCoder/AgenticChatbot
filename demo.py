@@ -11622,6 +11622,12 @@ def render_chat_view():
             with col3:
                 _form_attach = st.form_submit_button("Attach", width="stretch")
 
+            reply_only = st.checkbox(
+                "Reply only",
+                key=f"reply_only_{conversation_id}",
+                help="Stream a direct reply for plain chat. Use Automatic for research or actions.",
+            )
+
         # ── Process form actions OUTSIDE the form context ──
         if _form_attach:
             # Submitting a form with clear_on_submit=True resets its textarea.
@@ -11710,6 +11716,8 @@ def render_chat_view():
 
                 if pending_attachments:
                     message_data["attachments"] = pending_attachments
+                if reply_only:
+                    message_data["responseMode"] = "answer_only"
 
                 # Placeholder for the "Stop generating" button lives OUTSIDE
                 # the form but directly below it, so it appears next to Send /
@@ -11821,7 +11829,12 @@ def render_chat_view():
                                 preview=True,
                                 operation=event.get("operation", "append"),
                             )
-                            _update_stream_status(status, label="Writing response...")
+                            label = (
+                                "Preparing web research..."
+                                if event.get("phase") == "progress"
+                                else "Writing response..."
+                            )
+                            _update_stream_status(status, label=label)
 
                         elif event_type == "token":
                             content = event.get("content", "")
@@ -11895,8 +11908,7 @@ def render_chat_view():
                             _update_stream_status(status, label="Message sent!", state="complete")
 
                         elif event_type == "error":
-                            # Handle error
-                            stream_renderer.append_text("", preview=True, operation="clear")
+                            response_placeholder.empty()
                             error_msg = event.get("error", "Unknown error")
                             _update_stream_status(
                                 status,

@@ -27,6 +27,7 @@ from app.schemas.message import (
 from app.schemas.pagination import ConversationPaginationParams, MessagePaginationParams
 from app.schemas.responses import ApiResponse
 from app.schemas.responses.paginated_response import PaginatedApiResponse
+from app.schemas.workflow import ResponseMode
 from app.services.event_streaming.ai_sdk_projection import (
     attach_image_parts_to_message,
     effective_answer_visuals,
@@ -58,6 +59,7 @@ class AISDKChatRequest(BaseModel):
     messages: list[dict[str, Any]] = Field(default_factory=list)
     message: Any | None = None
     content: Any | None = None
+    response_mode: ResponseMode = Field(default="auto", alias="responseMode")
     user_id: UUID | None = Field(default=None, alias="userId")
     inline_rich_response_v1: bool = Field(
         default=False,
@@ -638,6 +640,7 @@ async def chat_ui_message_stream(
         message_create = MessageCreate(
             conversation_id=conversation_id,
             content=user_text or "Please analyze the attached image.",
+            response_mode=payload.response_mode,
             role=MessageRole.user,
             attachments=user_attachments or None,
             device_id=extra.get("device_id") or extra.get("deviceId"),

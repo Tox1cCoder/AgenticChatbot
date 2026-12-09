@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.core.rich_response import sanitize_public_rich_metadata
 from app.models.enums import MessageRole
 from app.schemas.feedback import FeedbackRead
-from app.schemas.workflow import InterruptDecision, InterruptResponse
+from app.schemas.workflow import InterruptDecision, InterruptResponse, ResponseMode
 from app.utils.case_conversion import (
     convert_dict_keys_to_snake_case,
 )
@@ -22,6 +22,7 @@ from app.utils.case_conversion import (
 class MessageCreate(BaseModel):
     conversation_id: UUID = Field(..., description="Conversation ID this message belongs to")
     content: str = Field(..., min_length=1, description="Message content")
+    response_mode: ResponseMode = "auto"
     device_id: UUID | None = Field(
         default=None,
         description="Optional client device ID used for device-local tool dispatch.",

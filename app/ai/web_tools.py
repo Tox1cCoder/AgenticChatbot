@@ -79,7 +79,15 @@ WEB_OPEN_DESCRIPTION = (
 )
 
 
+_PROGRESS_MESSAGE_DESCRIPTION = (
+    "On the first web action of this turn, tell the user what you will look up or verify, "
+    "in their language. Use one short sentence starting with your intent and no results, "
+    "citations, or Markdown. This temporary message is for the user, separate from the query."
+)
+
+
 class ProductWebSearchInput(WebSearchRequest):
+    progress_message: str | None = Field(default=None, description=_PROGRESS_MESSAGE_DESCRIPTION)
     mode: Literal["quick", "agentic"] = Field(
         default="quick",
         description="Requested depth; server policy owns the actual turn mode.",
@@ -151,6 +159,7 @@ class ProductWebSearchInput(WebSearchRequest):
 
 
 class WebOpenInput(BaseModel):
+    progress_message: str | None = Field(default=None, description=_PROGRESS_MESSAGE_DESCRIPTION)
     urls: list[str | AnyHttpUrl] = Field(
         min_length=1,
         max_length=10,
@@ -180,6 +189,7 @@ def create_web_search_tool(*, tool_scope: str | None = None) -> StructuredTool:
         visual_intent: str = "none",
         image_query: str | None = None,
         image_targets: Any = (),
+        progress_message: str | None = None,
     ) -> str:
         denied = _denied_in_client_only("web_search", tool_scope)
         if denied is not None:
@@ -218,7 +228,9 @@ def create_web_search_tool(*, tool_scope: str | None = None) -> StructuredTool:
 
 
 def create_web_open_tool(*, tool_scope: str | None = None) -> StructuredTool:
-    async def open_sources(urls: list[Any], question: str) -> str:
+    async def open_sources(
+        urls: list[Any], question: str, progress_message: str | None = None
+    ) -> str:
         denied = _denied_in_client_only("web_open", tool_scope)
         if denied is not None:
             return denied

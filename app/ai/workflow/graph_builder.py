@@ -18,10 +18,13 @@ from typing import Any
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
+from app.ai.web_research.policy import enforce_web_requirement
 from app.ai.workflow.continuation import make_continuation_pause_node
-from app.ai.workflow.contracts import AgentTransition, WorkflowRoutingException
+from app.ai.workflow.contracts import AgentTransition, RoutingDecision, WorkflowRoutingException
+from app.ai.workflow.errors import workflow_error
 from app.ai.workflow.finalization import make_finalize_node, make_validate_output_node
 from app.ai.workflow.planning_execution import PLANNING_NODE_NAMES
+from app.ai.workflow.routing import RoutingContext
 from app.ai.workflow.specialists import make_subgraph_specialist_wrapper
 from app.ai.workflow.state import WorkflowState
 
@@ -77,9 +80,9 @@ TOOL_STAGE_NODES: tuple[str, ...] = ()
 def make_route_node():
     """Build the single new-turn routing node.
 
-    The node calls ``RoutingService.route`` exactly once and returns a
-    ``Command``. On failure it records a typed error and goes to ``finalize``:
-    it never selects an agent, and never falls back to chat.
+    Ordinary conversations enter Chat directly. Context that can require a
+    specialist still goes through the model router. Both paths record the
+    same initial decision before a specialist executes.
     """
 
     async def route(state: dict[str, Any], runtime: Any) -> Command:
@@ -95,20 +98,24 @@ def make_route_node():
                     _routing_error("routing_provider_unavailable", request_id, "runtime_missing")
                 )
             routing_context = await _build_routing_context(context, state, inventory, request_id)
-            decision = await routing_service.route(
-                routing_context,
-                inventory,
-                user_id=state.get("user_id"),
-                model_request=state.get("model_request"),
-                request_id=request_id,
-                # The router runs inside the graph, so its model call streams
-                # like any other -- and it returns a `RoutingDecision`. Without
-                # this the raw control-plane JSON was published as the
-                # assistant's reply. The stream layer also refuses text from
-                # any non-answer node, so the leak cannot come back if this
-                # annotation is ever dropped.
-                run_config={"tags": ["internal"], "metadata": {"internal": True}},
-            )
+            decision = _ordinary_chat_decision(routing_context, state, inventory)
+            if decision is None:
+                if state.get("response_mode") == "answer_only":
+                    raise WorkflowRoutingException(
+                        workflow_error(
+                            "response_mode_conflict",
+                            request_id=request_id,
+                            details={"reason": "automatic_required"},
+                        )
+                    )
+                decision = await routing_service.route(
+                    routing_context,
+                    inventory,
+                    user_id=state.get("user_id"),
+                    model_request=state.get("model_request"),
+                    request_id=request_id,
+                    run_config={"tags": ["internal"], "metadata": {"internal": True}},
+                )
             target_node = inventory.resolve_node(decision.agent_id)
         except WorkflowRoutingException as exc:
             return Command(
@@ -142,6 +149,33 @@ def make_route_node():
         )
 
     return route
+
+
+def _ordinary_chat_decision(
+    context: RoutingContext, state: dict[str, Any], inventory: Any
+) -> RoutingDecision | None:
+    if not isinstance(context, RoutingContext) or not context.message.strip():
+        return None
+    if (
+        state.get("project_scoped")
+        or context.documents
+        or context.active_canvas is not None
+        or context.planning.planning_mode_enabled
+        or context.planning.has_existing_plan
+        or context.attachment_count
+        or context.custom_agents
+        or (context.previous_final_agent_id not in {None, "chat_agent"})
+        or {"documents", "custom_agents", "message"}.intersection(context.truncated_fields)
+        or not inventory.is_routable("chat_agent")
+    ):
+        return None
+    decision = enforce_web_requirement(
+        RoutingDecision(
+            agent_id="chat_agent", confidence=0.0, reason="Default conversation entry"
+        ),
+        context.message,
+    )
+    return None if decision.requires_web else decision
 
 
 async def _build_routing_context(

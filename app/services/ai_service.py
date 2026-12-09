@@ -145,17 +145,22 @@ class AIService:
             conversation = self.conversation_repository.get_by_id(UUID(request.conversation_id))
         except Exception:
             conversation = None
+        project_scoped = (
+            request.project_scoped or getattr(conversation, "project_id", None) is not None
+        )
         if self.project_context_service is None:
             return request.model_copy(
                 update={
                     "persona": sanitize_persona(
                         conversation.persona_prompt if conversation else None
-                    )
+                    ),
+                    "project_scoped": project_scoped,
                 }
             )
         return request.model_copy(
             update={
-                "persona": self.project_context_service.resolve_system_instruction(conversation)
+                "persona": self.project_context_service.resolve_system_instruction(conversation),
+                "project_scoped": project_scoped,
             }
         )
 

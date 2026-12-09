@@ -1,9 +1,11 @@
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from app.models.enums import PlanLifecycle
+
+ResponseMode = Literal["auto", "answer_only"]
 
 
 class InterruptDecisionType(str, Enum):
@@ -83,6 +85,8 @@ class WorkflowExecutionRequest(BaseModel):
     persona: str | None = None
     attachments: list[Any] | None = None
     model_request: dict[str, Any] | None = None
+    project_scoped: bool = False
+    response_mode: ResponseMode = "auto"
     planning: WorkflowPlanningContext = Field(default_factory=WorkflowPlanningContext)
     # Custom agents attached to this conversation, keyed by runtime id
     # ("custom_agent:<uuid>"). Empty when no custom agents are attached, which

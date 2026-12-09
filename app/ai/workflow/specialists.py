@@ -71,6 +71,7 @@ from app.ai.workflow.middleware import (
     ToolApprovalMiddleware,
     ToolExecutionMiddleware,
     WorkerToolScopeMiddleware,
+    _stream_writer,
     build_specialist_middleware,
 )
 from app.core.config import settings as app_settings
@@ -467,13 +468,21 @@ class SpecialistFactory:
                         and definition.model_config_key in _ANSWER_VISUAL_AGENT_KEYS
                     ),
                 )
-                grounding = parser.resolve(_final_text(produced))
+                draft = _final_text(produced)
+                answer_sources = build.web_research_session.answer_sources
+                if draft and answer_sources:
+                    writer = _stream_writer()
+                    if writer is not None:
+                        # The model round is complete and has produced a final
+                        # message. Only grounding and public output checks remain.
+                        writer({"type": "grounded_answer_draft", "text": draft})
+                grounding = parser.resolve(draft)
                 cites_a_source = bool(grounding.source_ids) or bool(
                     placed_descriptor_citations(
                         _turn_artifacts(build.tool_execution, produced), grounding.text
                     )
                 )
-                if build.web_research_session.answer_sources and not cites_a_source:
+                if answer_sources and not cites_a_source:
                     correction = HumanMessage(
                         content=(
                             "Your previous draft cannot be published because it did not cite an "
@@ -655,9 +664,11 @@ class SpecialistFactory:
         request: SpecialistRequest,
     ) -> SpecialistBuild:
         system_prompt = await _resolve(definition.system_prompt_factory, request)
-        tools = with_answer_authoring_tools(
-            await _resolve(definition.tool_factory, request) or [], definition, request
-        )
+        tools = []
+        if not request.extras.get("disable_tools"):
+            tools = with_answer_authoring_tools(
+                await _resolve(definition.tool_factory, request) or [], definition, request
+            )
         web_research_enabled = getattr(self._settings, "web_research_enabled", True)
         if not web_research_enabled:
             tools = [
@@ -674,6 +685,7 @@ class SpecialistFactory:
         if (
             self._web_research_service is not None
             and web_research_enabled
+            and request.state.get("response_mode") != "answer_only"
             and definition.model_config_key in {"chat", "search", "canvas"}
             and request.conversation_id
             and request.user_id
@@ -1210,6 +1222,8 @@ def _final_text(messages: list[Any]) -> str:
     """
     for message in reversed(messages):
         if getattr(message, "type", None) != "ai":
+            continue
+        if getattr(message, "tool_calls", None) or getattr(message, "invalid_tool_calls", None):
             continue
         text = getattr(message, "text", "") or ""
         if text.strip():

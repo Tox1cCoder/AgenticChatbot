@@ -603,6 +603,82 @@ async def test_first_text_reaches_the_client_before_the_source_completes():
 
 
 @pytest.mark.asyncio
+async def test_provisional_reply_is_reconciled_with_the_saved_answer(monkeypatch):
+    async def source():
+        yield make_event(
+            "message_delta", sequence=1, data={"text": "An interrupted", "provisional": True}
+        )
+        yield make_event(
+            "complete", sequence=2, data={"message": {"id": "m-1", "content": "The final answer."}}
+        )
+
+    direct = await direct_wire(source)
+    proxied = await proxy_wire(direct, monkeypatch)
+    record_fixture("reply-reconciled-direct", direct, requires=["data-answer-reconcile"])
+    record_fixture("reply-reconciled-proxied", proxied, requires=["data-answer-reconcile"])
+
+    for wire in (direct, proxied):
+        frames = payloads(wire)
+        reconciliations = [f["data"] for f in frames if f["type"] == "data-answer-reconcile"]
+        assert reconciliations == [{"messageId": "m-1", "content": "The final answer."}]
+        assert data_frames(wire).count("[DONE]") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("draft_enabled", [False, True])
+async def test_web_progress_precedes_search_and_is_replaced_on_the_wire(monkeypatch, draft_enabled):
+    from app.services.event_streaming.graph_public_projection import (
+        GraphPublicStreamProjector,
+        StreamProjectionContext,
+    )
+
+    question = "Tìm kiếm giá vàng"
+    progress = "Tôi sẽ tìm giá vàng và so sánh thông tin từ các nguồn."
+    answer = "Đây là thông tin đã đối chiếu từ các nguồn."
+
+    async def source():
+        projector = GraphPublicStreamProjector(
+            tool_end_events_from_node_state=lambda **_: iter(()),
+            suppress_internal_stream_chunks=True,
+            require_answer_visibility=True,
+        )
+        context = StreamProjectionContext(user_text=question)
+        tool = make_event(
+            "tool_call_available", sequence=1, tool_call_id="w1", tool_name="web_search",
+            data={"args": {"query": question, "progress_message": progress}},
+        )
+        for event in projector.map_event(tool, context):
+            yield event
+        yield make_event(
+            "tool_execution_end", sequence=2, tool_call_id="w1", tool_name="web_search",
+            data={"output": {"results": []}},
+        )
+        yield make_event(
+            "complete", sequence=3, data={"message": {"id": "m-1", "content": answer}}
+        )
+
+    direct = await direct_wire(source, state=_state(stream_web_answer_v1=draft_enabled))
+    proxied = await proxy_wire(direct, monkeypatch)
+    for origin, wire in (("direct", direct), ("proxied", proxied)):
+        frames = payloads(wire)
+        previews = [frame for frame in frames if frame["type"] == "data-answer-preview"]
+        assert [frame["data"] for frame in previews] == [
+            {"operation": "replace", "text": progress}, {"operation": "clear"},
+        ]
+        assert all(frame["transient"] for frame in previews)
+        tool = next(frame for frame in frames if frame["type"] == "tool-input-available")
+        final = next(frame for frame in frames if frame["type"] == "text-delta")
+        assert tool["input"] == {"query": question}
+        assert final["delta"] == answer
+        assert frames.index(previews[0]) < frames.index(tool) < frames.index(previews[1])
+        assert frames.index(previews[1]) < frames.index(final)
+        record_fixture(
+            f"research-progress-{origin}-draft-{draft_enabled}", wire,
+            requires=["data-answer-preview", "tool-input-available"], sdk_text=answer,
+        )
+
+
+@pytest.mark.asyncio
 async def test_malformed_upstream_frame_fixture_is_an_explicit_error(monkeypatch):
     upstream = (
         'data: {"type":"start","messageId":"m-1"}\n\n'

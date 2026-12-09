@@ -28,6 +28,7 @@ from app.core.exceptions import CustomHTTPException, PauseReason
 from app.core.response_constants import (
     ERROR_RESPONSE_AFTER_RESUME,
     NO_RESPONSE_GENERATED,
+    REPLY_ONLY_CONFLICT_MESSAGE,
     UNKNOWN_ERROR,
     build_bot_metadata,
     externalize_metadata_images,
@@ -406,6 +407,7 @@ class _UserTurn:
     resolved_user_id: UUID | None = None
     sanitized_persona: str | None = None
     workflow_request: WorkflowExecutionRequest | None = None
+    needs_title: bool = False
     title_task: asyncio.Task | None = None
     bot_response: Any = None
     bot_message_persisted: bool = False
@@ -1948,6 +1950,16 @@ class MessageService(IMessageService):
                 conversation_id=message_create_data.conversation_id,
                 user_id=resolved_user_id,
             )
+            response_error = getattr(bot_response, "error", None)
+            if (
+                isinstance(response_error, dict)
+                and response_error.get("code") == "response_mode_conflict"
+            ):
+                raise CustomHTTPException(
+                    status_code=409,
+                    detail=REPLY_ONLY_CONFLICT_MESSAGE,
+                    error_code="response_mode_conflict",
+                )
 
             if interrupt_payload:
                 user_message_read = MessageRead.model_validate(created_message)
@@ -2229,6 +2241,8 @@ class MessageService(IMessageService):
             event = await self._anext_user_turn_event(turn, stop_watch, raw_event)
             if event is None:
                 break
+            if event.type == "agent_selected":
+                self._start_turn_title(turn, message_create_data.content)
             if event.type in ("interrupt", "continuation_available"):
                 async for paused_event in self._apause_user_turn(turn, event):
                     yield paused_event
@@ -2274,17 +2288,11 @@ class MessageService(IMessageService):
             message_create_data.conversation_id
         )
         default_titles = {"New Conversation", "Untitled", ""}
-        needs_title = conversation is not None and (
+        turn.needs_title = conversation is not None and (
             conversation.title in default_titles or conversation.title is None
         )
-        if needs_title:
-            turn.title_task = asyncio.create_task(
-                self._generate_title_async(
-                    message_create_data.conversation_id,
-                    message_create_data.content,
-                    user_id=turn.user_id,
-                )
-            )
+        if getattr(message_create_data, "response_mode", "auto") != "answer_only":
+            self._start_turn_title(turn, message_create_data.content)
 
         (
             turn.resolved_user_id,
@@ -2297,6 +2305,12 @@ class MessageService(IMessageService):
             user_message_id=turn.user_message_id,
             assistant_message_id=turn.bot_message_id,
         )
+
+    def _start_turn_title(self, turn: _UserTurn, content: str) -> None:
+        if turn.needs_title and turn.title_task is None:
+            turn.title_task = asyncio.create_task(
+                self._generate_title_async(turn.conversation_id, content, user_id=turn.user_id)
+            )
 
     @staticmethod
     async def _stop_requested_durably(
@@ -2525,6 +2539,27 @@ class MessageService(IMessageService):
         Settles the row on every outcome, because its caller runs it to
         completion and stops watching it once cancelled.
         """
+        response_error = getattr(turn.bot_response, "error", None)
+        if (
+            isinstance(response_error, dict)
+            and response_error.get("code") == "response_mode_conflict"
+        ):
+            turn.cancel_title_task()
+            turn.inflight.resolve(None)
+            turn.registry.remove(turn.registry_key)
+            await self._amark_generation_failed(
+                turn.generation, user_id=turn.owner_id, terminal_reason="response_mode_conflict"
+            )
+            return None, make_event(
+                "error",
+                sequence=turn.next_sequence(),
+                conversation_id=str(turn.conversation_id),
+                data={
+                    "error": REPLY_ONLY_CONFLICT_MESSAGE,
+                    "error_code": "response_mode_conflict",
+                    "status_code": 409,
+                },
+            )
         try:
             bot_message = await self._persist_completed_workflow_response(
                 conversation_id=turn.conversation_id,
@@ -4923,6 +4958,8 @@ class MessageService(IMessageService):
             persona=sanitized_persona,
             attachments=attachments,
             model_request=model_request,
+            project_scoped=getattr(conversation, "project_id", None) is not None,
+            response_mode=getattr(message_create_data, "response_mode", "auto"),
             planning=planning_context,
             custom_agents=custom_agents_state,
             user_message_id=str(user_message_id) if user_message_id else None,

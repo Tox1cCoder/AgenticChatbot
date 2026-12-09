@@ -6,6 +6,7 @@ from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field
 
 from app.models.enums import PlanLifecycle
+from app.schemas.workflow import ResponseMode
 
 
 class AgentType(str, Enum):
@@ -126,6 +127,8 @@ class WorkflowExecutionRequest(BaseModel):
     persona: str | None = None
     attachments: list[Any] | None = None
     model_request: dict[str, Any] | None = None
+    project_scoped: bool = False
+    response_mode: ResponseMode = "auto"
     planning: WorkflowPlanningContext = Field(default_factory=WorkflowPlanningContext)
     # Resolved per-conversation custom agents keyed by runtime id
     # ("custom_agent:<uuid>"). Empty preserves all existing behavior.

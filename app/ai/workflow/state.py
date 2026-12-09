@@ -3,7 +3,7 @@
 ``WorkflowState`` replaces the pre-v2 mutable routing field with three
 separate concerns:
 
-* ``routing_decision`` — the immutable, model-owned decision for the new turn.
+* ``routing_decision`` — the immutable entry decision for the new turn.
 * ``active_agent_id`` — who is executing right now.
 * ``agent_history`` — the append-only audit trail of accepted transitions.
 
@@ -33,6 +33,7 @@ from app.ai.workflow.contracts import (
     WorkerResult,
     WorkflowError,
 )
+from app.schemas.workflow import ResponseMode
 
 __all__ = [
     "CHECKPOINT_THREAD_PREFIX",
@@ -184,6 +185,8 @@ class WorkflowState(TypedDict):
     persona: NotRequired[str | None]
     attachments: NotRequired[list[Any] | None]
     model_request: NotRequired[dict[str, Any] | None]
+    project_scoped: NotRequired[bool]
+    response_mode: NotRequired[ResponseMode]
     custom_agents: NotRequired[dict[str, Any] | None]
     user_message_id: NotRequired[str | None]
     assistant_message_id: NotRequired[str | None]

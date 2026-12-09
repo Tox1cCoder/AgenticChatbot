@@ -8,12 +8,13 @@ server-owned outcome back to the parent graph.
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.tools import tool
 
 from app.ai.schemas import AgentType
@@ -147,6 +148,148 @@ async def test_specialist_answers_through_a_real_create_agent_subgraph():
     assert outcome.provenance.output_policy_ids == ("public_content",)
 
 
+@pytest.mark.parametrize("reply_only", [True, False])
+async def test_public_answer_text_depends_on_the_actual_tool_offer(reply_only):
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    from app.services.event_streaming.graph_public_projection import (
+        GraphPublicStreamProjector,
+        StreamProjectionContext,
+    )
+    from app.services.event_streaming.langchain_v3 import iter_v3_events_from_graph
+
+    release = asyncio.Event()
+
+    class StreamingModel(ScriptedChatModel):
+        async def _astream(self, messages, **kwargs):
+            if self.bound_tools and not isinstance(messages[-1], ToolMessage):
+                yield ChatGenerationChunk(message=AIMessageChunk(content="Premature claim."))
+                yield ChatGenerationChunk(
+                    message=AIMessageChunk(
+                        content="",
+                        tool_call_chunks=[
+                            {"index": 0, "id": "lookup", "name": "local_lookup", "args": "{}"}
+                        ],
+                    )
+                )
+                return
+            yield ChatGenerationChunk(message=AIMessageChunk(content="Four"))
+            if reply_only:
+                await asyncio.wait_for(release.wait(), timeout=3)
+            yield ChatGenerationChunk(message=AIMessageChunk(content=" is the answer."))
+
+    @tool
+    def local_lookup() -> str:
+        """Return information from a local source."""
+        return "Four"
+
+    model = StreamingModel()
+    factory = _factory(model, tools=[local_lookup])
+
+    async def chat_agent(state):
+        outcome = await factory.invoke(
+            _request(
+                messages=state["messages"],
+                state={"response_mode": "answer_only" if reply_only else "auto"},
+                extras={"disable_tools": reply_only},
+            )
+        )
+        assert outcome.response.message.content == "Four is the answer."
+        return {}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("chat_agent", chat_agent)
+    builder.add_edge(START, "chat_agent")
+    builder.add_edge("chat_agent", END)
+    projector = GraphPublicStreamProjector(
+        tool_end_events_from_node_state=lambda **_: iter(()),
+        suppress_internal_stream_chunks=True,
+        require_answer_visibility=True,
+    )
+    context = StreamProjectionContext()
+    chunks = []
+    offered_tools = []
+    async for event in iter_v3_events_from_graph(
+        builder.compile(), {"messages": [HumanMessage(content="What is 2+2?")]}, config=None
+    ):
+        for public_event in projector.map_event(event, context):
+            if public_event.type == "message_delta":
+                chunks.append(public_event.data["text"])
+                release.set()
+            if public_event.type == "tool_call_available":
+                offered_tools.append(public_event.tool_name)
+
+    if reply_only:
+        assert chunks == ["Four", " is the answer."]
+        assert offered_tools == []
+        assert model.bound_tools == []
+    else:
+        assert chunks == []
+        assert offered_tools == ["local_lookup"]
+
+
+async def test_grounded_draft_follows_a_completed_tool_capable_model_round():
+    from langgraph.graph import END, START, MessagesState, StateGraph
+
+    from app.ai.web_research.service import WebResearchService
+    from app.services.event_streaming.graph_public_projection import (
+        GraphPublicStreamProjector,
+        StreamProjectionContext,
+    )
+    from app.services.event_streaming.langchain_v3 import iter_v3_events_from_graph
+
+    @tool
+    def web_open(url: str) -> str:
+        """Open a web page."""
+        raise AssertionError("The carried evidence is already sufficient")
+
+    factory = _factory(
+        scripted_model([AIMessage(content="The record says four [[source:S1]].")]),
+        tools=[web_open],
+        web_research_service=WebResearchService(),
+    )
+
+    async def chat_agent(state):
+        outcome = await factory.invoke(
+            _request(
+                messages=state["messages"],
+                user_id="aeca1316-ac6a-4b55-ae04-07e56fc04d17",
+                conversation_id="bb66dab1-3cb1-44ca-afeb-fcb8f12ec289",
+                state={
+                    "carried_web_sources": [
+                        {
+                            "source_id": "S1", "url": "https://example.test/record",
+                            "snippet": "The value is four.", "status": "search_result",
+                            "provider": "test", "query_index": 1,
+                        }
+                    ],
+                },
+            )
+        )
+        assert outcome.provenance.web_sources[0]["source_id"] == "S1"
+        return {}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("chat_agent", chat_agent)
+    builder.add_edge(START, "chat_agent")
+    builder.add_edge("chat_agent", END)
+    projector = GraphPublicStreamProjector(
+        tool_end_events_from_node_state=lambda **_: iter(()),
+        suppress_internal_stream_chunks=True,
+        require_answer_visibility=True,
+    )
+    context = StreamProjectionContext()
+    visible = []
+    async for event in iter_v3_events_from_graph(
+        builder.compile(), {"messages": [HumanMessage(content="What does it say?")]}, config=None
+    ):
+        visible.extend(projector.map_event(event, context))
+
+    assert [(event.type, event.data["text"]) for event in visible] == [
+        ("answer_preview", "The record says four [[source:S1]].")
+    ]
+
+
 async def test_worker_parent_context_reaches_real_model_as_untrusted_human_input():
     task = WorkerTask(
         dispatch_id="dispatch-1", task_id="task-1", position=0,
@@ -212,6 +355,27 @@ async def test_intermediate_tool_turn_is_private_not_the_public_answer():
     # The tool-calling turn and the ToolMessage stay in private provenance.
     private_types = {type(message).__name__ for message in outcome.provenance.private_messages}
     assert "ToolMessage" in private_types
+
+
+async def test_empty_final_round_does_not_promote_tool_round_text():
+    @tool
+    def lookup() -> str:
+        """Look up a value."""
+        return "done"
+
+    model = scripted_model(
+        [
+            AIMessage(
+                content="I'll look this up.",
+                tool_calls=[{"id": "c1", "name": "lookup", "args": {}}],
+            ),
+            AIMessage(content=""),
+        ]
+    )
+
+    outcome = await _factory(model, tools=[lookup]).invoke(_request())
+
+    assert outcome.response.message.content == ""
 
 
 async def test_a_public_hard_limit_propagates_without_authoring_assistant_text():

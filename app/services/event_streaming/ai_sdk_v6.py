@@ -236,6 +236,7 @@ class AISDKV6StreamState:
         self.preview_active = False
         self.stream_web_answer_v1 = bool(stream_web_answer_v1)
         self.web_answer_streamed = False
+        self.provisional_answer_streamed = False
         # The draft as the SDK holds it, to tell whether reconciliation changed it.
         self.streamed_draft = ""
         self.web_repair_mode = False
@@ -317,10 +318,14 @@ class AISDKV6StreamAdapter:
             async with contextlib.aclosing(self._events_with_heartbeats()) as events:
                 async for event in events:
                     received_at = time.monotonic()
+                    is_progress = (
+                        event.type == "answer_preview" and event.data.get("phase") == "progress"
+                    )
                     async with contextlib.aclosing(self._map_event(event)) as frames:
                         async for chunk in frames:
                             frame = self._within_ceiling(chunk)
-                            self._observe_first_answer(frame, received_at)
+                            if not is_progress:
+                                self._observe_first_answer(frame, received_at)
                             yield frame
                     if event.type in {"complete", "interrupt", "error"}:
                         break
@@ -397,6 +402,7 @@ class AISDKV6StreamAdapter:
         needs_reconcile = (
             state.web_answer_streamed
             or state.visual_markers_withheld
+            or (state.provisional_answer_streamed and (content or "") != state.streamed_draft)
             or (visual_content and state.any_text_delta and content != state.streamed_draft)
         )
         if needs_reconcile and not state.web_reconciled:
@@ -538,7 +544,11 @@ class AISDKV6StreamAdapter:
         if etype == "answer_preview" and state.answer_settled:
             return  # a preview after the authoritative answer is stale
 
-        if state.stream_web_answer_v1 and etype == "answer_preview":
+        if (
+            state.stream_web_answer_v1
+            and etype == "answer_preview"
+            and data.get("phase") != "progress"
+        ):
             operation = data.get("operation")
             if operation == "clear":
                 if state.web_answer_streamed:
@@ -555,6 +565,9 @@ class AISDKV6StreamAdapter:
             chunk = data.get("text")
             if operation not in {"replace", "append"} or not isinstance(chunk, str) or not chunk:
                 return
+            if state.preview_active:
+                for frame in self._preview_clear_frames():
+                    yield frame
             if operation == "replace" and state.web_answer_streamed:
                 state.web_repair_mode = True
             if state.web_repair_mode:
@@ -625,6 +638,7 @@ class AISDKV6StreamAdapter:
         if etype == "message_delta":
             delta = state.answer_text(data.get("text") or "")
             if delta:
+                state.provisional_answer_streamed |= bool(data.get("provisional"))
                 state.any_text_delta = True
                 state.streamed_draft += delta
                 yield _sse({"type": "text-delta", "id": state.text_id, "delta": delta})

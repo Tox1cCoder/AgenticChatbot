@@ -41,6 +41,7 @@ RETRIABLE_BY_DEFAULT: dict[WorkflowErrorCode, bool] = {
     "routing_provider_unavailable": True,
     "routing_invalid_output": True,
     "routing_target_unavailable": True,
+    "response_mode_conflict": False,
     "agent_execution_limit": False,
     "tool_execution_failed": False,
     "response_validation_failed": False,
