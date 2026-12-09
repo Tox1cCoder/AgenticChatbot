@@ -26,6 +26,12 @@ logger = logging.getLogger(__name__)
 AGENT_CONFIG = {
     "router": {
         "model": settings.router_model,
+        # An unset provider keeps automatic selection for existing deployments.
+        "provider": (
+            settings.router_provider.strip().lower()
+            if "router_provider" in settings.model_fields_set
+            else None
+        ),
         "temperature": 1.0,
     },
     "chat": {

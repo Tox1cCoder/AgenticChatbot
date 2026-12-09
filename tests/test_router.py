@@ -6,7 +6,8 @@ Semantic routing behavior is covered by ``tests/test_routing_service.py``.
 from __future__ import annotations
 
 import pathlib
-from types import SimpleNamespace
+
+import pytest
 
 
 def test_structured_router_prompt_is_owned_by_the_routing_module():
@@ -115,9 +116,16 @@ def test_router_no_longer_exposes_stickiness_helpers():
     assert "_match_explicit_custom_agent" not in source
 
 
-def test_legacy_router_settings_still_resolve():
-    from app.core.config import settings
+@pytest.mark.parametrize(
+    ("provider", "expected_model"),
+    [("gemini", "gemini-3.5-flash-lite"), ("openai", "gpt-6-luna")],
+)
+def test_router_model_defaults_to_a_lightweight_model_for_its_provider(
+    monkeypatch, provider, expected_model
+):
+    from app.core.config import Settings
 
-    assert settings.router_model
-    assert settings.router_provider == "gemini"
-    assert isinstance(SimpleNamespace(model=settings.router_model).model, str)
+    for name in ("ROUTER_MODEL", "router_model"):
+        monkeypatch.delenv(name, raising=False)
+    settings = Settings(_env_file=None, router_provider=provider)
+    assert settings.router_model == expected_model

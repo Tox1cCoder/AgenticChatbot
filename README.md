@@ -398,7 +398,8 @@ The API resolves both keys at startup, right after the migrations, and each Cele
 | `RAG_AGENT_MODEL` | `gemini-3.1-pro-preview` | |
 | `CHAT_AGENT_MODEL` | `gemini-3-flash-preview` | |
 | `SEARCH_AGENT_MODEL` | `gemini-3-flash-preview` | |
-| `ROUTER_MODEL` | `gemini-3-flash-preview` | Request routing |
+| `ROUTER_PROVIDER` | Automatic | Set `gemini` or `openai` to select the routing provider explicitly |
+| `ROUTER_MODEL` | `gemini-3.5-flash-lite` for Gemini, `gpt-6-luna` for OpenAI | Optional override for the routing model |
 | `IMAGE_GENERATOR_TOOL_MODEL` | `gemini-3-flash-preview` | Image-agent tool calling |
 | `CANVAS_AGENT_MODEL` | `gemini-3.1-pro-preview` | Canvas agent default |
 | `SUGGESTION_MODEL` | `gemini-3-flash-preview` | Follow-up suggestions |

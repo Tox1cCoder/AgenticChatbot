@@ -4642,13 +4642,21 @@ def _model_reasoning_options(
     provider_snapshot: dict[str, Any], model_id: str
 ) -> tuple[str, list[str | None]]:
     """Return the selected model's exact native reasoning choices."""
+    from app.ai.reasoning_controls import resolve_reasoning_control
+
     for model in _provider_models(provider_snapshot):
         if str(model.get("id") or "").strip() != str(model_id or "").strip():
             continue
         control = model.get("reasoningControl") or model.get("reasoning_control") or {}
         label = str(control.get("displayLabel") or control.get("display_label") or "Reasoning")
         levels = [str(value).strip() for value in control.get("levels") or [] if str(value).strip()]
-        return label, [None, *levels]
+        if levels:
+            return label, [None, *levels]
+        break
+    provider = provider_snapshot.get("providerType") or provider_snapshot.get("provider_type")
+    if provider:
+        fallback = resolve_reasoning_control(str(provider), model_id)
+        return fallback.display_label, [None, *fallback.levels]
     return "Reasoning", [None]
 
 

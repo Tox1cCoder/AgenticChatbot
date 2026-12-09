@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 
+from app.ai.agent_config import AGENT_CONFIG
 from app.api.model_config import AgentModelConfigPatch
 from app.models.agent_model_config import AgentModelConfig
 from app.repositories.agent_model_config import AgentModelConfigRepository
@@ -56,6 +57,45 @@ def test_custom_openai_model_does_not_require_a_vision_name_match() -> None:
     capabilities = service._build_capabilities("openai", "custom-chat-model", {})
 
     assert capabilities["supports_vision"] is True
+
+
+def test_runtime_router_uses_configured_provider_and_model(monkeypatch) -> None:
+    service, _ = _service()
+    monkeypatch.setitem(
+        AGENT_CONFIG,
+        "router",
+        {"provider": "openai", "model": "gpt-4.1-mini", "temperature": 1.0},
+    )
+
+    resolved = service.resolve_runtime_config(
+        USER_ID,
+        "router",
+        require_capabilities=frozenset({"supports_structured_output"}),
+        allow_provider_fallback=False,
+    )
+
+    assert (resolved.provider, resolved.model) == ("openai", "gpt-4.1-mini")
+
+
+def test_openai_only_account_uses_the_lightweight_router_default(monkeypatch) -> None:
+    service, _ = _service()
+    monkeypatch.setitem(
+        AGENT_CONFIG,
+        "router",
+        {"model": "gemini-3.5-flash-lite", "temperature": 1.0},
+    )
+    service.provider_service.get_cached_provider_status.side_effect = lambda _user, name: (
+        _snapshot("openai") if name == "openai" else {"configured": False, "models": []}
+    )
+
+    resolved = service.resolve_runtime_config(
+        USER_ID,
+        "router",
+        require_capabilities=frozenset({"supports_structured_output"}),
+        allow_provider_fallback=False,
+    )
+
+    assert (resolved.provider, resolved.model) == ("openai", "gpt-6-luna")
 
 
 def test_explicit_null_survives_patch_serialization() -> None:

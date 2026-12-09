@@ -125,6 +125,8 @@ class ReasoningNormalizedChatGoogleGenerativeAI(ChatGoogleGenerativeAI):
     than callables, which is a property of the adapter and not a guarantee.
     """
 
+    extra_high_thinking: bool = False
+
     def _prepare_request(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         # ``_prepare_request`` is the only seam that carries this. A constructor
         # kwarg is diverted into ``model_kwargs`` and never reaches the request,
@@ -136,6 +138,18 @@ class ReasoningNormalizedChatGoogleGenerativeAI(ChatGoogleGenerativeAI):
             "automatic_function_calling",
             types.AutomaticFunctionCallingConfig(disable=True),
         )
+        if self.extra_high_thinking:
+            # GenerateContent accepts XHIGH on Gemini 4 Neon and Hydrogen. The
+            # pinned SDK's ThinkingLevel enum still stops at HIGH. Use its
+            # per-request body extension while retaining the SDK's transport.
+            options = types.HttpOptions.model_validate(kwargs.get("http_options") or {})
+            extra_body = dict(options.extra_body or {})
+            generation = dict(extra_body.get("generationConfig") or {})
+            thinking = dict(generation.get("thinkingConfig") or {})
+            thinking["thinkingLevel"] = "XHIGH"
+            generation["thinkingConfig"] = thinking
+            extra_body["generationConfig"] = generation
+            kwargs["http_options"] = options.model_copy(update={"extra_body": extra_body})
         return super()._prepare_request(*args, **kwargs)
 
     def _stream(self, *args: Any, **kwargs: Any) -> Iterator[ChatGenerationChunk]:

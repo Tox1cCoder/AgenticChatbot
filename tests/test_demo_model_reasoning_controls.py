@@ -47,6 +47,20 @@ def test_unknown_model_only_offers_provider_default() -> None:
     assert helper({"models": []}, "custom-model") == ("Reasoning", [None])
 
 
+def test_known_custom_model_offers_reasoning_before_catalog_sync() -> None:
+    helper = _load_helpers()["_model_reasoning_options"]
+    assert helper({"providerType": "openai", "models": []}, "gpt-6.1-terra") == (
+        "Reasoning effort",
+        [None, "none", "low", "medium", "high", "xhigh", "max"],
+    )
+
+
+def test_supported_gemini_model_gets_its_documented_levels_in_catalog() -> None:
+    service = ProviderService(provider_repository=MagicMock())
+    model = service._normalize_gemini_model("gemini-3.1-flash-lite", None, [], True)
+    assert model["reasoning_control"]["levels"] == ["minimal", "low", "medium", "high"]
+
+
 def test_catalog_descriptor_reaches_streamlit_reasoning_options() -> None:
     service = ProviderService(provider_repository=MagicMock())
     raw_model = service._normalize_gemini_model(

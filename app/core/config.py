@@ -13,6 +13,11 @@ from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
+DEFAULT_ROUTER_MODELS = {
+    "gemini": "gemini-3.5-flash-lite",
+    "openai": "gpt-6-luna",
+}
+
 # Load .env from the workspace root
 dotenv_path = Path(__file__).parent.parent.parent / ".env"
 if dotenv_path.exists():
@@ -409,6 +414,10 @@ class Settings(BaseSettings):
         default=60,
         description="Timeout for OpenAI API requests in seconds",
     )
+    openai_use_responses_api: bool = Field(
+        default=True,
+        description="Use Responses for OpenAI chat. Disable for a Chat Completions-only gateway.",
+    )
     provider_retry_attempts: int = Field(
         default=3,
         description="Number of retry attempts for provider API calls before fallback",
@@ -433,16 +442,19 @@ class Settings(BaseSettings):
     rag_agent_model: str = Field(default="gemini-3.1-pro-preview")
     chat_agent_model: str = Field(default="gemini-3-flash-preview")
     search_agent_model: str = Field(default="gemini-3-flash-preview")
-    router_model: str = Field(
-        default="gemini-3-flash-preview",
-        description="Model identifier used for request routing",
-    )
     router_provider: str = Field(
         default="gemini",
         description=(
-            "Provider used for request routing. Must have an installed LangChain "
-            "adapter with structured-output support; validated at startup."
+            "Explicit provider for ROUTER_MODEL. If unset, runtime selection uses "
+            "the account's available providers. An explicitly configured provider "
+            "must have an installed adapter with structured-output support."
         ),
+    )
+    router_model: str = Field(
+        default_factory=lambda data: DEFAULT_ROUTER_MODELS.get(
+            data["router_provider"].strip().lower(), DEFAULT_ROUTER_MODELS["gemini"]
+        ),
+        description="Model identifier used for request routing. Defaults by provider.",
     )
     routing_timeout_seconds: float = Field(
         default=8.0,
@@ -467,12 +479,9 @@ class Settings(BaseSettings):
     router_thinking_level: str = Field(
         default="low",
         description=(
-            "Gemini 3 thinking level for the router, mirroring "
-            "chat_agent_thinking_level. Routing is classification against a "
-            "fixed inventory, not synthesis, and gemini-3-flash-preview's own "
-            "default level is 'high' -- which nothing overrode, so the router "
-            "reasoned at that level behind a single-digit-second deadline. An "
-            "effort configured for the router agent still wins over this."
+            "Provider-native reasoning level for request routing. Low keeps "
+            "classification within the routing deadline. An explicit request "
+            "effort takes precedence."
         ),
     )
     routing_max_attempts: int = Field(

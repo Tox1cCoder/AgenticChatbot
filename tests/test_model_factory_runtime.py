@@ -30,6 +30,17 @@ def _runtime(
     )
 
 
+def test_gemini_4_extra_high_is_in_the_provider_request():
+    model = ModelFactory.create_model_from_runtime(
+        _runtime(provider="gemini", model="gemini-4-neon", reasoning_effort="xhigh")
+    )
+    request = model._prepare_request([HumanMessage(content="Say hello.")])
+    assert request["config"].http_options.extra_body["generationConfig"]["thinkingConfig"] == {
+        "thinkingLevel": "XHIGH"
+    }
+    assert request["config"].thinking_config.include_thoughts is True
+
+
 @pytest.fixture
 def captured_openai(monkeypatch):
     captured = {}
@@ -52,7 +63,15 @@ def test_default_gpt_56_reasoning_uses_responses_api(captured_openai):
     assert captured_openai["reasoning"] == {"summary": "auto"}
 
 
-async def test_gpt_61_sol_default_reasoning_and_tools_use_responses_on_the_wire(monkeypatch):
+@pytest.mark.parametrize(
+    ("model_name", "expected_reasoning"),
+    [
+        ("gpt-6.1-sol", {"summary": "auto"}),
+        ("gpt-6.2-sol", {"summary": "auto"}),
+        ("provider-new-model-123", None),
+    ],
+)
+async def test_tools_use_responses_on_the_wire(monkeypatch, model_name, expected_reasoning):
     """The real LangChain/OpenAI clients must not send tools to Chat Completions."""
     monkeypatch.setenv("LANGSMITH_TRACING", "false")
     monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
@@ -78,7 +97,7 @@ async def test_gpt_61_sol_default_reasoning_and_tools_use_responses_on_the_wire(
                 "id": "resp_test",
                 "object": "response",
                 "created_at": 1,
-                "model": "gpt-6.1-sol",
+                "model": model_name,
                 "status": "completed",
                 "output": [
                     {
@@ -100,7 +119,7 @@ async def test_gpt_61_sol_default_reasoning_and_tools_use_responses_on_the_wire(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         model = ModelFactory.create_model_from_runtime(
-            _runtime(model="gpt-6.1-sol"),
+            _runtime(model=model_name),
             http_async_client=client,
         )
         response = await model.bind_tools([lookup]).ainvoke([HumanMessage(content="Hello")])
@@ -110,7 +129,8 @@ async def test_gpt_61_sol_default_reasoning_and_tools_use_responses_on_the_wire(
     payload = json.loads(requests[0].content)
     assert payload["tools"][0]["type"] == "function"
     assert payload["tools"][0]["name"] == "lookup"
-    assert payload["reasoning"] == {"summary": "auto"}
+    assert payload.get("reasoning") == expected_reasoning
+    assert "temperature" not in payload
     assert "Ready." in str(response.content)
 
 
@@ -121,23 +141,41 @@ def test_explicit_openai_reasoning_uses_responses_api_and_preserves_effort(captu
     assert captured_openai["reasoning"] == {"effort": "high", "summary": "auto"}
 
 
-def test_explicit_none_keeps_tool_compatible_chat_completions(captured_openai):
+def test_gpt_6_luna_low_reasoning_uses_responses_without_temperature():
+    model = ModelFactory.create_model_from_runtime(
+        _runtime(model="gpt-6-luna", reasoning_effort="low"),
+    )
+    assert model.use_responses_api is True
+    assert model.reasoning["effort"] == "low"
+    assert model.temperature is None
+
+
+def test_explicit_none_uses_responses_without_summary(captured_openai):
     ModelFactory.create_model_from_runtime(_runtime(reasoning_effort="none"))
 
-    assert captured_openai.get("use_responses_api") is not True
-    assert captured_openai["reasoning_effort"] == "none"
+    assert captured_openai["use_responses_api"] is True
+    assert captured_openai["reasoning"] == {"effort": "none"}
 
 
-def test_non_reasoning_openai_model_does_not_force_responses_api(captured_openai):
+def test_non_reasoning_openai_model_uses_responses_without_reasoning(captured_openai):
     ModelFactory.create_model_from_runtime(_runtime(model="gpt-4o"))
 
-    assert captured_openai.get("use_responses_api") is not True
+    assert captured_openai["use_responses_api"] is True
+    assert "reasoning" not in captured_openai
 
 
-def test_provider_default_none_does_not_force_responses_api(captured_openai):
+def test_provider_default_none_keeps_reasoning_parameters_unset(captured_openai):
     ModelFactory.create_model_from_runtime(_runtime(model="gpt-5.4"))
 
-    assert captured_openai.get("use_responses_api") is not True
+    assert captured_openai["use_responses_api"] is True
+    assert "reasoning" not in captured_openai
+
+
+def test_gemini_flash_lite_uses_fixed_sampling():
+    model = ModelFactory.create_model_from_runtime(
+        _runtime(provider="gemini", model="gemini-3.5-flash-lite", reasoning_effort="low"),
+    )
+    assert model.temperature is None
 
 
 def test_gemini_runtime_reasoning_reaches_provider_constructor(monkeypatch):

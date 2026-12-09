@@ -96,6 +96,5 @@ def test_reasoning_off_asks_for_nothing(captured):
     """``none`` must not smuggle reasoning back in through the summary."""
     ModelFactory.create_model_from_runtime(_runtime("openai", "gpt-5.6-luna", "none"))
 
-    assert captured.get("use_responses_api") is not True
-    assert captured["reasoning_effort"] == "none"
-    assert "reasoning" not in captured
+    assert captured["use_responses_api"] is True
+    assert captured["reasoning"] == {"effort": "none"}

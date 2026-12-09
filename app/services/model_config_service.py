@@ -21,6 +21,7 @@ from uuid import UUID
 from app.ai.agent_config import AGENT_CONFIG
 from app.ai.model_context import resolve_model_context_window
 from app.ai.reasoning_controls import validate_reasoning_effort
+from app.core.config import DEFAULT_ROUTER_MODELS
 from app.core.runtime_modeling import (
     ResolvedRuntimeModelConfig,
     RuntimeFallbackConfig,
@@ -237,12 +238,16 @@ class ModelConfigService(IRuntimeModelResolver):
         provider_snapshots: Mapping[str, dict[str, Any]],
     ) -> dict[str, Any]:
         default_config = _default_agent_config(agent_key)
-        provider = self._select_default_provider(provider_snapshots)
+        configured_provider = AGENT_CONFIG.get(agent_key, {}).get("provider")
+        provider = configured_provider or self._select_default_provider(provider_snapshots)
         provider_snapshot = provider_snapshots.get(provider, {})
         default_model = str(default_config.get("model") or "").strip()
 
-        if provider == "openai":
-            default_model = self._pick_catalog_model(provider_snapshot, default_model)
+        if provider == "openai" and not configured_provider:
+            if agent_key == "router":
+                default_model = DEFAULT_ROUTER_MODELS[provider]
+            else:
+                default_model = self._pick_catalog_model(provider_snapshot, default_model)
 
         default_config.update(
             {

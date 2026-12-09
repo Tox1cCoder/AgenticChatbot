@@ -45,26 +45,41 @@ _GEMINI_BUDGET_RULES = (
 
 # Ordered most-specific-first so Pro variants never inherit a broader family.
 _GEMINI_RULES = (
+    (("gemini-4-neon", "gemini-4-hydrogen"), ("low", "medium", "high", "xhigh"), "high"),
+    (
+        ("gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "gemini-3.7-flash"),
+        ("low", "medium", "high"),
+        "medium",
+    ),
     (("gemini-3.6-flash",), ("minimal", "low", "medium", "high"), "medium"),
     (("gemini-3.5-flash-lite",), ("minimal", "low", "medium", "high"), "minimal"),
     (("gemini-3.5-flash",), ("minimal", "low", "medium", "high"), "medium"),
     (("gemini-3.1-pro-preview",), ("low", "medium", "high"), "high"),
     (("gemini-3.1-flash-lite-image",), ("minimal", "high"), "minimal"),
+    (("gemini-3.1-flash-lite",), ("minimal", "low", "medium", "high"), "minimal"),
     (("gemini-3-flash-preview",), ("minimal", "low", "medium", "high"), "high"),
     (("gemini-3-pro-preview",), ("low", "high"), "high"),
+    (("gemini-robotics-er-2-preview",), ("minimal", "low", "medium", "high"), "high"),
     (("gemini-pro-latest",), ("low", "medium", "high"), None),
 )
 
 _OPENAI_RULES = (
-    # Tool calls require Responses; default reasoning must select that transport.
-    # https://developers.openai.com/api/docs/models/gpt-6.1-sol
-    (("gpt-6.1-sol",), ("low", "medium", "high", "xhigh", "max"), "medium"),
+    (
+        ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra"),
+        ("low", "medium", "high", "xhigh", "max"),
+        "medium",
+    ),
+    (
+        ("gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6"),
+        ("none", "low", "medium", "high", "xhigh", "max"),
+        "medium",
+    ),
     (("o1-pro",), ("high",), "high"),
     (("o1", "o3", "o4-mini"), ("low", "medium", "high"), "medium"),
     (("gpt-5.5-pro", "gpt-5.4-pro", "gpt-5.2-pro"), ("medium", "high", "xhigh"), "medium"),
     (("gpt-5-pro",), ("high",), "high"),
-    (("gpt-5.6",), ("none", "low", "medium", "high", "xhigh", "max"), "medium"),
     (("gpt-5.5",), ("none", "low", "medium", "high", "xhigh"), "medium"),
+    (("gpt-5.3-codex", "gpt-5.2-codex"), ("low", "medium", "high", "xhigh"), "medium"),
     (("gpt-5.4", "gpt-5.2"), ("none", "low", "medium", "high", "xhigh"), "none"),
     (("gpt-5.1",), ("none", "low", "medium", "high"), "none"),
     (("gpt-5",), ("minimal", "low", "medium", "high"), None),
@@ -91,6 +106,7 @@ def resolve_reasoning_control(
     model_key = str(model or "").strip().lower()
 
     if provider_key == "gemini":
+        model_key = model_key.removeprefix("models/")
         for prefixes, levels, default in _GEMINI_BUDGET_RULES:
             if _matches(model_key, prefixes):
                 return ReasoningControl(
@@ -178,5 +194,7 @@ def gemini_reasoning_kwargs(model: str, value: str) -> dict[str, Any]:
     if control.parameter_name == "thinking_budget":
         return {"thinking_budget": _GEMINI_LEVEL_BUDGETS[native_value]}
     if control.parameter_name == "thinking_level":
+        if native_value == "xhigh":
+            return {"extra_high_thinking": True}
         return {"thinking_level": native_value}
     return {}

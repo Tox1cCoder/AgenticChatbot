@@ -647,9 +647,9 @@ class RoutingDecisionValidator:
 
 
 class RoutingService:
-    """The single owner of new-turn classification.
+    """The provider-backed classifier for turns that need specialist routing.
 
-    One logical ``route(...)`` call per new user turn. That call may make at
+    The graph makes at most one logical ``route(...)`` call per new turn. It may make at
     most ``routing_max_attempts`` attempts against the *same* resolved model,
     provider, model ID, schema, inventory, context, and total deadline. It never
     changes provider, never parses free text, and never selects a default agent.
@@ -873,19 +873,7 @@ class RoutingService:
     def _with_router_reasoning_level(
         self, configured: ResolvedRuntimeModelConfig
     ) -> ResolvedRuntimeModelConfig:
-        """Apply the router's own thinking level when nothing pinned one.
-
-        Sending no reasoning parameter does not mean the model does not reason
-        — it means the *provider's* default applies, and for the router's
-        default model that default is the highest level. Routing is
-        classification against a fixed inventory, and it runs behind a
-        single-digit-second deadline, so it is the one call that should not be
-        reasoning hardest.
-
-        An effort the account configured for the router agent is left alone: it
-        is a deliberate choice, and overriding it here would make that setting
-        silently ineffective.
-        """
+        """Keep the explicit effort or apply the router's reasoning level."""
 
         if configured.reasoning_effort:
             return configured

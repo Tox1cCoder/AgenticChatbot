@@ -188,11 +188,13 @@ class ProviderService:
         provider = str(enriched.get("provider_type") or "").strip().lower()
         if not provider:
             provider = "gemini" if model_id.lower().startswith("gemini") else "openai"
-        enriched["reasoning_control"] = resolve_reasoning_control(
+        control = resolve_reasoning_control(
             provider,
             model_id,
             supports_reasoning=bool(enriched.get("supports_reasoning")),
-        ).to_dict()
+        )
+        enriched["supports_reasoning"] = control.supported
+        enriched["reasoning_control"] = control.to_dict()
         return enriched
 
     def _build_provider_metadata_with_catalog(
@@ -654,7 +656,10 @@ class ProviderService:
 
     def _normalize_openai_model(self, model_id: str) -> dict[str, Any]:
         model_lower = model_id.lower()
-        supports_reasoning = model_lower.startswith(("o1", "o3", "o4", "gpt-5"))
+        control = resolve_reasoning_control(
+            "openai", model_id,
+            supports_reasoning=model_lower.startswith(("o1", "o3", "o4", "gpt-5")),
+        )
 
         # OpenAI's Models API does not expose context-window limits, so the
         # resolver falls through to the conservative built-in registry (or
@@ -668,10 +673,8 @@ class ProviderService:
             "supports_vision": True,
             "supports_tool_calling": True,
             "supports_streaming": True,
-            "supports_reasoning": supports_reasoning,
-            "reasoning_control": resolve_reasoning_control(
-                "openai", model_id, supports_reasoning=supports_reasoning
-            ).to_dict(),
+            "supports_reasoning": control.supported,
+            "reasoning_control": control.to_dict(),
             "recommended": False,
             **self._context_window_fields(context_window),
         }

@@ -120,8 +120,8 @@ overrides are user-scoped and are validated per request instead.
 Confirm before deploying:
 
 ```
-router_provider                        # must be gemini or openai
-router_model                           # non-empty
+router_provider                        # gemini or openai when explicitly set
+router_model                           # defaults to gemini-3.5-flash-lite or gpt-6-luna
 routing_timeout_seconds                # default 8.0, the whole turn's ceiling
 routing_attempt_timeout_seconds        # default 6.0, one attempt, under the above
 router_thinking_level                  # default low
@@ -135,10 +135,8 @@ nothing: the router reported two attempts having made one provider call and
 failed `routing_timeout`. Raise `routing_timeout_seconds` if two full attempts
 should fit; at the defaults the retry gets whatever the first attempt left.
 
-`router_thinking_level` is applied only when the account has not configured a
-reasoning effort for the router agent. Sending no level does not mean no
-reasoning -- it means the provider's default, which for `gemini-3-flash-preview`
-is the highest one.
+`router_thinking_level` applies when the request does not specify a reasoning
+effort. Leave it blank to use the selected model's own default.
 
 A provider without an installed structured-output adapter fails closed. It does
 not fall back.

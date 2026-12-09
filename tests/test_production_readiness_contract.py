@@ -213,7 +213,6 @@ def test_model_env_example_matches_runtime_defaults() -> None:
         "rag_agent_model",
         "chat_agent_model",
         "search_agent_model",
-        "router_model",
         "image_generator_tool_model",
         "canvas_agent_model",
         "suggestion_model",
@@ -224,6 +223,12 @@ def test_model_env_example_matches_runtime_defaults() -> None:
     for setting_name in setting_names:
         env_name = setting_name.upper()
         assert example_values.get(env_name) == Settings.model_fields[setting_name].default
+
+
+def test_example_environment_keeps_provider_specific_router_defaults() -> None:
+    example_values = _env_example_values()
+    assert "ROUTER_PROVIDER" not in example_values
+    assert "ROUTER_MODEL" not in example_values
 
 
 def test_every_model_usage_setting_is_discoverable_with_accurate_default() -> None:
