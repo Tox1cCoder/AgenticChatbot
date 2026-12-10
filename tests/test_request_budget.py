@@ -1041,3 +1041,106 @@ async def test_reasoning_summary_fallback_preflight_uses_the_fallback_models_cou
         "the reasoning-summary fallback preflight must count with the fallback "
         "provider's native counter instead of the local utf8-byte upper bound"
     )
+
+
+def _tool_rounds(count: int, *, filler_chars: int) -> list:
+    rounds: list = []
+    for index in range(count):
+        call_id = f"call-{index}"
+        rounds.append(
+            AIMessage(
+                content="",
+                tool_calls=[{"name": "lookup", "args": {"item": index}, "id": call_id}],
+            )
+        )
+        rounds.append(
+            ToolMessage(
+                content=f"fact {index}: value-{index}. " + "detail " * (filler_chars // 7),
+                tool_call_id=call_id,
+                name="lookup",
+            )
+        )
+    return rounds
+
+
+def _real_envelope(current) -> RequestEnvelope:
+    return RequestEnvelope(
+        provider="openai",
+        model="gpt-5-mini",
+        system_messages=(SystemMessage(content="You are a helpful assistant."),),
+        history_messages=(),
+        current_messages=tuple(current),
+    )
+
+
+def _real_config(max_input_tokens: int) -> BudgetConfig:
+    return BudgetConfig(
+        max_input_tokens=max_input_tokens,
+        reserved_output_tokens=500,
+        safety_margin_tokens=100,
+        soft_ratio=0.70,
+        hard_ratio=0.85,
+        emergency_timeout_seconds=0.05,
+    )
+
+
+@pytest.mark.asyncio
+async def test_many_small_completed_tool_rounds_are_condensed_into_a_bounded_request() -> None:
+    """No single result is large, so offload never fired; together they overflow."""
+    from app.ai.workflow.continuation import pairs_are_intact
+
+    question = HumanMessage(content="Summarise every value you looked up.")
+    rounds = _tool_rounds(40, filler_chars=1_500)
+    envelope = _real_envelope([question, *rounds])
+
+    result = await RequestBudgetService(TokenCounter()).preflight(envelope, _real_config(12_000))
+
+    assert result.error_code is None
+    assert result.input_tokens <= result.hard_input_tokens
+    current = list(result.envelope.current_messages)
+    assert current[0] is question
+    assert pairs_are_intact(current)
+    assert [getattr(m, "tool_call_id", None) for m in current if isinstance(m, ToolMessage)] == [
+        f"call-{index}" for index in range(40)
+    ]
+    # The most recent rounds are untouched; every earlier fact survives condensing.
+    assert current[-1].content == rounds[-1].content
+    assert current[-3].content == rounds[-3].content
+    text = "\n".join(str(message.content) for message in current)
+    assert all(f"fact {index}: value-{index}" in text for index in range(40))
+    assert result.condensed_tool_results > 0
+
+
+@pytest.mark.asyncio
+async def test_a_condensed_offloaded_result_keeps_its_blob_reference() -> None:
+    blob_id = "0b9a3c1e-6f0a-4b55-9a51-2b4d9f6f2d10"
+    offloaded = ToolMessage(
+        content="detail " * 600 + f'\n[Output truncated; blob_id: "{blob_id}"]',
+        tool_call_id="call-0",
+        name="lookup",
+    )
+    rounds = [
+        AIMessage(content="", tool_calls=[{"name": "lookup", "args": {}, "id": "call-0"}]),
+        offloaded,
+        *_tool_rounds(40, filler_chars=1_500)[2:],
+    ]
+    envelope = _real_envelope([HumanMessage(content="go"), *rounds])
+
+    result = await RequestBudgetService(TokenCounter()).preflight(envelope, _real_config(12_000))
+
+    condensed = next(
+        m for m in result.envelope.current_messages if getattr(m, "tool_call_id", "") == "call-0"
+    )
+    assert condensed.content != offloaded.content
+    assert blob_id in condensed.content
+    assert "read_tool_result" in condensed.content
+
+
+@pytest.mark.asyncio
+async def test_an_irreducible_current_request_keeps_the_typed_budget_error() -> None:
+    question = HumanMessage(content="word " * 20_000)
+    envelope = _real_envelope([question, *_tool_rounds(4, filler_chars=1_500)])
+
+    result = await RequestBudgetService(TokenCounter()).preflight(envelope, _real_config(12_000))
+
+    assert result.error_code == "context_budget_fixed_input_exceeded"

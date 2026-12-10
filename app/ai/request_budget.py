@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
@@ -85,6 +86,7 @@ class BudgetResult:
     durable_requested: bool = False
     emergency_compacted: bool = False
     removed_groups: int = 0
+    condensed_tool_results: int = 0
     error_code: str | None = None
 
 
@@ -125,12 +127,11 @@ class RequestBudgetService:
             )
 
         hard_limit = int(config.available_input_tokens * config.hard_ratio)
-        fixed_envelope = envelope.with_history(())
         # Candidate exploration is deliberately local. A provider count can be
         # an RPC, so invoking it once per history group amplifies latency and
         # quota consumption. The local strategies are conservative; reconcile
         # the one final candidate below with at most one additional native call.
-        fixed_count = self._count(fixed_envelope)
+        envelope, condensed, fixed_count = self._condense_fixed_input(envelope, hard_limit)
         if fixed_count.input_tokens > hard_limit:
             return self._result(
                 "error",
@@ -138,6 +139,7 @@ class RequestBudgetService:
                 count,
                 config,
                 durable_requested=durable_requested,
+                condensed_tool_results=condensed,
                 error_code="context_budget_fixed_input_exceeded",
             )
 
@@ -174,6 +176,7 @@ class RequestBudgetService:
                 durable_requested=durable_requested,
                 emergency_compacted=compacted_candidate,
                 removed_groups=removed,
+                condensed_tool_results=condensed,
             )
         return self._result(
             "error",
@@ -182,8 +185,40 @@ class RequestBudgetService:
             config,
             durable_requested=durable_requested,
             removed_groups=removed,
+            condensed_tool_results=condensed,
             error_code="context_budget_unreducible",
         )
+
+    def _condense_fixed_input(
+        self, envelope: RequestEnvelope, hard_limit: int
+    ) -> tuple[RequestEnvelope, int, Any]:
+        """Condense older completed tool rounds until the fixed input fits.
+
+        History reduction cannot help a turn whose own tool rounds fill the
+        window: they are current input. Results are condensed oldest first, in
+        a few steps rather than one per round so a long turn costs a handful of
+        local counts; the most recent rounds go last, because the model is most
+        likely still reasoning about them. Pairing is untouched, since only a
+        result's text changes. Returns the envelope, how many results were
+        condensed, and the fixed-input count it ended on.
+        """
+        fixed_count = self._count(envelope.with_history(()))
+        if fixed_count.input_tokens <= hard_limit:
+            return envelope, 0, fixed_count
+        rounds = completed_tool_rounds(envelope.current_messages)
+        if not rounds:
+            return envelope, 0, fixed_count
+        older = max(0, len(rounds) - _RECENT_TOOL_ROUNDS_KEPT)
+        step = max(1, older // 8)
+        stops = [*range(step, older, step), older, len(rounds)]
+        candidate, condensed = envelope, 0
+        for stop in dict.fromkeys(stop for stop in stops if stop > 0):
+            current, condensed = condense_tool_rounds(envelope.current_messages, rounds[:stop])
+            candidate = replace(envelope, current_messages=tuple(current))
+            fixed_count = self._count(candidate.with_history(()))
+            if fixed_count.input_tokens <= hard_limit:
+                break
+        return candidate, condensed, fixed_count
 
     async def reserve_tool_result_envelopes(
         self,
@@ -315,6 +350,99 @@ class RequestBudgetService:
             ),
             **kwargs,
         )
+
+
+#: Completed tool rounds at the end of the request that are condensed only
+#: when nothing older is left to condense.
+_RECENT_TOOL_ROUNDS_KEPT = 2
+#: How much of a condensed result's own text survives. Results usually lead
+#: with what they found, so the head is the part worth keeping.
+_CONDENSED_RESULT_CHARS = 400
+_BLOB_ID_RE = re.compile(
+    r"blob_id\W{1,4}([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
+
+
+def completed_tool_rounds(messages: Sequence[Any]) -> list[tuple[int, ...]]:
+    """Positions of the results of each completed tool round, oldest first.
+
+    A round is an assistant message's tool calls and the results answering
+    them. One with any call still unanswered is pending and is never listed,
+    so condensing can never touch the round the model is waiting on.
+    """
+    round_of: dict[str, int] = {}
+    expected: list[set[str]] = []
+    results: list[list[int]] = []
+    for position, message in enumerate(messages):
+        role = _role(message)
+        if role == "assistant" and _tool_calls(message):
+            ids = {_call_id(call) for call in _tool_calls(message)}
+            for call_id in ids:
+                round_of[call_id] = len(expected)
+            expected.append(ids)
+            results.append([])
+        elif role == "tool":
+            index = round_of.get(_result_call_id(message))
+            if index is not None:
+                results[index].append(position)
+    return [
+        tuple(positions)
+        for ids, positions in zip(expected, results, strict=True)
+        if positions and {_result_call_id(messages[p]) for p in positions} >= ids
+    ]
+
+
+def condense_tool_rounds(
+    messages: Sequence[Any], rounds: Sequence[tuple[int, ...]]
+) -> tuple[list[Any], int]:
+    """Replace the text of the named rounds' results with a bounded reference."""
+    condensed_messages = list(messages)
+    condensed = 0
+    for positions in rounds:
+        for position in positions:
+            replacement = _condensed_result(condensed_messages[position])
+            if replacement is not None:
+                condensed_messages[position] = replacement
+                condensed += 1
+    return condensed_messages, condensed
+
+
+def _condensed_result(message: Any) -> Any | None:
+    """A result's head plus where the rest can be found, or ``None`` if short.
+
+    Old content is presented as what it is -- an earlier result -- and an
+    offloaded result keeps its ``blob_id`` so the model can read the stored
+    text back through ``read_tool_result``, whose scoping and expiry still
+    apply.
+    """
+    content = message.get("content") if isinstance(message, Mapping) else message.content
+    text = content if isinstance(content, str) else str(content)
+    if len(text) <= _CONDENSED_RESULT_CHARS * 2:
+        return None
+    blob = _BLOB_ID_RE.search(text)
+    where = (
+        f'The full result is stored: call read_tool_result with blob_id "{blob.group(1)}".'
+        if blob
+        else "Call the tool again only if its exact full text is needed."
+    )
+    summary = (
+        f"[Earlier tool result, condensed to fit the context window. {where}]\n"
+        f"{text[:_CONDENSED_RESULT_CHARS]}..."
+    )
+    if isinstance(message, Mapping):
+        return {**message, "content": summary}
+    return message.model_copy(update={"content": summary})
+
+
+def _call_id(call: Any) -> str:
+    value = call.get("id") if isinstance(call, Mapping) else getattr(call, "id", None)
+    return str(value or "")
+
+
+def _result_call_id(message: Any) -> str:
+    if isinstance(message, Mapping):
+        return str(message.get("tool_call_id") or "")
+    return str(getattr(message, "tool_call_id", "") or "")
 
 
 @dataclass(frozen=True)
