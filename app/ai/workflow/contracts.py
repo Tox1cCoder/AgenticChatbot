@@ -259,6 +259,12 @@ class WorkerResult(BaseModel):
     evidence: tuple[dict[str, JsonValue], ...] = ()
     images: tuple[dict[str, JsonValue], ...] = ()
     error_code: str | None = None
+    #: A mutating tool call this worker made may or may not have taken
+    #: effect. Planning stops dispatching once it sees one: a new dispatch
+    #: mints new tool-call ids, so no receipt could deduplicate a repeat.
+    #: Defaulted so a result checkpointed before the field existed reads as
+    #: decided, which is what it was reported as at the time.
+    mutation_outcome_unknown: bool = False
 
 
 class PlanningDispatch(BaseModel):

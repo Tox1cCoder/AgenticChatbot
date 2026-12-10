@@ -574,6 +574,11 @@ def _emit(writer: Callable[[dict[str, Any]], None] | None, event: dict[str, Any]
         logger.debug("Dropped planning worker event: %s", exc)
 
 
+def any_mutation_outcome_unknown(results: Sequence[WorkerResult]) -> bool:
+    """Whether any worker in this turn left a side effect nobody can decide."""
+    return any(getattr(result, "mutation_outcome_unknown", False) for result in results)
+
+
 def render_worker_results(
     objective: str, results: Sequence[WorkerResult], limits: PlanningLimits
 ) -> str:
@@ -584,9 +589,12 @@ def render_worker_results(
     """
     blocks = [f"Objective: {objective[: limits.objective_max_chars]}"]
     for result in results:
+        # Server-owned and outside the worker's own text, so a worker cannot
+        # claim or deny it.
+        effect = " side_effect=unknown" if result.mutation_outcome_unknown else ""
         blocks.append(
             f"{_UNTRUSTED_OPEN} task={result.task_id} agent={result.agent_id} "
-            f"status={result.status}\n"
+            f"status={result.status}{effect}\n"
             f"{strip_inline_rich_markers(result.content)[: limits.parent_context_max_chars]}\n"
             f"{_UNTRUSTED_CLOSE}"
         )
@@ -642,6 +650,10 @@ def build_planning_outcome(*, content: str, results: Sequence[WorkerResult]) -> 
     if rich_items:
         metadata["_rich_item_candidates"] = list(rich_items)
         metadata["_inline_rich_response_v1"] = True
+    if any_mutation_outcome_unknown(results):
+        # The key ``continuation_pause`` reads for a specialist outcome, so a
+        # Planning turn is refused automatic and offered Continue alike.
+        metadata["mutation_outcome_unknown"] = True
 
     return ResponseOutcome(
         agent_id=PLANNING_AGENT_ID,
@@ -806,7 +818,13 @@ class PlanningNodeFactory:
         accountant.note_model_call(planning=True)
         if _out_of_steps(state) and accountant.state.exhausted_by != "hard_limit":
             accountant.note_hard_limit()
-        forced = accountant.state.forced_synthesis
+        # A worker's undecidable side effect ends gathering for the turn, not
+        # just the epoch: another dispatch would mint new tool-call ids, so no
+        # receipt could recognise it repeating that effect. Read from the
+        # checkpointed results, so a resumed turn takes the same branch.
+        forced = accountant.state.forced_synthesis or any_mutation_outcome_unknown(
+            state.get("worker_results") or ()
+        )
 
         response = await self._call_model(_forced_synthesis_state(state) if forced else state)
         content = str(getattr(getattr(response, "message", None), "content", "") or "")

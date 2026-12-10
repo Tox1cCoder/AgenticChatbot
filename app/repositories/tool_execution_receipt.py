@@ -151,6 +151,40 @@ class ToolExecutionReceiptRepository(RepositorySessionMixin):
             values={"status": ReceiptStatus.FAILED, "error_code": str(error_code)[:128]},
         )
 
+    async def ahas_unresolved_task(
+        self,
+        *,
+        user_id: Any,
+        conversation_id: Any,
+        thread_id: str,
+        dispatch_id: str,
+        task_id: str,
+    ) -> bool:
+        """Whether one task holds a receipt whose effect nobody has decided.
+
+        ``reserved`` counts: a receipt still reserved after its worker stopped
+        means the call was sent and its outcome was never recorded.
+        """
+
+        def work(session: Session) -> bool:
+            row = session.execute(
+                select(ToolExecutionReceipt.id)
+                .where(
+                    ToolExecutionReceipt.user_id == user_id,
+                    ToolExecutionReceipt.conversation_id == conversation_id,
+                    ToolExecutionReceipt.thread_id == thread_id,
+                    ToolExecutionReceipt.dispatch_id == dispatch_id,
+                    ToolExecutionReceipt.task_id == task_id,
+                    ToolExecutionReceipt.status.in_(
+                        (ReceiptStatus.RESERVED, ReceiptStatus.OUTCOME_UNKNOWN)
+                    ),
+                )
+                .limit(1)
+            ).first()
+            return row is not None
+
+        return await self._arun(work)
+
     async def amark_outcome_unknown(self, *, key: str, scope: Any) -> None:
         """Record that nobody can say whether the effect happened."""
         await self._atransition(
