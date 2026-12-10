@@ -651,17 +651,23 @@ class SpecialistFactory:
                 source.model_dump(mode="json")
                 for source in web_research_session.published_sources(resolution.source_ids)
             )
-        return WorkerResult(
-            dispatch_id=task.dispatch_id,
-            task_id=task.task_id,
-            position=task.position,
-            agent_id=request.agent_id,
-            status="completed",
-            content=_final_text(produced) or ("Here is your image." if grounded_images else ""),
-            artifacts=tuple(tool_execution.artifacts),
-            evidence=grounded_sources,
-            images=grounded_images,
-            mutation_outcome_unknown=tool_execution.mutation_outcome_unknown,
+        # Through the receipts as well: a run resumed after an approval pause
+        # has a fresh middleware that never saw an earlier call lose its
+        # response, so its own flag cannot be the only witness.
+        return await self._with_effect_state(
+            WorkerResult(
+                dispatch_id=task.dispatch_id,
+                task_id=task.task_id,
+                position=task.position,
+                agent_id=request.agent_id,
+                status="completed",
+                content=_final_text(produced) or ("Here is your image." if grounded_images else ""),
+                artifacts=tuple(tool_execution.artifacts),
+                evidence=grounded_sources,
+                images=grounded_images,
+            ),
+            request,
+            tool_execution,
         )
 
     async def _with_effect_state(
@@ -670,12 +676,12 @@ class SpecialistFactory:
         request: SpecialistRequest,
         tool_execution: ToolExecutionMiddleware | None,
     ) -> WorkerResult:
-        """Mark a worker that stopped early with any effect it left undecided.
+        """Mark a worker with any effect it left undecided.
 
-        The middleware knows about the calls it saw finish. A worker that timed
-        out or crashed mid-call never saw its call finish, so the receipt
-        store, which recorded the reservation before the call was sent, is the
-        authority for those.
+        The middleware knows about the calls it saw finish in this run. A
+        worker that timed out mid-call, or a run resumed after an approval
+        pause, never saw those calls finish, so the receipt store, which
+        recorded each reservation before the call was sent, is the authority.
         """
         unknown = bool(getattr(tool_execution, "mutation_outcome_unknown", False))
         if not unknown:

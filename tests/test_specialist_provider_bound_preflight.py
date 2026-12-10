@@ -40,11 +40,17 @@ class PreflightProbe:
 
     def __init__(self) -> None:
         self.counted: list[dict] = []
+        self.visibility: list[str | None] = []
 
     def _build_compaction_callbacks(self, conversation_id, user_id):
         return None, None
 
     async def _preflight_model_request(self, runtime_config, **kwargs):
+        from langchain_core.runnables.config import ensure_config
+
+        # What a config-less model call made from inside the preflight -- the
+        # emergency summariser's -- would inherit.
+        self.visibility.append(ensure_config().get("metadata", {}).get("answer_visibility"))
         tools = list(kwargs.get("tools") or ())
         self.counted.append(
             {
@@ -317,3 +323,15 @@ async def test_reply_only_counts_no_schemas_and_answers_on_its_first_call(monkey
     assert model.call_count == 1
     assert offers == [[]]
     assert probe.counted == [{"provider": "openai", "tools": [], "schemas": []}]
+
+
+async def test_work_inside_the_preflight_is_never_tagged_as_the_answer(monkeypatch):
+    """A tool-free call is the public answer; the summariser it may run is not."""
+    probe = PreflightProbe()
+    model = scripted_model([AIMessage(content="Four.")])
+
+    await _factory(model, [fetch_record], probe).invoke(
+        _request(state={"response_mode": "answer_only"}, extras={"disable_tools": True})
+    )
+
+    assert probe.visibility == ["private"]

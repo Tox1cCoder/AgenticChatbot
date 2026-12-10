@@ -184,6 +184,49 @@ async def test_a_worker_that_stops_before_returning_defers_to_its_receipts():
     assert ledger.queries == [("routing-v2:conversation-1:turn-1", "dispatch-1", "t1")]
 
 
+async def test_a_worker_resumed_after_approval_still_reports_an_earlier_unknown_effect():
+    """A resumed run gets a fresh middleware; the receipt still remembers.
+
+    Mutation A lost its response before an approval pause for mutation B. The
+    run that resumes after the approval completes normally, and only the
+    receipt store still knows A's outcome is undecided.
+    """
+    ledger = ReceiptLedger(unresolved_tasks={"t1"})
+    model = scripted_model([AIMessage(content="B is done.")])
+    factory = _specialist_factory(
+        model, receipt_service=ToolExecutionReceiptService(repository=ledger)
+    )
+    task = _worker_task("t1")
+
+    result = await factory.invoke_worker(_worker_request(task), task=task)
+
+    assert result.status == "completed"
+    assert result.mutation_outcome_unknown is True
+
+
+async def test_planning_tells_the_model_why_it_stopped_gathering():
+    from app.ai.graph import MultiAgentWorkflow
+
+    seen: list[dict] = []
+
+    class RecordingModel(ScriptedPlanningModel):
+        async def __call__(self, state):
+            seen.append(dict(state.get("context") or {}))
+            return await super().__call__(state)
+
+    runtime = FlaggingWorkerRuntime(unknown={"w1"})
+    model = RecordingModel(_two_wave_model()._responses)
+    graph = _planning_graph(_planning_factory(model, runtime))
+
+    await graph.ainvoke(_turn(), config=_config())
+
+    forced = seen[-1]
+    assert forced["force_final_response"] is True
+    kwargs = MultiAgentWorkflow._final_response_kwargs({"context": forced})
+    assert "budget" not in kwargs["tool_budget_notice"].lower()
+    assert "may or may not have" in kwargs["tool_budget_notice"]
+
+
 async def test_a_failed_worker_with_settled_receipts_is_not_flagged():
     class TimesOut(type(scripted_model([]))):
         async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):

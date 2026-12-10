@@ -1144,3 +1144,38 @@ async def test_an_irreducible_current_request_keeps_the_typed_budget_error() -> 
     result = await RequestBudgetService(TokenCounter()).preflight(envelope, _real_config(12_000))
 
     assert result.error_code == "context_budget_fixed_input_exceeded"
+
+
+@pytest.mark.asyncio
+async def test_a_very_long_turn_of_small_results_still_fits() -> None:
+    """Results too small to condense, in numbers no head-keeping can fit."""
+    from app.ai.workflow.continuation import pairs_are_intact
+
+    question = HumanMessage(content="Summarise what you found.")
+    rounds = _tool_rounds(700, filler_chars=300)
+    envelope = _real_envelope([question, *rounds])
+
+    result = await RequestBudgetService(TokenCounter()).preflight(envelope, _real_config(12_000))
+
+    assert result.error_code is None
+    current = list(result.envelope.current_messages)
+    assert current[0] is question
+    assert pairs_are_intact(current)
+    assert current[-1].content == rounds[-1].content
+    assert current[-3].content == rounds[-3].content
+
+
+@pytest.mark.asyncio
+async def test_a_condensed_result_never_invites_repeating_the_call() -> None:
+    """A repeat gets a new call id, so no receipt could stop a repeated effect."""
+    envelope = _real_envelope([HumanMessage(content="go"), *_tool_rounds(40, filler_chars=1_500)])
+
+    result = await RequestBudgetService(TokenCounter()).preflight(envelope, _real_config(12_000))
+
+    condensed = [
+        str(m.content)
+        for m in result.envelope.current_messages
+        if isinstance(m, ToolMessage) and str(m.content).startswith("[Earlier")
+    ]
+    assert condensed
+    assert not any("again" in text.lower() for text in condensed)

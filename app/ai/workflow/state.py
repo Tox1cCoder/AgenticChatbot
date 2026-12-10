@@ -167,9 +167,10 @@ class WorkflowState(TypedDict):
     # writes the next epoch's starting budget, so the turn totals and the epoch
     # count survive the rollover.
     execution_budget: NotRequired[dict[str, Any] | None]
-    # Complete tool rounds from an earlier epoch of this turn, written by the
-    # continuation pause. Plain replacement, not accumulation: each pause
-    # supersedes the last, and appending would resend evidence twice.
+    # Complete tool rounds from earlier epochs of this turn, written by the
+    # continuation pause. No reducer: the pause writes the whole merged carry
+    # (``merge_carried_messages``), which already holds every earlier epoch's
+    # rounds once, so appending here would carry each of them twice.
     carried_messages: NotRequired[list[Any] | None]
     carried_web_sources: NotRequired[list[dict[str, Any]] | None]
     workflow_error: NotRequired[WorkflowError | None]

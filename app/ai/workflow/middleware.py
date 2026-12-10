@@ -400,7 +400,14 @@ class RequestBudgetMiddleware(AgentMiddleware):
         self._runtime_config_provider = runtime_config_provider
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
-        replacement = await self._preflight(request, self._runtime_config_provider())
+        # This runs inside the answer attempt the execution middleware opened,
+        # and the preflight may call a summariser without a config of its own.
+        # Under the attempt's metadata its tokens would stream as the answer.
+        config = merge_configs(ensure_config(), {"metadata": {"answer_visibility": "private"}})
+        with set_config_context(config) as context:
+            replacement = await asyncio.create_task(
+                self._preflight(request, self._runtime_config_provider()), context=context
+            )
         if replacement:
             request = request.override(messages=replacement)
         return await handler(request)
