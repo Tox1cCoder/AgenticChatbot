@@ -160,7 +160,7 @@ def test_unfiled_late_arrival_is_reported_as_unexcused():
     )
 
     assert day["late_minutes"] == 83
-    assert day["unexcused_late_minutes"] == 60  # only up to the 09:00 cap is ever filed
+    assert day["unexcused_late_minutes"] == 83
 
 
 def test_overtime_beyond_the_filed_window_is_unclaimed():
@@ -392,29 +392,36 @@ def test_late_and_overtime_without_applications_are_suggested(monkeypatch):
     ]
 
 
-def test_suggestions_cap_late_at_9_and_overtime_at_21():
+def test_suggestions_file_late_to_the_minute_and_cap_overtime_at_21():
     record = _record("2026-12-07", "09:16:05", "21:24:00")
 
     suggestions = attendance_api.suggest_applications(record, _status("2026-12-07", []))
 
     assert [(item["kind"], item["from"], item["to"]) for item in suggestions] == [
-        ("hour-leave", "08:00", "09:00"),
+        ("hour-leave", "08:00", "09:16"),
         ("overtime", "17:00", "21:00"),
     ]
 
 
-def test_minutes_past_the_caps_are_not_reported_as_unexcused_or_unclaimed():
-    day = "2026-12-07"
-    status = _status(day, [_late_app(day, "09:00"), _ot_app(day, "21:00")])
+def test_overtime_past_21_is_worked_but_not_claimable():
+    day = "2026-11-26"
+    status = _status(day, [_ot_app(day, "21:00")])
 
-    report = attendance_api.analyze_day(_record(day, "09:16:05", "21:24:00"), status)
+    report = attendance_api.analyze_day(_record(day, "07:52:09", "21:23:20"), status)
 
-    assert report["late_minutes"] == 76
-    assert report["unexcused_late_minutes"] == 0
-    assert report["overtime_minutes"] == 264
+    assert report["overtime_minutes"] == 263
     assert report["claimable_overtime_minutes"] == 240
     assert report["unclaimed_overtime_minutes"] == 0
-    assert not any("filed until" in note for note in report["notes"])
+    assert not any("Overtime is filed until" in note for note in report["notes"])
+
+
+def test_a_checkout_a_few_minutes_past_17_counts_no_worked_overtime():
+    report = attendance_api.analyze_day(
+        _record("2026-11-27", "07:54:11", "17:01:49"), _status("2026-11-27", [])
+    )
+
+    assert report["overtime_minutes"] == 0
+    assert report["claimable_overtime_minutes"] == 0
 
 
 def test_filed_late_and_overtime_are_not_suggested_again():

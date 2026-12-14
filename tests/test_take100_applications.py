@@ -111,6 +111,8 @@ class StubApi:
     ("check_out", "expected"),
     [
         ("19:36:38", "19:36"),  # the exact minute, no 5-minute rounding
+        ("18:48:30", "18:48"),
+        ("19:52:00", "19:52"),
         ("18:02:10", "18:02"),
         ("17:05:00", "17:05"),
         ("17:04:59", None),  # a few minutes past 17:00 is not overtime
@@ -125,18 +127,23 @@ def test_overtime_end_is_the_checkout_minute_capped_at_21(check_out, expected):
 
 
 @pytest.mark.parametrize(
+    ("check_out", "expected"),
+    [("18:48:30", 108), ("21:23:20", 263), ("17:05:00", 5), ("17:01:49", 0), ("16:00", 0)],
+)
+def test_worked_overtime_is_uncapped_but_ignores_a_few_minutes(check_out, expected):
+    assert apps.worked_overtime_minutes(check_out) == expected
+
+
+@pytest.mark.parametrize(
     ("check_in", "expected"),
     [
         ("07:56:58", None),
         ("08:00:59", None),
         ("08:51:03", "08:51"),
-        ("09:00:00", "09:00"),
-        ("09:16:05", "09:00"),  # capped at 09:00
-        ("11:30", "09:00"),
-        ("13:30", "13:30"),  # an afternoon arrival is not "late", the cap does not apply
+        ("09:16:05", "09:16"),  # no cap: 09:00 for this was a one-off by the user
     ],
 )
-def test_late_leave_end_is_the_checkin_minute_capped_at_9(check_in, expected):
+def test_late_leave_end_is_the_checkin_minute(check_in, expected):
     assert apps.late_leave_end(check_in) == expected
 
 

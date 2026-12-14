@@ -79,37 +79,32 @@ WEEKEND_DAYS = (5, 6)
 HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 # The user's filing rules (2026-12-14):
-# - OT runs 17:00 to the check-out minute, never past 21:00. A check-out less than
-#   5 minutes after 17:00 (17:01, 17:02) is not overtime.
-# - A morning late leave runs 08:00 to the check-in minute, never past 09:00
-#   (check-in 09:16 -> leave 08:00-09:00, and the timesheet starts at 09:00).
+# - OT runs 17:00 to the exact check-out minute (18:48:30 -> 18:48), never past 21:00.
+#   A check-out less than 5 minutes after 17:00 (17:01, 17:02) is not overtime.
+# - A late leave runs 08:00 to the check-in minute (08:51:03 -> 08:51).
 OT_LATEST_END = "21:00"
 OT_MIN_MINUTES = 5
-LATE_LEAVE_LATEST_END = "09:00"
 DEFAULT_LATE_REASON = "Lý do sức khỏe"
 
 
+def worked_overtime_minutes(check_out: str) -> int:
+    """Minutes worked after 17:00 by the punch; 0 for a check-out a few minutes past."""
+    minutes = to_minutes(check_out) - to_minutes(DEFAULT_TIME_OUT)
+    return minutes if minutes >= OT_MIN_MINUTES else 0
+
+
 def overtime_end(check_out: str) -> str | None:
-    """The OT end a check-out allows ('19:36:38' -> '19:36'), or None for no OT."""
-    end = min(to_minutes(check_out), to_minutes(OT_LATEST_END))
-    if end - to_minutes(DEFAULT_TIME_OUT) < OT_MIN_MINUTES:
+    """The OT end an application may claim ('19:36:38' -> '19:36'), or None for no OT."""
+    if not worked_overtime_minutes(check_out):
         return None
-    return from_minutes(end)
+    return from_minutes(min(to_minutes(check_out), to_minutes(OT_LATEST_END)))
 
 
 def late_leave_end(check_in: str) -> str | None:
-    """
-    The late-leave end a check-in calls for ('09:16:05' -> '09:00'), or None if on time.
-
-    The 09:00 cap is for morning lateness; an arrival after lunch starts is an absence
-    the user decides about, so it keeps the check-in minute.
-    """
-    arrived = to_minutes(check_in)
-    if arrived <= to_minutes(DEFAULT_TIME_IN):
+    """The late-leave end a check-in calls for ('08:51:03' -> '08:51'), or None if on time."""
+    if to_minutes(check_in) <= to_minutes(DEFAULT_TIME_IN):
         return None
-    if arrived < to_minutes(LUNCH_START):
-        arrived = min(arrived, to_minutes(LATE_LEAVE_LATEST_END))
-    return from_minutes(arrived)
+    return check_in[:5]
 
 
 def default_reason(kind: str, day: str) -> str:

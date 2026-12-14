@@ -197,10 +197,8 @@ def _check_in_fields(check_in: str, status: dict | None) -> dict:
     late = max(0, to_minutes(check_in) - to_minutes(SHIFT_START))
     unexcused = None
     if status is not None:
-        # Lateness past the 09:00 cap is never filed, so it is not "unexcused".
-        leave_end = take100_applications.late_leave_end(check_in) or SHIFT_START
         allowed = to_minutes(status["recommended_time_in"])
-        unexcused = max(0, to_minutes(leave_end) - allowed)
+        unexcused = max(0, to_minutes(check_in) - allowed)
     return {"late_minutes": late, "unexcused_late_minutes": unexcused}
 
 
@@ -221,7 +219,7 @@ def _check_out_fields(check_out: str | None, status: dict | None) -> dict:
     fields = {
         "early_leave_minutes": max(0, shift_end - out),
         "unexcused_early_minutes": None,
-        "overtime_minutes": max(0, out - shift_end),
+        "overtime_minutes": take100_applications.worked_overtime_minutes(check_out),
         "claimable_overtime_minutes": claimable,
         "unclaimed_overtime_minutes": None,
     }

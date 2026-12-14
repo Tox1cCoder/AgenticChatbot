@@ -17,3 +17,48 @@ Inline images on Continue
 Tool search result cleanup
 Tool catalog error reporting
 Take100 timesheet rules
+Agent routing improvements
+Multi-agent handoff fixes
+Planning agent task tracking
+Prompt tuning for specialists
+Structured output validation
+LLM provider fallback logic
+Model config management
+Token usage tracking
+Context window compaction
+Conversation summary generation
+RAG retrieval tuning
+Document chunking pipeline
+Embedding model migration
+Vector index backfill
+Grounding validation checks
+Citation rendering fixes
+PDF and OCR ingestion
+MCP server integration
+MCP tool schema fixes
+Skill runtime commands
+Human approval flow
+Tool call error handling
+Background job queue
+Database migration scripts
+API endpoint refactor
+Auth and session handling
+Chat API performance tuning
+Redis cache integration
+Logging and tracing setup
+LangSmith trace review
+Evaluation dataset preparation
+Agent evaluation runs
+Regression test coverage
+Integration test fixes
+Code review and refactor
+Bug fixing and cleanup
+Frontend chat UI fixes
+Streamlit demo updates
+Project workspace feature
+File upload handling
+Chart and widget rendering
+Deployment config update
+Docker image optimization
+Dependency upgrade and testing
+Technical documentation update
