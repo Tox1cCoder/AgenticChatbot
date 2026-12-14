@@ -1,0 +1,19 @@
+# Task descriptions used for OT reasons and timesheet entries when none is given.
+# One per line; lines starting with # are ignored. Edit freely.
+Streaming and cancellation stability
+Realtime content sync
+Conversation fork feature
+Memory management
+Web search and citations
+Image support in answers
+Attendance and leave features
+Overtime application flow
+Tool loading stability
+Sandbox and Docker Compose
+LLM runtime resilience
+Network failure recovery
+WebSocket reconnect and heartbeat
+Inline images on Continue
+Tool search result cleanup
+Tool catalog error reporting
+Take100 timesheet rules

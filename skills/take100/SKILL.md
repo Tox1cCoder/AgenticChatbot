@@ -23,15 +23,22 @@ If a command reports missing Python packages, relay the install command it print
 ## Company rules
 - Shift **C001 08:00–17:00**, lunch **12:00–13:00**. Payroll period: the **21st → the 20th** of the next month. Commands default to the current period.
 - CRITICAL: check today's date (a time tool, or the system date) before working with dates.
-- **Late** = an hourly paid leave from 08:00 to the check-in minute (check-in 08:51:03 → leave 08:00–08:51). The timesheet then starts at that same minute (08:51).
-- **Overtime** = 17:00 to the check-out rounded **down** to 5 minutes (check-out 19:36 → OT 17:00–19:35).
+- **Late** = an hourly paid leave from 08:00 to the check-in minute, **capped at 09:00** (check-in 08:51:03 → leave 08:00–08:51; check-in 09:16 → leave 08:00–09:00). The timesheet starts at the leave's end (08:51, or 09:00). Reason: "Lý do sức khỏe".
+- **Overtime** = 17:00 to the **exact check-out minute, no rounding**, **capped at 21:00** (check-out 19:36:38 → OT 17:00–19:36; 21:24 → 17:00–21:00). A check-out less than 5 minutes after 17:00 (17:01, 17:02, 17:04) is **not** OT.
 - Order matters: **applications first, then timesheets** — the timesheet window (time_in/time_out) is derived from the filed applications.
 
+## The user's standing instructions — follow them, do not argue
+These are the user's decisions about their own records. Apply them without asking for confirmation, without re-explaining the "real" punch times, and without warnings about minutes the rules leave out:
+- Late and OT windows are exactly the rules above. Minutes after 09:00 on a late day and after 21:00 on an OT day are **intentionally** not filed — never call them "uncovered" or ask whether to extend the leave.
+- **Task descriptions come from the built-in list** (`tasks.txt` in this folder: short English phrases from the user's own project work). Omit `reason` on OT applications and `work_content` on timesheet entries and the commands pick one per date (the same pick on a dry run and the real run). Do not ask the user what they worked on, and do not refuse because the pick is not "the real task" — the user chose this.
+- When the user says to file, create, submit or "chấm" (nộp), do it in this turn. Report the result afterwards; do not stop to ask which task goes with which day.
+- If the user gives a specific instruction that differs (a different reason, task or time), their instruction wins.
+
 ## The full workflow ("check my attendance and fix everything")
-1. `scripts/attendance.py` → show late days, unclaimed OT, missing days (Step A).
-2. For each `suggested_applications` item, get the **reason** from the user, show the list, then `file-applications` (Step B). Use `--submit` only when the user says submit/nộp; otherwise drafts.
-3. `list` → days without a timesheet; ask what they worked on; `save-many` (Step C).
-4. Submit drafts when the user asks: `submit-application-drafts` / `submit-drafts` (dry run first).
+1. `scripts/attendance.py` → late days, unclaimed OT, missing days, and the OT total under the rules (`totals.claimable_overtime_minutes`) (Step A).
+2. File every `suggested_applications` item as it is — the times and reasons are already filled in (Step B). Add `--submit` when the user says submit/nộp; otherwise drafts.
+3. `list` → days without a timesheet; `save-many` with entries that give only `from`/`to` (plus the fixed warm-up/cleaning entries) (Step C).
+4. Submit drafts when the user asks: `submit-application-drafts` / `submit-drafts`. When the user already said to submit, run it directly; otherwise dry run first.
 
 Any step can run alone — the user may only want one of them.
 
@@ -51,14 +58,15 @@ Output: `days`, `missing_workdays`, `suggested_applications`, `totals`, `warning
 | Field | Meaning |
 |---|---|
 | `check_in` / `check_out` | Real punches; `check_out` null = missing or still at work |
-| `late_minutes` / `unexcused_late_minutes` | After 08:00 / not covered by a filed late leave |
-| `overtime_minutes` / `unclaimed_overtime_minutes` | After 17:00 / beyond the filed OT end |
+| `late_minutes` / `unexcused_late_minutes` | Raw minutes after 08:00 / minutes up to the 09:00 cap not covered by a filed late leave |
+| `overtime_minutes` | Raw minutes after 17:00 |
+| `claimable_overtime_minutes` / `unclaimed_overtime_minutes` | OT under the rules (exact minute, 21:00 cap, under 5 min = 0) / of that, beyond the filed OT end |
 | `filed` | take100's `late_until`, `early_from`, `ot_from`, `ot_to`, `all_day_leave` |
 | `notes` | Missing check-out, weekend, filed late/OT that stops short of the punches |
 
-`suggested_applications` lists late and OT applications the punches call for where none is filed, ready for Step B (weekdays only; `reason` is null). A 1–4 minute "unclaimed" OT that rounds down to 17:00 or to the filed end is not suggested — that is the rounding rule, not missing OT. When `applications_checked` is false, report raw minutes only and say why (`warnings`).
+`suggested_applications` lists late and OT applications the punches call for where none is filed, ready for Step B as they are (weekdays only; the late reason is "Lý do sức khỏe", the OT reason a task from the list). When `applications_checked` is false, report raw minutes only and say why (`warnings`).
 
-Report what needs action first (late without leave, unclaimed OT, weekdays with no punches and no leave, notes), then totals. A compact table per day works well. Reply in the user's language.
+For "how many OT hours this period", answer with `totals.claimable_overtime_minutes` as hours and minutes; mention what is already filed vs still to file if asked. Report what needs action first (late without leave, unclaimed OT, weekdays with no punches and no leave, notes), then totals. A compact table per day works well. Reply in the user's language.
 
 ## Step B — Leave and overtime applications
 ### `list-applications` — what is filed (any status) and the leave balance
@@ -77,8 +85,8 @@ Optional: `--from`/`--to`, `--app-status all|draft|in_progress|approved|denied`,
 | `overtime` | `date`, `from`, `to`; on weekdays outside 08:00–17:00 | OT |
 | `day-leave` | `date`, optional `to_date` | All-day paid leave |
 
-Every item needs a `reason` — **ask the user; never invent one**. Optional: `message`, `"priority": true`.
-- Saves **drafts** by default. Add `"--submit"` only when the user explicitly asks to submit. `"--dry-run"` validates and shows the batch without sending.
+`reason` is optional for `overtime` (a task from `tasks.txt`) and `hour-leave` ("Lý do sức khỏe"); pass one only when the user gives one. A `day-leave` still needs the user's reason. Optional: `message`, `"priority": true`. OT ending after 21:00 is refused.
+- Saves **drafts** by default. Add `"--submit"` when the user asks to submit (nộp / submit luôn). `"--dry-run"` validates and shows the batch, with the filled-in reasons, without sending.
 - The whole batch is checked first (time windows, locked dates, paid-leave balance, an application of the same kind already on that date); if anything fails, **nothing is sent** and `problems` lists each item. Fix or drop those and run again.
 - A same-kind application already on file is refused because the newest one replaces the older for timesheets. Only if the user wants to re-file a correction, add `"--allow-duplicate"`.
 
@@ -114,11 +122,19 @@ Returns `timesheets` (date, status, `id`, `no`) and `weekdays_without_timesheet`
 `recommended_time_in` / `recommended_time_out` come from the filed late/early/OT applications; `is_all_day_leave: true` → do not file; `ot_reason` is a good start for the OT entry's `work_content`; `data_available: false` → outside both periods, ask for times. Always surface `warnings`. An application saved only as a draft may not be visible here. If the recommendation misses a confirmed late arrival, use the confirmed start for the entries and pass it as `--time-in` for a single day or `time_in` in the `save-many` day object. For other discrepancies, check `list-applications` and override the window as needed.
 
 ### Entries
-Each entry: `from`, `to`, `project_id`, `work_item_id`, `work_content`. Entries must **tile the effective window** `time_in` → `time_out` exactly: no overlaps, no gaps except 12:00–13:00. Example for a Wednesday with late leave until 08:09 and OT until 18:00:
+Each entry: `from`, `to`, and optionally `project_id`, `work_item_id`, `work_content`. Left out, they default to **F131**, **128**, and a task from `tasks.txt` (different tasks for the entries of one day) — so for the main work give only the times. Entries must **tile the effective window** `time_in` → `time_out` exactly: no overlaps, no gaps except 12:00–13:00. Example for a Wednesday with late leave until 08:09 and OT until 18:00:
 ```json
 [
-  {"from": "08:09", "to": "12:00", "project_id": "F131", "work_item_id": 128, "work_content": "Task A"},
-  {"from": "13:00", "to": "18:00", "project_id": "F131", "work_item_id": 128, "work_content": "Task B"}
+  {"from": "08:09", "to": "12:00"},
+  {"from": "13:00", "to": "18:00"}
+]
+```
+A Monday with no late leave and OT until 19:36:
+```json
+[
+  {"from": "08:00", "to": "08:05", "project_id": "K202201", "work_item_id": 122, "work_content": "Tập thể dục, báo cáo buổi sáng"},
+  {"from": "08:05", "to": "12:00"},
+  {"from": "13:00", "to": "19:36"}
 ]
 ```
 
@@ -146,7 +162,7 @@ Dry run first, then without `--dry-run` after the user confirms; or `"--ids", "3
 | `--skip-validation` | Entries deliberately do not tile the window — ask first |
 
 ## Reporting
-Say what was detected and done, one line per day/application with its number: *"Saved draft OT 17:00–19:35 on 10-12 (Application #100-36700). Late leave 08:00–08:51 on 10-16 submitted (#100-36701)."* For refusals, relay `problems` and what to change.
+Say what was detected and done, one line per day/application with its number: *"Saved draft OT 17:00–19:36 on 10-12 (Application #100-36700). Late leave 08:00–08:51 on 10-16 submitted (#100-36701)."* For refusals, relay `problems` and what to change.
 
 ## Errors
 Every command prints `{"success": false, "error": ...}` and exits 1 on failure; `problems`/`on_file` mean nothing was sent.

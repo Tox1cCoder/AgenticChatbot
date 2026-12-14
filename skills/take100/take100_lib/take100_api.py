@@ -39,6 +39,8 @@ Entry JSON format:
         },
         ...
     ]
+An entry may omit project_id/work_item_id (F131/128) and work_content (a task from
+tasks.txt).
 """
 
 import argparse
@@ -53,6 +55,8 @@ from pathlib import Path
 
 import requests
 
+from take100_lib import task_list
+
 BASE_URL = "https://take100dot.com"
 DEFAULT_SESSION_CACHE_PATH = str(Path.home() / ".cache" / "take100" / "session.json")
 
@@ -62,6 +66,9 @@ DEFAULT_TIME_IN = "08:00"
 DEFAULT_TIME_OUT = "17:00"
 LUNCH_START = "12:00"
 LUNCH_END = "13:00"
+# What an entry without a project / work item is filed under: F131 "Logic Handle".
+DEFAULT_PROJECT_ID = "F131"
+DEFAULT_WORK_ITEM_ID = 128
 
 # Application semantics, read from take100dot.com's own js/workingtime_datatable.js
 APP_STATUS_DENIED = -1
@@ -220,6 +227,29 @@ def validate_entries(entries: list, time_in: str, time_out: str) -> list[str]:
             problems.append(f"Gap {previous['to']}-{current['from']} is not the lunch break.")
 
     return problems
+
+
+def fill_entry_defaults(date: str, entries: list) -> list:
+    """
+    Complete entries that omit their project, work item or description.
+
+    The defaults are the main project's logic work item and a task from tasks.txt, so
+    the agent only has to supply the times.
+    """
+    if not isinstance(entries, list):
+        raise CommandRefused({"error": f"Entries for {date} must be a JSON array."})
+    filled, slot = [], 0
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise CommandRefused({"error": f"Each entry for {date} must be a JSON object."})
+        entry = {**entry}
+        entry.setdefault("project_id", DEFAULT_PROJECT_ID)
+        entry.setdefault("work_item_id", DEFAULT_WORK_ITEM_ID)
+        if not str(entry.get("work_content") or "").strip():
+            entry["work_content"] = task_list.pick_task(date, slot)
+            slot += 1
+        filled.append(entry)
+    return filled
 
 
 def _api_referer(page_url: str) -> dict:
@@ -933,7 +963,7 @@ def _cmd_check_day(client: Take100Client, args: argparse.Namespace) -> dict:
 
 def _cmd_save(client: Take100Client, args: argparse.Namespace) -> dict:
     date = _require_date(args)
-    entries = _read_entries(args)
+    entries = fill_entry_defaults(date, _read_entries(args))
     day_status = None if args.no_auto else client.get_day_status(date)
     time_in, time_out = _working_window(day_status, args.time_in, args.time_out)
 
@@ -978,6 +1008,7 @@ def _parse_days(raw: str | None) -> list[dict]:
                 {"error": "Each --days item needs 'date' and 'entries'.", "item": day}
             )
         datetime.strptime(day["date"], "%Y-%m-%d")
+        day["entries"] = fill_entry_defaults(day["date"], day["entries"])
     dates = [day["date"] for day in days]
     if len(set(dates)) != len(dates):
         raise CommandRefused({"error": "--days lists the same date more than once."})

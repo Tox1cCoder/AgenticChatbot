@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import requests
 
-from take100_lib import attendance_api, take100_api
+from take100_lib import attendance_api, take100_api, take100_applications
 
 BASE = "https://abcd-1-2-3-4.ngrok-free.app"
 AttendanceClient = attendance_api.AttendanceClient
@@ -160,7 +160,7 @@ def test_unfiled_late_arrival_is_reported_as_unexcused():
     )
 
     assert day["late_minutes"] == 83
-    assert day["unexcused_late_minutes"] == 83
+    assert day["unexcused_late_minutes"] == 60  # only up to the 09:00 cap is ever filed
 
 
 def test_overtime_beyond_the_filed_window_is_unclaimed():
@@ -378,17 +378,43 @@ def test_take100_employee_code_is_none_when_the_field_is_missing(monkeypatch, tm
 # --- suggested applications ---------------------------------------------------------
 
 
-def test_late_and_overtime_without_applications_are_suggested():
+def test_late_and_overtime_without_applications_are_suggested(monkeypatch):
+    monkeypatch.setattr(take100_applications.task_list, "load_tasks", lambda: ["Task A"])
     record = _record("2026-10-14", "08:51:03", "19:36:38")
 
     suggestions = attendance_api.suggest_applications(record, _status("2026-10-14", []))
 
     assert suggestions == [
         {"kind": "hour-leave", "date": "2026-10-14", "from": "08:00", "to": "08:51",
-         "reason": None},
-        {"kind": "overtime", "date": "2026-10-14", "from": "17:00", "to": "19:35",
-         "reason": None},
+         "reason": "Lý do sức khỏe"},
+        {"kind": "overtime", "date": "2026-10-14", "from": "17:00", "to": "19:36",
+         "reason": "Task A"},
     ]
+
+
+def test_suggestions_cap_late_at_9_and_overtime_at_21():
+    record = _record("2026-12-07", "09:16:05", "21:24:00")
+
+    suggestions = attendance_api.suggest_applications(record, _status("2026-12-07", []))
+
+    assert [(item["kind"], item["from"], item["to"]) for item in suggestions] == [
+        ("hour-leave", "08:00", "09:00"),
+        ("overtime", "17:00", "21:00"),
+    ]
+
+
+def test_minutes_past_the_caps_are_not_reported_as_unexcused_or_unclaimed():
+    day = "2026-12-07"
+    status = _status(day, [_late_app(day, "09:00"), _ot_app(day, "21:00")])
+
+    report = attendance_api.analyze_day(_record(day, "09:16:05", "21:24:00"), status)
+
+    assert report["late_minutes"] == 76
+    assert report["unexcused_late_minutes"] == 0
+    assert report["overtime_minutes"] == 264
+    assert report["claimable_overtime_minutes"] == 240
+    assert report["unclaimed_overtime_minutes"] == 0
+    assert not any("filed until" in note for note in report["notes"])
 
 
 def test_filed_late_and_overtime_are_not_suggested_again():
@@ -398,7 +424,7 @@ def test_filed_late_and_overtime_are_not_suggested_again():
     assert attendance_api.suggest_applications(_record(day, "08:57:59", "20:06:52"), status) == []
 
 
-def test_checkout_inside_the_rounding_step_is_not_overtime():
+def test_checkout_a_few_minutes_past_17_is_not_overtime():
     record = _record("2026-10-02", "07:56:58", "17:04:59")
 
     assert attendance_api.suggest_applications(record, _status("2026-10-02", [])) == []
@@ -418,8 +444,9 @@ def test_underfiled_applications_become_notes_not_suggestions():
 
     report = attendance_api.analyze_day(_record(day, "08:45:10", "19:36:38"), status)
 
-    assert any("filed until 08:30 but check-in was 08:45" in note for note in report["notes"])
-    assert any("would allow 19:35" in note for note in report["notes"])
+    assert any("filed until 08:30; check-in 08:45 would allow 08:45" in note
+               for note in report["notes"])
+    assert any("would allow 19:36" in note for note in report["notes"])
     assert attendance_api.suggest_applications(_record(day, "08:45:10", "19:36:38"), status) == []
 
 
@@ -432,6 +459,6 @@ def test_report_lists_suggestions_across_days():
 
     suggested = report["suggested_applications"]
     assert [(item["kind"], item["date"], item["to"]) for item in suggested] == [
-        ("overtime", "2026-10-13", "18:30"),
+        ("overtime", "2026-10-13", "18:31"),
         ("hour-leave", "2026-10-14", "08:05"),
     ]

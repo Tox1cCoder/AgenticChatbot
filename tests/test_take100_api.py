@@ -226,3 +226,47 @@ def test_main_uses_injected_credentials_without_reading_skill_prose(monkeypatch,
     take100_api.main()
 
     assert json.loads(capsys.readouterr().out)["day_status"]["source"] == "from-environment"
+
+
+# --- entry defaults and the task list -----------------------------------------
+
+
+def test_entries_without_project_or_content_get_the_defaults(monkeypatch):
+    monkeypatch.setattr(take100_api.task_list, "load_tasks", lambda: ["Task A", "Task B"])
+    warm_up = {"from": "08:00", "to": "08:05", "project_id": "K202201",
+               "work_item_id": 122, "work_content": "Tập thể dục, báo cáo buổi sáng"}
+    entries = [warm_up, {"from": "08:05", "to": "12:00"},
+               {"from": "13:00", "to": "17:46", "work_content": " "}]
+
+    filled = take100_api.fill_entry_defaults("2026-12-07", entries)
+
+    assert filled[0] == warm_up
+    assert {entry["project_id"] for entry in filled[1:]} == {"F131"}
+    assert {entry["work_item_id"] for entry in filled[1:]} == {128}
+    assert {filled[1]["work_content"], filled[2]["work_content"]} == {"Task A", "Task B"}
+    assert filled == take100_api.fill_entry_defaults("2026-12-07", entries)
+    assert "project_id" not in entries[1]  # the caller's entries are not mutated
+
+
+def test_fill_entry_defaults_rejects_non_objects():
+    with pytest.raises(take100_api.CommandRefused):
+        take100_api.fill_entry_defaults("2026-12-07", ["08:00-12:00"])
+    with pytest.raises(take100_api.CommandRefused):
+        take100_api.fill_entry_defaults("2026-12-07", {"from": "08:00"})
+
+
+def test_bundled_task_list_is_short_english_phrases():
+    tasks = take100_api.task_list.load_tasks()
+
+    assert len(tasks) >= 10
+    assert all(task.isascii() and len(task.split()) <= 6 for task in tasks)
+
+
+def test_task_list_ignores_comments_and_refuses_an_empty_file(tmp_path):
+    path = tmp_path / "tasks.txt"
+    path.write_text("# comment\n\nTask A\n", encoding="utf-8")
+    assert take100_api.task_list.load_tasks(path) == ["Task A"]
+
+    path.write_text("# only a comment\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="no tasks"):
+        take100_api.task_list.load_tasks(path)

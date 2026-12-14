@@ -61,6 +61,11 @@ update the command in `SKILL.md` or give the agent the new URL.
 default timesheet content — project codes and work items under "Step C — Timesheets".
 Change the defaults to your own project before filing timesheets.
 
+`tasks.txt` holds the short task descriptions filed as OT reasons and timesheet work
+content when none is given (one per line, `#` for comments). Replace them with your
+own work; `DEFAULT_PROJECT_ID` / `DEFAULT_WORK_ITEM_ID` in `take100_lib/take100_api.py`
+set the project an entry without one is filed under.
+
 ## Check it works
 From this folder: `python scripts/take100.py --action list` should print
 `"success": true` with this period's timesheets.

@@ -109,10 +109,60 @@ class StubApi:
 
 @pytest.mark.parametrize(
     ("check_out", "expected"),
-    [("19:36:38", "19:35"), ("20:00:06", "20:00"), ("17:31:00", "17:30"), ("17:04", "17:00")],
+    [
+        ("19:36:38", "19:36"),  # the exact minute, no 5-minute rounding
+        ("18:02:10", "18:02"),
+        ("17:05:00", "17:05"),
+        ("17:04:59", None),  # a few minutes past 17:00 is not overtime
+        ("17:01", None),
+        ("16:30", None),
+        ("21:00:40", "21:00"),
+        ("21:24", "21:00"),  # capped at 21:00
+    ],
 )
-def test_floor_to_step_matches_filed_overtime(check_out, expected):
-    assert apps.floor_to_step(check_out) == expected
+def test_overtime_end_is_the_checkout_minute_capped_at_21(check_out, expected):
+    assert apps.overtime_end(check_out) == expected
+
+
+@pytest.mark.parametrize(
+    ("check_in", "expected"),
+    [
+        ("07:56:58", None),
+        ("08:00:59", None),
+        ("08:51:03", "08:51"),
+        ("09:00:00", "09:00"),
+        ("09:16:05", "09:00"),  # capped at 09:00
+        ("11:30", "09:00"),
+        ("13:30", "13:30"),  # an afternoon arrival is not "late", the cap does not apply
+    ],
+)
+def test_late_leave_end_is_the_checkin_minute_capped_at_9(check_in, expected):
+    assert apps.late_leave_end(check_in) == expected
+
+
+def test_missing_reasons_default_to_health_and_a_listed_task(monkeypatch):
+    monkeypatch.setattr(apps.task_list, "load_tasks", lambda: ["Task A", "Task B"])
+    raw = json.dumps([
+        {"kind": "hour-leave", "date": "2026-12-07", "from": "08:00", "to": "09:00"},
+        {"kind": "overtime", "date": "2026-12-07", "from": "17:00", "to": "17:46"},
+        {"kind": "overtime", "date": "2026-12-08", "from": "17:00", "to": "18:02",
+         "reason": "Given by the user"},
+        {"kind": "day-leave", "date": "2026-12-09"},
+    ])
+
+    late, ot, given, day = apps.parse_specs(raw)
+
+    assert late["reason"] == "Lý do sức khỏe"
+    assert ot["reason"] in {"Task A", "Task B"}
+    assert ot["reason"] == apps.parse_specs(raw)[1]["reason"]  # stable across runs
+    assert given["reason"] == "Given by the user"
+    assert day["reason"] == ""
+
+
+def test_overtime_past_21_is_refused():
+    spec = _spec(kind="overtime", start="17:00", end="21:05")
+    problems = apps.plan_problems([spec], _context(), [])
+    assert "must end by 21:00" in " ".join(next(iter(problems.values())))
 
 
 @pytest.mark.parametrize(
@@ -148,12 +198,13 @@ def test_parse_specs_defaults_to_date_and_accepts_a_single_object():
     assert spec["reason"] == "Ốm"
 
 
-def test_missing_reason_and_bad_times_are_reported():
-    spec = _spec(start="8:00", reason="")
-    problems = apps.plan_problems([spec], _context(), [])
-    [messages] = problems.values()
-    assert any("from must be HH:MM" in message for message in messages)
-    assert any("reason is required" in message for message in messages)
+def test_missing_day_leave_reason_and_bad_times_are_reported():
+    problems = apps.plan_problems(
+        [_spec(start="8:00"), _spec(kind="day-leave", reason="")], _context(), []
+    )
+    bad_time, no_reason = problems.values()
+    assert any("from must be HH:MM" in message for message in bad_time)
+    assert any("reason is required" in message for message in no_reason)
 
 
 def test_unknown_kind_is_reported():

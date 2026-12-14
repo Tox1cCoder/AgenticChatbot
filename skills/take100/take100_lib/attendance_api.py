@@ -197,8 +197,10 @@ def _check_in_fields(check_in: str, status: dict | None) -> dict:
     late = max(0, to_minutes(check_in) - to_minutes(SHIFT_START))
     unexcused = None
     if status is not None:
+        # Lateness past the 09:00 cap is never filed, so it is not "unexcused".
+        leave_end = take100_applications.late_leave_end(check_in) or SHIFT_START
         allowed = to_minutes(status["recommended_time_in"])
-        unexcused = max(0, to_minutes(check_in) - allowed)
+        unexcused = max(0, to_minutes(leave_end) - allowed)
     return {"late_minutes": late, "unexcused_late_minutes": unexcused}
 
 
@@ -208,22 +210,28 @@ def _check_out_fields(check_out: str | None, status: dict | None) -> dict:
             "early_leave_minutes": None,
             "unexcused_early_minutes": None,
             "overtime_minutes": None,
+            "claimable_overtime_minutes": None,
             "unclaimed_overtime_minutes": None,
         }
 
     out = to_minutes(check_out)
     shift_end = to_minutes(SHIFT_END)
+    claimable_end = take100_applications.overtime_end(check_out)
+    claimable = to_minutes(claimable_end) - shift_end if claimable_end else 0
     fields = {
         "early_leave_minutes": max(0, shift_end - out),
         "unexcused_early_minutes": None,
         "overtime_minutes": max(0, out - shift_end),
+        "claimable_overtime_minutes": claimable,
         "unclaimed_overtime_minutes": None,
     }
     if status is not None:
         allowed_out = to_minutes(status["early_from"]) if status["is_early_leave"] else shift_end
         claimed_end = to_minutes(status["ot_to"]) if status["is_overtime"] else shift_end
         fields["unexcused_early_minutes"] = max(0, allowed_out - out)
-        fields["unclaimed_overtime_minutes"] = max(0, out - max(shift_end, claimed_end))
+        fields["unclaimed_overtime_minutes"] = max(
+            0, shift_end + claimable - max(shift_end, claimed_end)
+        )
     return fields
 
 
@@ -265,13 +273,17 @@ def _underfiled_notes(day: date, check_in: str, check_out: str | None, status: d
     if day.weekday() in WEEKEND_DAYS:
         return []
     notes = []
-    if status["is_late"] and to_minutes(check_in) > to_minutes(status["late_until"]):
+    leave_end = take100_applications.late_leave_end(check_in)
+    if status["is_late"] and leave_end and to_minutes(leave_end) > to_minutes(
+        status["late_until"]
+    ):
         notes.append(
-            f"Late leave is filed until {status['late_until']} but check-in was {check_in[:5]}."
+            f"Late leave is filed until {status['late_until']}; check-in {check_in[:5]} "
+            f"would allow {leave_end}."
         )
     if status["is_overtime"] and check_out:
-        claimable = take100_applications.floor_to_step(check_out)
-        if to_minutes(claimable) > to_minutes(status["ot_to"]):
+        claimable = take100_applications.overtime_end(check_out)
+        if claimable and to_minutes(claimable) > to_minutes(status["ot_to"]):
             notes.append(
                 f"Overtime is filed until {status['ot_to']}; check-out {check_out[:5]} "
                 f"would allow {claimable}."
@@ -283,9 +295,8 @@ def suggest_applications(record: dict, status: dict | None) -> list[dict]:
     """
     Late and overtime applications a weekday's punches call for but take100 lacks.
 
-    They follow the conventions of the applications already on file: a late leave
-    runs 08:00 to the check-in minute, and overtime runs 17:00 to the check-out
-    rounded down to 5 minutes. The reason is left for the user to supply.
+    They follow the user's filing rules (take100_applications.late_leave_end and
+    overtime_end) and carry the default reasons, so they can be filed as they are.
     """
     if status is None or not status["data_available"] or status["is_all_day_leave"]:
         return []
@@ -295,19 +306,19 @@ def suggest_applications(record: dict, status: dict | None) -> list[dict]:
 
     iso, check_in, check_out = record["attendanceDate"], record["checkIn"], record.get("checkOut")
     suggestions = []
-    late_until = check_in[:5]
-    if (
-        not status["is_late"]
-        and to_minutes(SHIFT_START) < to_minutes(late_until) < to_minutes(SHIFT_END)
-    ):
-        suggestions.append({"kind": "hour-leave", "date": iso, "from": SHIFT_START,
-                            "to": late_until, "reason": None})
+    late_until = take100_applications.late_leave_end(check_in)
+    if not status["is_late"] and late_until and to_minutes(late_until) < to_minutes(SHIFT_END):
+        suggestions.append(_suggestion("hour-leave", iso, SHIFT_START, late_until))
     if check_out and not status["is_overtime"]:
-        ot_to = take100_applications.floor_to_step(check_out)
-        if to_minutes(ot_to) > to_minutes(SHIFT_END):
-            suggestions.append({"kind": "overtime", "date": iso, "from": SHIFT_END,
-                                "to": ot_to, "reason": None})
+        ot_to = take100_applications.overtime_end(check_out)
+        if ot_to:
+            suggestions.append(_suggestion("overtime", iso, SHIFT_END, ot_to))
     return suggestions
+
+
+def _suggestion(kind: str, iso: str, start: str, end: str) -> dict:
+    return {"kind": kind, "date": iso, "from": start, "to": end,
+            "reason": take100_applications.default_reason(kind, iso)}
 
 
 def analyze_day(record: dict, status: dict | None) -> dict:
@@ -387,6 +398,7 @@ def build_report(
             "late_minutes": _sum(days, "late_minutes"),
             "unexcused_late_minutes": _sum(days, "unexcused_late_minutes"),
             "overtime_minutes": _sum(days, "overtime_minutes"),
+            "claimable_overtime_minutes": _sum(days, "claimable_overtime_minutes"),
             "unclaimed_overtime_minutes": _sum(days, "unclaimed_overtime_minutes"),
         },
     }

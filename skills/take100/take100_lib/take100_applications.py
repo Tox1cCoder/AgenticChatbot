@@ -27,7 +27,9 @@ Application JSON format:
     {"kind": "overtime", "date": "2026-10-14", "from": "17:00", "to": "18:00",
      "reason": "Fix Metadata Streaming Backport"}
     {"kind": "day-leave", "date": "2026-10-07", "to_date": "2026-10-07", "reason": "..."}
-Optional keys: "message" (text), "priority" (true = High).
+Optional keys: "message" (text), "priority" (true = High). Without a "reason", overtime
+gets a task from tasks.txt and an hourly leave gets "Lý do sức khỏe"; a day leave
+still needs one.
 """
 
 import argparse
@@ -37,6 +39,7 @@ from datetime import date, datetime, timedelta
 
 import requests
 
+from take100_lib import task_list
 from take100_lib.take100_api import (
     BASE_URL,
     DEFAULT_TIME_IN,
@@ -75,16 +78,47 @@ STATUS_LABELS = {
 WEEKEND_DAYS = (5, 6)
 HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
-# Observed in every OT application on file: the filed end is the check-out rounded
-# down to 5 minutes (check-out 19:36 -> OT until 19:35). Late leave runs to the
-# check-in minute itself (check-in 08:51:03 -> leave 08:00-08:51).
-OT_ROUNDING_MINUTES = 5
+# The user's filing rules (2026-12-14):
+# - OT runs 17:00 to the check-out minute, never past 21:00. A check-out less than
+#   5 minutes after 17:00 (17:01, 17:02) is not overtime.
+# - A morning late leave runs 08:00 to the check-in minute, never past 09:00
+#   (check-in 09:16 -> leave 08:00-09:00, and the timesheet starts at 09:00).
+OT_LATEST_END = "21:00"
+OT_MIN_MINUTES = 5
+LATE_LEAVE_LATEST_END = "09:00"
+DEFAULT_LATE_REASON = "Lý do sức khỏe"
 
 
-def floor_to_step(hhmm: str, step: int = OT_ROUNDING_MINUTES) -> str:
-    """'19:36:38' -> '19:35' for a 5-minute step."""
-    minutes = to_minutes(hhmm)
-    return from_minutes(minutes - minutes % step)
+def overtime_end(check_out: str) -> str | None:
+    """The OT end a check-out allows ('19:36:38' -> '19:36'), or None for no OT."""
+    end = min(to_minutes(check_out), to_minutes(OT_LATEST_END))
+    if end - to_minutes(DEFAULT_TIME_OUT) < OT_MIN_MINUTES:
+        return None
+    return from_minutes(end)
+
+
+def late_leave_end(check_in: str) -> str | None:
+    """
+    The late-leave end a check-in calls for ('09:16:05' -> '09:00'), or None if on time.
+
+    The 09:00 cap is for morning lateness; an arrival after lunch starts is an absence
+    the user decides about, so it keeps the check-in minute.
+    """
+    arrived = to_minutes(check_in)
+    if arrived <= to_minutes(DEFAULT_TIME_IN):
+        return None
+    if arrived < to_minutes(LUNCH_START):
+        arrived = min(arrived, to_minutes(LATE_LEAVE_LATEST_END))
+    return from_minutes(arrived)
+
+
+def default_reason(kind: str, day: str) -> str:
+    """The reason filed when the user gave none; '' when only the user can say."""
+    if kind == "overtime":
+        return task_list.pick_task(day)
+    if kind == "hour-leave":
+        return DEFAULT_LATE_REASON
+    return ""
 
 
 def leave_minutes(from_time: str, to_time: str) -> int:
@@ -139,6 +173,9 @@ def parse_specs(raw: str | None) -> list[dict]:
     for item in items:
         if not isinstance(item, dict):
             raise CommandRefused({"error": "Each application must be a JSON object.", "item": item})
+        reason = (item.get("reason") or "").strip()
+        if not reason and isinstance(item.get("date"), str):
+            reason = default_reason(item.get("kind"), item["date"])
         specs.append(
             {
                 "kind": item.get("kind"),
@@ -146,7 +183,7 @@ def parse_specs(raw: str | None) -> list[dict]:
                 "to_date": item.get("to_date") or item.get("date"),
                 "from": item.get("from"),
                 "to": item.get("to"),
-                "reason": (item.get("reason") or "").strip(),
+                "reason": reason,
                 "message": (item.get("message") or "").strip(),
                 "priority": bool(item.get("priority")),
             }
@@ -169,7 +206,7 @@ def _shape_problems(spec: dict) -> list[str]:
             if not HHMM.match(str(spec[field] or "")):
                 problems.append(f"{field} must be HH:MM, not {spec[field]!r}.")
     if not spec["reason"]:
-        problems.append("reason is required; ask the user for it.")
+        problems.append("reason is required for a day leave; ask the user for it.")
     return problems
 
 
@@ -190,9 +227,11 @@ def _window_problems(spec: dict) -> list[str]:
             return [f"Hourly leave must lie within {DEFAULT_TIME_IN}-{DEFAULT_TIME_OUT}."]
         return []
 
-    if _is_weekend_range(spec["date"], spec["to_date"]):
-        return []
     problems = []
+    if end > to_minutes(OT_LATEST_END):
+        problems.append(f"OT must end by {OT_LATEST_END}, not {spec['to']}.")
+    if _is_weekend_range(spec["date"], spec["to_date"]):
+        return problems
     if shift_start < start < shift_end:
         problems.append(f"Weekday OT from {spec['from']} falls inside the shift.")
     if shift_start < end < shift_end:
