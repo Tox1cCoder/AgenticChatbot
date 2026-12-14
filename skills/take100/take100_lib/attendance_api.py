@@ -208,19 +208,17 @@ def _check_out_fields(check_out: str | None, status: dict | None) -> dict:
             "early_leave_minutes": None,
             "unexcused_early_minutes": None,
             "overtime_minutes": None,
-            "claimable_overtime_minutes": None,
             "unclaimed_overtime_minutes": None,
         }
 
     out = to_minutes(check_out)
     shift_end = to_minutes(SHIFT_END)
-    claimable_end = take100_applications.overtime_end(check_out)
-    claimable = to_minutes(claimable_end) - shift_end if claimable_end else 0
+    ot_end = take100_applications.overtime_end(check_out)
+    overtime = to_minutes(ot_end) - shift_end if ot_end else 0
     fields = {
         "early_leave_minutes": max(0, shift_end - out),
         "unexcused_early_minutes": None,
-        "overtime_minutes": take100_applications.worked_overtime_minutes(check_out),
-        "claimable_overtime_minutes": claimable,
+        "overtime_minutes": overtime,
         "unclaimed_overtime_minutes": None,
     }
     if status is not None:
@@ -228,7 +226,7 @@ def _check_out_fields(check_out: str | None, status: dict | None) -> dict:
         claimed_end = to_minutes(status["ot_to"]) if status["is_overtime"] else shift_end
         fields["unexcused_early_minutes"] = max(0, allowed_out - out)
         fields["unclaimed_overtime_minutes"] = max(
-            0, shift_end + claimable - max(shift_end, claimed_end)
+            0, shift_end + overtime - max(shift_end, claimed_end)
         )
     return fields
 
@@ -396,7 +394,6 @@ def build_report(
             "late_minutes": _sum(days, "late_minutes"),
             "unexcused_late_minutes": _sum(days, "unexcused_late_minutes"),
             "overtime_minutes": _sum(days, "overtime_minutes"),
-            "claimable_overtime_minutes": _sum(days, "claimable_overtime_minutes"),
             "unclaimed_overtime_minutes": _sum(days, "unclaimed_overtime_minutes"),
         },
     }

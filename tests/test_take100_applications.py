@@ -127,14 +127,6 @@ def test_overtime_end_is_the_checkout_minute_capped_at_21(check_out, expected):
 
 
 @pytest.mark.parametrize(
-    ("check_out", "expected"),
-    [("18:48:30", 108), ("21:23:20", 263), ("17:05:00", 5), ("17:01:49", 0), ("16:00", 0)],
-)
-def test_worked_overtime_is_uncapped_but_ignores_a_few_minutes(check_out, expected):
-    assert apps.worked_overtime_minutes(check_out) == expected
-
-
-@pytest.mark.parametrize(
     ("check_in", "expected"),
     [
         ("07:56:58", None),

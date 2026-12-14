@@ -403,25 +403,33 @@ def test_suggestions_file_late_to_the_minute_and_cap_overtime_at_21():
     ]
 
 
-def test_overtime_past_21_is_worked_but_not_claimable():
+def test_overtime_stops_counting_at_21():
     day = "2026-11-26"
     status = _status(day, [_ot_app(day, "21:00")])
 
     report = attendance_api.analyze_day(_record(day, "07:52:09", "21:23:20"), status)
 
-    assert report["overtime_minutes"] == 263
-    assert report["claimable_overtime_minutes"] == 240
+    assert report["overtime_minutes"] == 240
     assert report["unclaimed_overtime_minutes"] == 0
     assert not any("Overtime is filed until" in note for note in report["notes"])
 
 
-def test_a_checkout_a_few_minutes_past_17_counts_no_worked_overtime():
+def test_overtime_is_the_exact_checkout_minute():
+    report = attendance_api.analyze_day(
+        _record("2026-12-08", "07:52:23", "18:48:30"), _status("2026-12-08", [])
+    )
+
+    assert report["overtime_minutes"] == 108
+    assert report["unclaimed_overtime_minutes"] == 108
+
+
+def test_a_checkout_a_few_minutes_past_17_counts_no_overtime():
     report = attendance_api.analyze_day(
         _record("2026-11-27", "07:54:11", "17:01:49"), _status("2026-11-27", [])
     )
 
     assert report["overtime_minutes"] == 0
-    assert report["claimable_overtime_minutes"] == 0
+    assert report["unclaimed_overtime_minutes"] == 0
 
 
 def test_filed_late_and_overtime_are_not_suggested_again():

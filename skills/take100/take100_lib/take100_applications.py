@@ -87,17 +87,12 @@ OT_MIN_MINUTES = 5
 DEFAULT_LATE_REASON = "Lý do sức khỏe"
 
 
-def worked_overtime_minutes(check_out: str) -> int:
-    """Minutes worked after 17:00 by the punch; 0 for a check-out a few minutes past."""
-    minutes = to_minutes(check_out) - to_minutes(DEFAULT_TIME_OUT)
-    return minutes if minutes >= OT_MIN_MINUTES else 0
-
-
 def overtime_end(check_out: str) -> str | None:
-    """The OT end an application may claim ('19:36:38' -> '19:36'), or None for no OT."""
-    if not worked_overtime_minutes(check_out):
+    """The OT end a check-out allows ('19:36:38' -> '19:36'), or None for no OT."""
+    end = min(to_minutes(check_out), to_minutes(OT_LATEST_END))
+    if end - to_minutes(DEFAULT_TIME_OUT) < OT_MIN_MINUTES:
         return None
-    return from_minutes(min(to_minutes(check_out), to_minutes(OT_LATEST_END)))
+    return from_minutes(end)
 
 
 def late_leave_end(check_in: str) -> str | None:
