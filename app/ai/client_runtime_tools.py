@@ -166,15 +166,43 @@ def _parse_tool_specs(catalog: dict[str, Any]) -> list[ClientRuntimeToolSpec]:
     return parsed
 
 
+def exposed_names_by_qualified_id(catalog: dict[str, Any]) -> dict[str, str]:
+    """Model-callable names keyed by qualified id, exactly as runtime tools get them.
+
+    Entries the runtime parser rejects are absent; nothing guesses a fallback name.
+    """
+    names: dict[str, str] = {}
+    for spec in _parse_tool_specs(catalog):
+        names.setdefault(spec.qualified_tool_id, spec.exposed_name)
+    return names
+
+
 def get_exposed_client_tool_name(
     catalog: dict[str, Any],
     qualified_tool_id: str,
 ) -> str | None:
     """Resolve the exact model-callable name for one current catalog entry."""
-    for spec in _parse_tool_specs(catalog):
-        if spec.qualified_tool_id == qualified_tool_id:
-            return spec.exposed_name
-    return None
+    return exposed_names_by_qualified_id(catalog).get(qualified_tool_id)
+
+
+def bound_tool_instance_id(
+    spec: ClientRuntimeToolSpec,
+    *,
+    device_id: str,
+    session_id: str,
+    catalog_version: int,
+) -> str:
+    """The capability id a runtime tool for ``spec`` carries.
+
+    The sidecar's own id when it sent one, otherwise one derived from the binding.
+    """
+    return spec.tool_instance_id or make_tool_instance_id(
+        device_id=device_id,
+        session_id=session_id,
+        qualified_tool_id=spec.qualified_tool_id,
+        catalog_version=catalog_version,
+        source_hash=spec.source_hash,
+    )
 
 
 # Model-facing guard errors. FR-2: mention only this chat session's client,
@@ -300,13 +328,11 @@ def _build_tool(
         f"(origin={spec.tool_origin}, qualified_id={spec.qualified_tool_id})"
     )
 
-    # Use pre-computed tool_instance_id from catalog, or compute it here
-    tool_instance_id = spec.tool_instance_id or make_tool_instance_id(
+    tool_instance_id = bound_tool_instance_id(
+        spec,
         device_id=bound_device_id,
         session_id=bound_session_id,
-        qualified_tool_id=spec.qualified_tool_id,
         catalog_version=bound_catalog_version,
-        source_hash=spec.source_hash,
     )
 
     return StructuredTool.from_function(

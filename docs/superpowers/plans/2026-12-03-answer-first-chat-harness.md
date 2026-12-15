@@ -1,5 +1,7 @@
 # Answer-first Chat and Agent Harness Implementation Plan
 
+> **Integration, December 15, 2026.** The model-routing behavior below is available with `ROUTE_ALL_TURNS=true`. The default keeps direct Chat entry for ordinary conversations and rejects Reply only requests that require specialist context or web research.
+
 > **Routing update, December 7, 2026.** The existing model router now handles every new turn in both modes. This replaces the policy bypass in Task 3. When it selects Chat and explicitly says tools are unnecessary, Automatic streams from the first answer token after routing. An answer that requires web verification must cite an admitted source before it can be published.
 
 > **For agentic workers** Use `superpowers:executing-plans` to implement this plan task by task. Each task has a verification checkpoint.

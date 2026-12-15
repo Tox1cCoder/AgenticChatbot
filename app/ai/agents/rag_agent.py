@@ -1333,9 +1333,20 @@ class RAGAgent(BaseAgent):
             device_id=request_device_id,
             include_hand_off=handoff_bound,
         )
-        tools_to_bind = _within_dispatch_scope(
-            tools_to_bind, message.metadata.get("allowed_tool_ids")
+        allowed_tool_ids = frozenset(
+            str(tool_id) for tool_id in (message.metadata.get("allowed_tool_ids") or ())
         )
+        tools_to_bind = _within_dispatch_scope(tools_to_bind, allowed_tool_ids)
+        if not rag_force_final_response:
+            deferred_tool_inventory = await self.prepare_deferred_tool_inventory(
+                offered_tools=tools_to_bind,
+                conversation_id=conversation_id,
+                user_id=request_user_id,
+                device_id=request_device_id,
+                callable_names=allowed_tool_ids or None,
+            )
+            if deferred_tool_inventory:
+                system_prompt = f"{system_prompt}\n\n{deferred_tool_inventory}"
 
         # Build messages list with conversation history
         messages = [SystemMessage(content=system_prompt)]

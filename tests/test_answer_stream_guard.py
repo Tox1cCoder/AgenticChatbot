@@ -25,7 +25,7 @@ from pydantic import Field
 
 from app.ai import provider_resilience
 from app.ai.graph import _stream_failure_event
-from app.ai.workflow.middleware import RuntimeModelMiddleware
+from app.ai.workflow.middleware import AnswerVisibilityMiddleware, RuntimeModelMiddleware
 from app.core.runtime_modeling import ResolvedRuntimeModelConfig, RuntimeFallbackConfig
 from app.services.event_streaming.graph_public_projection import (
     GraphPublicStreamProjector,
@@ -128,7 +128,13 @@ def web_search(query: str) -> str:
     return f"results for {query}"
 
 
-def _graph(primary: ScriptedProvider, fallback: ScriptedProvider, *, with_fallback: bool = True):
+def _graph(
+    primary: ScriptedProvider,
+    fallback: ScriptedProvider,
+    *,
+    with_fallback: bool = True,
+    web: bool = False,
+):
     middleware = RuntimeModelMiddleware(
         runtime_model_resolver=_Resolver(_config(with_fallback=with_fallback)),
         model_factory=_Factory(primary, fallback),
@@ -136,7 +142,12 @@ def _graph(primary: ScriptedProvider, fallback: ScriptedProvider, *, with_fallba
         user_id="user-1",
         model_request=None,
     )
-    agent = create_agent(model=primary, tools=[web_search], middleware=[middleware])
+    visibility = AnswerVisibilityMiddleware(
+        evidence=lambda: "admitted" if web and primary.calls else "not_required"
+    )
+    agent = create_agent(
+        model=primary, tools=[web_search] if web else [], middleware=[middleware, visibility]
+    )
     outer = StateGraph(MessagesState)
     outer.add_node("chat_agent", agent)
     outer.add_edge(START, "chat_agent")
@@ -144,21 +155,8 @@ def _graph(primary: ScriptedProvider, fallback: ScriptedProvider, *, with_fallba
     return outer.compile()
 
 
-class _TupleOnlyGraph:
-    """Hides ``astream_events`` so the translator takes the tuple fallback path."""
-
-    def __init__(self, graph) -> None:
-        self._graph = graph
-
-    def astream(self, *args, **kwargs):
-        return self._graph.astream(*args, **kwargs)
-
-
 async def _run(graph) -> list:
-    projector = GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda *_args, **_kwargs: [],
-        suppress_internal_stream_chunks=True,
-    )
+    projector = GraphPublicStreamProjector()
     ctx = StreamProjectionContext()
     public: list = []
     try:
@@ -201,21 +199,27 @@ def _assert_interrupted(events: list) -> None:
     assert errors[0].data["error"] == "The provider connection was interrupted. Retry the answer."
 
 
-@pytest.mark.parametrize("tuple_path", [False, True], ids=["v3", "tuple-fallback"])
-async def test_failure_after_answer_text_is_neither_retried_nor_replayed(tuple_path):
+async def test_failure_after_answer_text_is_neither_retried_nor_replayed():
     primary = ScriptedProvider(label="primary", scripts=[["Hel", _dropped()]])
     fallback = ScriptedProvider(label="fallback", scripts=[["Recovered"]])
     graph = _graph(primary, fallback)
 
-    events = await _run(_TupleOnlyGraph(graph) if tuple_path else graph)
+    events = await _run(graph)
 
     assert primary.calls == 1
     assert fallback.calls == 0
-    # The tuple path publishes a subgraph's message only once its node
-    # finishes, so nothing partial reached the user there; the guard is
-    # set at the producer either way.
-    assert _text(events) == ("" if tuple_path else "Hel")
+    assert _text(events) == "Hel"
     _assert_interrupted(events)
+
+
+async def test_private_tool_round_can_retry_without_publishing_partial_text():
+    primary = ScriptedProvider(label="primary", scripts=[["Private", _dropped()], ["Done"]])
+    fallback = ScriptedProvider(label="fallback", scripts=[["Recovered"]])
+    events = await _run(_graph(primary, fallback, web=True))
+    assert primary.calls == 2
+    assert fallback.calls == 0
+    assert all("Private" not in str(event.data) for event in events)
+    assert not _errors(events)
 
 
 async def test_answer_after_a_successful_web_tool_is_still_guarded():
@@ -225,7 +229,7 @@ async def test_answer_after_a_successful_web_tool_is_still_guarded():
     )
     fallback = ScriptedProvider(label="fallback", scripts=[["Recovered"]])
 
-    events = await _run(_graph(primary, fallback))
+    events = await _run(_graph(primary, fallback, web=True))
 
     assert primary.calls == 2
     assert fallback.calls == 0

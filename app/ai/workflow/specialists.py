@@ -14,6 +14,7 @@ public ``AIMessage`` and no wrapper reaches ``END`` — ``finalize`` owns both.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import json
 import logging
@@ -732,7 +733,6 @@ class SpecialistFactory:
         definition: SpecialistDefinition,
         request: SpecialistRequest,
     ) -> SpecialistBuild:
-        system_prompt = await _resolve(definition.system_prompt_factory, request)
         tools = []
         if not request.extras.get("disable_tools"):
             tools = with_answer_authoring_tools(
@@ -749,6 +749,13 @@ class SpecialistFactory:
         worker_scope = _worker_tool_scope(request)
         if worker_scope is not None:
             tools = worker_scope.filter_tools(tools)
+
+        # The prompt is built from the final offered tools, so its deferred-tool
+        # list reflects every restriction above.
+        system_prompt = await _resolve(
+            definition.system_prompt_factory,
+            await _with_deferred_tool_inventory(definition, request, tools, worker_scope),
+        )
 
         web_research_session = None
         routing_decision = request.state.get("routing_decision")
@@ -1186,6 +1193,40 @@ def _extra_str(request: SpecialistRequest, key: str) -> str | None:
     value = request.extras.get(key)
     text = str(value).strip() if value is not None else ""
     return text or None
+
+
+async def _with_deferred_tool_inventory(
+    definition: SpecialistDefinition,
+    request: SpecialistRequest,
+    tools: list[Any],
+    worker_scope: WorkerToolScopeMiddleware | None,
+) -> SpecialistRequest:
+    """A request-local copy whose prompt kwargs carry this invocation's tool list.
+
+    Prepared per request and never stored on the agent: two users sharing an
+    agent each get their own authorized list. A restricted worker's list holds
+    only names its scope lets it call; it may load others but would be refused.
+    """
+    prepare = getattr(definition.agent, "prepare_deferred_tool_inventory", None)
+    if prepare is None:
+        return request
+    inventory = await prepare(
+        offered_tools=tools,
+        conversation_id=request.conversation_id,
+        user_id=request.user_id,
+        device_id=request.device_id,
+        excluded_tool_names=request.extras.get("excluded_tool_names"),
+        callable_names=worker_scope.allowed_names if worker_scope is not None else None,
+    )
+    if not inventory:
+        return request
+    prompt_kwargs = {
+        **(request.extras.get("system_prompt_kwargs") or {}),
+        "deferred_tool_inventory": inventory,
+    }
+    return dataclasses.replace(
+        request, extras={**request.extras, "system_prompt_kwargs": prompt_kwargs}
+    )
 
 
 def _worker_tool_scope(request: SpecialistRequest) -> WorkerToolScopeMiddleware | None:

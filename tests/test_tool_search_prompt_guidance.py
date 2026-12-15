@@ -94,16 +94,25 @@ def test_tool_search_description_respects_already_bound_tools():
     assert "not currently bound" in description
 
 
-def test_tool_exploration_suffix_uses_loaded_results_without_synonym_search():
-    lower = TOOL_EXPLORATION_SUFFIX.lower()
+def test_tool_exploration_suffix_calls_loaded_results_and_selects_known_tools():
+    normalized = " ".join(TOOL_EXPLORATION_SUFFIX.split())
 
-    assert "results" in lower
-    assert "is_loaded=true" in lower
-    assert "call_a_loaded_tool" in lower
-    assert "do not issue another" in lower
-    assert "synonym" in lower
-    assert "refine_search" in lower
-    assert "report_unavailable" in lower
+    assert (
+        "Results with `is_loaded: true` are available in this session. Pick the one that "
+        "fits and call it. Load a known tool with `tool_search(select=[...])`. Refine the "
+        "query when no loaded result fits."
+    ) in normalized
+    assert "do not issue another" in normalized.lower()
+    assert "synonym" in normalized.lower()
+    for removed in ("recommended_tool", "requires_refinement", "call_recommended_tool"):
+        assert removed not in normalized
+
+
+def test_tool_exploration_suffix_explains_browsing_and_server_host_results():
+    lower = " ".join(TOOL_EXPLORATION_SUFFIX.lower().split())
+
+    assert "without loading" in lower
+    assert "server host" in lower
 
 
 def test_tool_exploration_suffix_scopes_discovery_to_current_runtime_context():

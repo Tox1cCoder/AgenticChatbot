@@ -1,6 +1,6 @@
 # Tool search: AI SDK frontend contract
 
-Backend baseline: commit `d5d868ec`, 2026-11-09.
+Updated December 15, 2026 for exact-name selection.
 
 This document describes the compact `tool_search` output and the frontend changes needed to consume it. It supplements the [main AI SDK contract](../../plans/AI_SDK_FE_CONTRACT.md) and [answer-streaming contract](answer-streaming.md).
 
@@ -23,7 +23,7 @@ This change does not add a frontend tool-search HTTP endpoint. The backend agent
 | Required `mode: "discovery"` | Omitted for ordinary discovery. Treat missing `mode` as `"discovery"`. Inventory modes remain explicit. |
 | `recommended_tool` | Removed. Render `results`; identify loaded candidates using each result's `is_loaded`. |
 | `requires_refinement` | Removed. Read `next_action`. |
-| `loaded_count` | Removed. If the UI needs a count, count returned results with `is_loaded === true`. |
+| `loaded_count` | Only returned for exact-name selection. If the UI needs a count, count returned results with `is_loaded === true`. |
 | `more_available: false` | Omitted. Treat missing `more_available` as false. |
 | `results[].confidence`, `results[].match_reasons` | Removed from normal results. Diagnostics are available only in optional `debug_scores`. |
 | `next_action: "call_recommended_tool"` | Replaced by `"call_a_loaded_tool"`. |
@@ -84,6 +84,7 @@ interface ToolSearchResult {
   description: string;
   arg_hints: string;     // Display hint, not an executable argument schema.
   is_loaded: boolean;
+  unavailable_reason?: string; // A selected tool could not be bound.
   source_server?: string; // Present when needed to disambiguate server aliases.
 }
 
@@ -95,18 +96,23 @@ interface ToolSearchServer {
 
 interface ToolSearchOutput {
   next_action: ToolSearchNextAction;
-  mode?: "discovery" | "inventory" | "per_server_inventory";
+  mode?: "discovery" | "inventory" | "per_server_inventory" | "select";
+  loaded_count?: number;
+  not_found?: string[];
+  excluded?: string[];
+  ambiguous?: Record<string, string[]>;
   results?: ToolSearchResult[];
   inventory?: ToolSearchServer[];
   resolved_server_name?: string;
   more_available?: true;
-  error?: "catalog_unavailable";
+  error?: string; // Catalog outage or selection validation error.
   unavailable_sources?: Array<"server" | "client">;
   guidance?: string;
   debug_scores?: Array<Record<string, unknown>>;
 }
 ```
 
+- Exact-name selection uses `mode: "select"`. Show `is_loaded` for each returned tool. Names in `not_found`, `excluded`, and `ambiguous` were not selected.
 - Discovery and per-server inventory include `results`, including an empty array when no tools were returned.
 - Global inventory uses `mode: "inventory"` and `inventory`; it omits `results`.
 - Per-server inventory uses `mode: "per_server_inventory"` and `results`.

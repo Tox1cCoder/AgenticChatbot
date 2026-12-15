@@ -7,8 +7,8 @@ tool_search functionality across server and client tools.
 
 Key features:
 - Device-scoped: Only includes tools from the currently connected device
-- Lightweight search: Same ranking approach as server tools
-- Consistent interface: Same ToolDescriptor/ToolReference types
+- Runtime-identical names: built from the same parser as the runtime tools
+- Ranking and authorization live in tool_search_scoring.py and tool_selection.py
 """
 
 import logging
@@ -20,16 +20,15 @@ from typing import Any
 from app.services.client_device_service import ClientDeviceService, DeviceSession
 
 from .client_runtime_tools import (
-    CLIENT_TOOL_PREFIX,
-    TOOL_ORIGIN_CLIENT_MCP,
-    TOOL_ORIGIN_CLIENT_SKILL,
+    _parse_tool_specs,
+    bound_tool_instance_id,
+    exposed_names_by_qualified_id,
 )
 from .mcp_tool_catalog import extract_arg_info
-from .text_normalization import sanitize_identifier, tokenize_text
+from .text_normalization import tokenize_text
 from .tool_search_scoring import (
-    ToolSearchScore,
+    SERVER_NAME_MIN_SCORE,
     build_query_tokens,
-    rank_tool_candidates,
     score_tool,
 )
 
@@ -56,6 +55,7 @@ class ClientToolDescriptor:
     catalog_version: int = 0
     tool_instance_id: str = ""
     args_schema: dict[str, Any] = field(default_factory=dict)
+    source_tool_name: str = ""  # The runtime entry's raw name, before prefixing
 
     @property
     def arg_hints(self) -> str:
@@ -203,53 +203,38 @@ class ClientToolCatalog:
         self._session_id = session_id
         self._catalog_version = version
 
-        raw_tools = catalog.get("tools", []) if isinstance(catalog, dict) else []
-        if not isinstance(raw_tools, list):
-            return
-
-        for raw_entry in raw_tools:
-            if not isinstance(raw_entry, dict):
+        # The runtime parser is the only source of client names: a catalog entry it
+        # rejects has no runtime tool, and a collision suffix it assigns is the name
+        # the model must call.
+        exposed_names = exposed_names_by_qualified_id(catalog)
+        for spec in _parse_tool_specs(catalog):
+            if exposed_names.get(spec.qualified_tool_id) != spec.exposed_name:
                 continue
-
-            # Extract tool info
-            name = str(raw_entry.get("name") or "").strip()
-            qualified_id = str(raw_entry.get("qualified_id") or "").strip()
-            if not name or not qualified_id:
-                continue
-
-            origin = str(raw_entry.get("origin") or "").strip().lower()
-            server_name = str(raw_entry.get("server_name") or "").strip()
-            description = str(raw_entry.get("description") or "").strip()
-            input_schema = raw_entry.get("input_schema", {}) or {}
-            if origin not in ("mcp", "skill") or not server_name:
-                continue
-
-            # Build the exposed name (with client__ prefix)
-            exposed_name = f"{CLIENT_TOOL_PREFIX}{server_name}__{name}".lower()
-            tool_origin = TOOL_ORIGIN_CLIENT_SKILL if origin == "skill" else TOOL_ORIGIN_CLIENT_MCP
-
-            # Sanitize exposed name
-            exposed_name = sanitize_identifier(exposed_name)
-
-            arg_names, required_args = extract_arg_info(input_schema)
-
+            server_name = spec.server_name or ""
+            arg_names, required_args = extract_arg_info(spec.input_schema)
             descriptor = ClientToolDescriptor(
-                tool_name=exposed_name,
+                tool_name=spec.exposed_name,
                 server_name=server_name,
-                description=description,
+                description=spec.description,
                 arg_names=arg_names,
                 required_arg_names=required_args,
-                qualified_tool_id=qualified_id,
-                origin=tool_origin,
+                qualified_tool_id=spec.qualified_tool_id,
+                origin=spec.tool_origin,
                 device_id=self._device_id,
                 session_id=self._session_id,
                 catalog_version=self._catalog_version,
-                tool_instance_id=str(raw_entry.get("tool_instance_id") or ""),
-                args_schema=input_schema,
+                tool_instance_id=bound_tool_instance_id(
+                    spec,
+                    device_id=self._device_id,
+                    session_id=session_id,
+                    catalog_version=version,
+                ),
+                args_schema=spec.input_schema,
+                source_tool_name=spec.name,
             )
 
             self._tools.append(descriptor)
-            self._tools_by_name[exposed_name] = descriptor
+            self._tools_by_name[spec.exposed_name] = descriptor
             self._tools_by_server.setdefault(server_name, []).append(descriptor)
 
         # Build case-insensitive server name lookup
@@ -319,7 +304,7 @@ class ClientToolCatalog:
         top_name, top_score = scored[0]
         second_score = scored[1][1] if len(scored) > 1 else 0.0
 
-        if top_score < _settings.mcp_tool_search_autoload_min_relevance_score:
+        if top_score < SERVER_NAME_MIN_SCORE:
             return None
         if (
             second_score
@@ -328,81 +313,6 @@ class ClientToolCatalog:
             return None
 
         return top_name
-
-    def search(
-        self,
-        query: str | None = None,
-        top_k: int = 5,
-        server_name: str | None = None,
-        allowlist: list[str] | None = None,
-    ) -> list[ClientToolDescriptor]:
-        """Rank tools by relevance; an empty ``query`` lists in stable order."""
-        # Canonicalize server_name case-insensitively
-        canonical_server = None
-        if server_name:
-            canonical_server = self.resolve_server_name(server_name)
-            if canonical_server is None:
-                logger.debug(
-                    "client tool search: server_name=%r not found (case-insensitive lookup failed)",
-                    server_name,
-                )
-                return []
-
-        # Start with all tools or server-filtered tools
-        candidates = (
-            self._tools_by_server.get(canonical_server, []) if canonical_server else self._tools
-        )
-
-        # Apply allowlist filtering
-        if allowlist:
-            allowlist_set = set(allowlist)
-            candidates = [
-                t for t in candidates if self._descriptor_matches_allowlist(t, allowlist_set)
-            ]
-
-        if not candidates:
-            return []
-
-        # If no query, return first top_k
-        if not query or not query.strip():
-            return candidates[:top_k]
-
-        # Score and rank via the shared intent-aware scorer, unwrapping tools.
-        return [item.tool for item in self.search_scored(query, top_k, server_name, allowlist)]
-
-    def search_scored(
-        self,
-        query: str,
-        top_k: int = 5,
-        server_name: str | None = None,
-        allowlist: list[str] | None = None,
-    ) -> list[ToolSearchScore]:
-        """Like search(), but returns ToolSearchScore objects.
-
-        Mirrors McpToolCatalog.search_scored so client and server results share
-        the same scored contract and can be merged on comparable scores instead
-        of synthetic fallback scores.
-        """
-        canonical_server = self.resolve_server_name(server_name) if server_name else None
-        if server_name and canonical_server is None:
-            return []
-
-        candidates = (
-            self._tools_by_server.get(canonical_server, []) if canonical_server else self._tools
-        )
-
-        if allowlist:
-            allowlist_set = set(allowlist)
-            candidates = [
-                tool
-                for tool in candidates
-                if self._descriptor_matches_allowlist(tool, allowlist_set)
-            ]
-
-        if not query or not query.strip():
-            return []
-
-        return rank_tool_candidates(query=query, candidates=candidates)[:top_k]
 
     def get_tool(
         self,
@@ -415,53 +325,9 @@ class ClientToolCatalog:
             return None
         return descriptor
 
-    def list_all(self, allowlist: list[str] | None = None) -> list[ClientToolDescriptor]:
-        """List all tools in the catalog."""
-        if allowlist:
-            allowlist_set = set(allowlist)
-            return [t for t in self._tools if self._descriptor_matches_allowlist(t, allowlist_set)]
+    def list_all(self) -> list[ClientToolDescriptor]:
+        """Every tool of the connected device session, in catalog order."""
         return list(self._tools)
-
-    def get_server_inventory(self, allowlist: list[str] | None = None) -> list[dict[str, Any]]:
-        """Return inventory summaries grouped by client-side MCP server."""
-        inventory: list[dict[str, Any]] = []
-        for server_name in sorted(self._tools_by_server):
-            tools = self._tools_by_server[server_name]
-            if allowlist:
-                allowlist_set = set(allowlist)
-                if not any(
-                    self._descriptor_matches_allowlist(tool, allowlist_set) for tool in tools
-                ):
-                    continue
-                tool_count = sum(
-                    1 for tool in tools if self._descriptor_matches_allowlist(tool, allowlist_set)
-                )
-            else:
-                tool_count = len(tools)
-
-            if tool_count <= 0:
-                continue
-
-            inventory.append(
-                {
-                    "server_name": server_name,
-                    "description": "",
-                    "tool_count": tool_count,
-                }
-            )
-        return inventory
-
-    @staticmethod
-    def _descriptor_matches_allowlist(
-        descriptor: ClientToolDescriptor,
-        allowlist_set: set[str],
-    ) -> bool:
-        return (
-            descriptor.tool_name in allowlist_set
-            or descriptor.server_name in allowlist_set
-            or descriptor.qualified_tool_id in allowlist_set
-            or descriptor.tool_instance_id in allowlist_set
-        )
 
     @property
     def tool_count(self) -> int:

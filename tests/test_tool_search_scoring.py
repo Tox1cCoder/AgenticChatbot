@@ -140,108 +140,55 @@ def test_rank_and_filter_sorts_descending():
 
 
 # ---------------------------------------------------------------------------
-# Phase 2 integration: is_loaded truthful when no autoload threshold met
+# Phase 2 integration: loading does not depend on score thresholds
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_is_loaded_false_when_autoload_score_below_threshold(monkeypatch):
-    """Tools that score below autoload_min_relevance_score must have is_loaded=False
-    even if they appear in search results (above min_relevance_score)."""
+async def test_a_weak_result_above_the_discovery_floor_still_loads(monkeypatch):
+    """Score decides which results return, never which returned results load."""
     from app.ai.mcp_tool_catalog import ToolDescriptor
-    from app.ai.tool_context import ToolContext
     from app.ai.tool_search_tool import _execute_tool_search
+    from tests.tool_search_fakes import FakeServerCatalog, install_search_world, loaded_names
 
-    class FakeServerCatalog:
-        def search_scored(self, query=None, top_k=5, server_name=None, allowlist=None):
-            # Return a tool with a very low score (above min_relevance but below autoload_min)
-            desc = ToolDescriptor(
-                tool_name="banana_tool",
-                server_name="exotic_server",
-                description="A tool about bananas.",
-                arg_names=[],
-                required_arg_names=[],
-                schema_fingerprint="fp-banana",
-            )
-            return [(desc, 0.6)]  # above min_relevance=0.5, below autoload_min=2.0
-
-        def search(self, query=None, top_k=5, server_name=None, allowlist=None):
-            desc = ToolDescriptor(
-                tool_name="banana_tool",
-                server_name="exotic_server",
-                description="A tool about bananas.",
-                arg_names=[],
-                required_arg_names=[],
-                schema_fingerprint="fp-banana",
-            )
-            return [desc]
-
-        def is_ambiguous(self, tool_name):
-            return False
-
-        def get_server_inventory(self, allowlist=None):
-            return []
-
-    class DeferredStateStub:
-        def __init__(self):
-            self.autoload_calls = 0
-
-        def autoload(self, **kwargs):
-            self.autoload_calls += 1
-            return []  # nothing actually loaded
-
-        def autoload_client_tools(self, **kwargs):
-            return []
-
-    deferred_state = DeferredStateStub()
-
-    async def fake_get_global_mcp_manager():
-        return object()
-
-    async def fake_get_tool_catalog(_manager):
-        return FakeServerCatalog()
-
-    monkeypatch.setattr(
-        "app.ai.tool_search_tool.get_global_mcp_manager", fake_get_global_mcp_manager
+    banana = ToolDescriptor(
+        tool_name="banana_tool",
+        server_name="exotic_server",
+        description="A tool about bananas.",
+        arg_names=[],
+        required_arg_names=[],
+        schema_fingerprint="fp-banana",
     )
-    monkeypatch.setattr("app.ai.tool_search_tool.get_tool_catalog", fake_get_tool_catalog)
-    monkeypatch.setattr("app.ai.tool_search_tool.get_deferred_tool_state", lambda: deferred_state)
-    monkeypatch.setattr(
-        "app.ai.tool_search_tool.get_tool_context",
-        lambda: ToolContext(
-            conversation_id="conv-1",
-            user_id=None,
-            agent_key="chat",
-            device_id=None,
-        ),
-    )
-
-    # Set thresholds: min=0.5, autoload_min=2.0
+    world = install_search_world(monkeypatch, server=FakeServerCatalog([banana]))
     monkeypatch.setattr("app.ai.tool_search_tool.settings.mcp_tool_search_min_relevance_score", 0.5)
-    monkeypatch.setattr(
-        "app.ai.tool_search_tool.settings.mcp_tool_search_autoload_min_relevance_score", 2.0
-    )
+    monkeypatch.setattr("app.ai.tool_search_tool.settings.mcp_tool_search_autoload_top_k", 3)
 
+    monkeypatch.setattr("app.ai.tool_search_tool.settings.mcp_tool_search_debug_scores", True)
     result = await _execute_tool_search(query="banana")
 
-    # Tool appears in results (score 0.6 >= min_relevance 0.5)
-    assert len(result["results"]) == 1
-    assert result["results"][0]["tool_name"] == "banana_tool"
-    # But is_loaded must be False (score 0.6 < autoload_min 2.0)
-    assert result["results"][0]["is_loaded"] is False
-    # And deferred state autoload was never called (or called with empty refs)
-    assert deferred_state.autoload_calls == 0
+    assert [r["tool_name"] for r in result["results"]] == ["banana_tool"]
+    assert result["debug_scores"][0]["confidence"] == "low"
+    assert result["results"][0]["is_loaded"] is True
+    assert loaded_names(world) == ["banana_tool"]
 
 
-def test_exact_tool_name_query_is_high_confidence_and_autoload_eligible():
-    """Searching a tool by its exact/near-exact name is a high-confidence match.
+def test_a_zero_relevance_floor_is_honoured():
+    from app.ai.mcp_tool_catalog import ToolDescriptor
+    from app.ai.tool_search_scoring import rank_tool_candidates
 
-    Deferred discovery relies on autoload: an agent (notably a custom agent with
-    no pinned tools) can only invoke a server tool after tool_search autoloads
-    it. Autoload only fires for the high-confidence top result, so a query that
-    names the tool must rank ``high`` and be ``autoload_eligible`` — otherwise
-    the tool is never bound and the agent gives up / hands off.
-    """
+    unrelated = ToolDescriptor("zzz", "srv", "", [], [], "fp-zzz")
+
+    assert rank_tool_candidates(query="banana", candidates=[unrelated]) == []
+    assert [
+        item.tool.tool_name
+        for item in rank_tool_candidates(
+            query="banana", candidates=[unrelated], min_relevance_score=0.0
+        )
+    ] == ["zzz"]
+
+
+def test_exact_tool_name_query_is_the_high_confidence_top_result():
+    """Searching a tool by its exact/near-exact name ranks it first, at high confidence."""
     from app.ai.mcp_tool_catalog import ToolDescriptor
     from app.ai.tool_search_scoring import rank_tool_candidates
 
@@ -268,7 +215,6 @@ def test_exact_tool_name_query_is_high_confidence_and_autoload_eligible():
 
     assert ranked[0].tool.tool_name == "tavily_search"
     assert ranked[0].confidence == "high"
-    assert ranked[0].autoload_eligible is True
 
 
 @pytest.mark.parametrize(
@@ -276,13 +222,11 @@ def test_exact_tool_name_query_is_high_confidence_and_autoload_eligible():
     ["client__skill_take100__run_skill_command", "+client__skill_take100__run_skill_command"],
 )
 def test_skill_command_named_exactly_outranks_the_shell_tool(query):
-    """activate_skill hands the model the command tool's exact name to load.
+    """A search for a skill command tool's exact name ranks that tool first.
 
     Every skill command tool is named ``client__skill_<name>__run_skill_command``,
     and "run" + "command" read as a shell intent that lifts Desktop Commander's
-    start_process to within the autoload margin. With a one-word skill name the
-    named tool then stayed medium, never loaded, and the turn fell back to a
-    shell tool the skill forbids.
+    start_process close behind it; the full-name boost keeps the named tool on top.
     """
     from app.ai.mcp_tool_catalog import ToolDescriptor
     from app.ai.tool_search_scoring import rank_tool_candidates
@@ -311,15 +255,13 @@ def test_skill_command_named_exactly_outranks_the_shell_tool(query):
 
     assert ranked[0].tool.tool_name == "client__skill_take100__run_skill_command"
     assert ranked[0].confidence == "high"
-    assert ranked[0].autoload_eligible is True
 
 
-def test_single_generic_name_token_match_does_not_reach_autoload():
-    """A one-token generic name match must stay below the autoload bar.
+def test_single_generic_name_token_match_is_not_high_confidence():
+    """A one-token generic name match is a weaker signal than a specific name.
 
     Covering a single common name token (e.g. query "search" vs a tool literally
-    named "search") is a weaker signal than naming a specific multi-token tool,
-    and must not be auto-bound on its own.
+    named "search") must not rank as a high-confidence match on its own.
     """
     from app.ai.mcp_tool_catalog import ToolDescriptor
     from app.ai.tool_search_scoring import rank_tool_candidates
@@ -338,7 +280,7 @@ def test_single_generic_name_token_match_does_not_reach_autoload():
     ranked = rank_tool_candidates(query="search", candidates=tools)
 
     assert ranked[0].tool.tool_name == "search"
-    assert ranked[0].autoload_eligible is False
+    assert ranked[0].confidence != "high"
 
 
 def test_score_metadata_marks_weak_description_only_matches_low_confidence():
@@ -370,7 +312,6 @@ def test_score_metadata_marks_weak_description_only_matches_low_confidence():
     assert ranked[0].confidence == "high"
     assert ranked[1].tool.tool_name == "get_config"
     assert ranked[1].confidence in {"low", "medium"}
-    assert ranked[1].autoload_eligible is False
 
 
 def test_web_url_query_prefers_extract_over_search():
@@ -400,7 +341,6 @@ def test_web_url_query_prefers_extract_over_search():
 
     assert ranked[0].tool.tool_name == "tavily_extract"
     assert ranked[0].confidence == "high"
-    assert ranked[0].autoload_eligible is True
 
 
 def test_site_structure_query_prefers_map_over_crawl():

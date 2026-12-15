@@ -591,3 +591,101 @@ def test_missing_selected_skill_populates_runtime_warning(monkeypatch):
         "Selected skill 'kobo-library' is not available on this device."
     ]
     assert "kobo-library" not in agent._build_skills_suffix(user_id="user-1", device_id="desktop-2")
+
+
+def test_skill_only_custom_agent_binds_its_loaded_command_and_nothing_else(monkeypatch):
+    from app.ai.agents import custom_agent as custom_agent_module
+    from app.ai.agents.custom_agent import CustomAgent
+    from app.ai.client_tool_catalog import ClientToolReference
+    from app.ai.deferred_tool_state import get_deferred_tool_state, reset_deferred_tool_state
+    from app.core.config import settings
+
+    take100 = {"source": "client", "lookup_name": "take100", "name": "take100"}
+    spec = _spec(skill_refs=[take100])
+    agent = CustomAgent(spec)
+
+    def _command(name, qualified_id, origin, instance):
+        return _FakeTool(
+            name,
+            {
+                "tool_origin": origin,
+                "is_client_tool": True,
+                "device_id": "desktop-2",
+                "session_id": "session-b",
+                "catalog_version": 1,
+                "tool_instance_id": instance,
+                "server_name": name.split("__")[1],
+                "qualified_tool_id": qualified_id,
+                "source_tool_name": "run_skill_command",
+            },
+        )
+
+    tools = [
+        _command(
+            "client__skill_take100__run_skill_command",
+            "mcp::collision",
+            "client_mcp",
+            "collision-1",
+        ),
+        _command(
+            "client__skill_take100__run_skill_command_2",
+            "skill::take100::run_skill_command",
+            "client_skill",
+            "take100-1",
+        ),
+        _command(
+            "client__skill_other__run_skill_command",
+            "skill::other::run_skill_command",
+            "client_skill",
+            "other-1",
+        ),
+    ]
+    monkeypatch.setattr(settings, "mcp_tool_search_enabled", True)
+    monkeypatch.setattr(
+        custom_agent_module,
+        "list_resolved_skills",
+        lambda **kwargs: [
+            ResolvedSkill(name="take100", description="d", source="client", lookup_name="take100"),
+            ResolvedSkill(name="other", description="d", source="client", lookup_name="other"),
+        ],
+    )
+    monkeypatch.setattr(
+        custom_agent_module,
+        "get_active_client_runtime_session",
+        lambda **kwargs: SimpleNamespace(
+            session_id="session-b", tool_catalog_version=1, skill_catalog_version=1
+        ),
+    )
+    monkeypatch.setattr(agent, "_get_client_runtime_tools", lambda **kwargs: tools)
+
+    reset_deferred_tool_state()
+    try:
+        get_deferred_tool_state().autoload_client_tools(
+            "conv-1",
+            spec.runtime_agent_id,
+            [
+                ClientToolReference(
+                    tool.name,
+                    tool.metadata["server_name"],
+                    "desktop-2",
+                    "session-b",
+                    1,
+                    tool.metadata["tool_instance_id"],
+                )
+                for tool in tools
+            ],
+            device_id="desktop-2",
+            session_id="session-b",
+            user_id="user-1",
+        )
+
+        bound = agent._get_tools_for_binding(
+            conversation_id="conv-1", user_id="user-1", device_id="desktop-2"
+        )
+        names = {tool.name for tool in bound}
+
+        assert "client__skill_take100__run_skill_command_2" in names
+        assert "client__skill_take100__run_skill_command" not in names
+        assert "client__skill_other__run_skill_command" not in names
+    finally:
+        reset_deferred_tool_state()

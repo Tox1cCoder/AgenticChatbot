@@ -44,7 +44,12 @@ def test_client_scoped_binding_excludes_server_mcp_tools(monkeypatch):
     monkeypatch.setattr(
         agent,
         "_get_client_runtime_tools",
-        lambda **kwargs: [SimpleNamespace(name="client__time__get_current_time")],
+        lambda **kwargs: [
+            SimpleNamespace(
+                name="client__time__get_current_time",
+                metadata={"tool_instance_id": "inst-time", "catalog_version": 1},
+            )
+        ],
     )
     monkeypatch.setattr(
         "app.ai.agents.base_agent.get_active_client_runtime_session",
@@ -64,6 +69,8 @@ def test_client_scoped_binding_excludes_server_mcp_tools(monkeypatch):
                 SimpleNamespace(
                     tool_name="client__time__get_current_time",
                     device_id=str(device_id),
+                    tool_instance_id="inst-time",
+                    catalog_version=1,
                 )
             ]
 

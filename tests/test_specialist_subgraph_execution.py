@@ -748,8 +748,12 @@ class _FailingChatModel(ScriptedChatModel):
         raise ConnectionError("primary provider down")
 
 
-async def test_a_provider_error_falls_back_and_records_each_attempt():
+async def test_a_provider_error_falls_back_and_records_each_attempt(monkeypatch):
+    from app.core.config import settings
+
     from app.core.runtime_modeling import RuntimeFallbackConfig
+
+    monkeypatch.setattr(settings, "llm_max_retries", 2)
 
     recorded: list[tuple[str, str, str]] = []
 
@@ -790,10 +794,9 @@ async def test_a_provider_error_falls_back_and_records_each_attempt():
     outcome = await factory.invoke(_request())
 
     assert outcome.response.message.content == "Recovered answer."
-    assert len(primary.model_inputs) == 1
-    assert recorded == [
-        ("gemini", "gemini-3-flash-preview", "failed"),
-        ("openai", "gpt-5", "success"),
+    assert len(primary.model_inputs) == 3
+    assert recorded == [("gemini", "gemini-3-flash-preview", "failed")] * 3 + [
+        ("openai", "gpt-5", "success")
     ]
 
 

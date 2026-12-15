@@ -16,7 +16,7 @@ Python 3.11+, Pydantic, LangChain, LangGraph, HTTPX, the OpenAI and Gemini adapt
 
 ## Follow-up (2026-12-15)
 
-The example environment now matches the shared retry policy and router defaults on this branch. The settings contract, provider resilience, and routing deadline suites passed all 81 selected tests. Integration with the active branch remains open.
+The example environment now matches the shared retry policy and router defaults on this branch. The settings contract, provider resilience, and routing deadline suites passed all 81 selected tests. The December integration combines this policy with per-attempt answer visibility and keeps typed errors for Reply only and document-scoped turns.
 
 ## Status (2026-11-27)
 

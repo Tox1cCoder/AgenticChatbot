@@ -11,7 +11,7 @@ from app.ai.client_tool_catalog import ClientToolDescriptor
 from app.ai.deferred_tool_state import DeferredToolState
 from app.ai.mcp_tool_catalog import McpToolCatalog, ToolDescriptor
 from app.ai.tool_context import ToolContext
-from app.ai.tool_search_scoring import rank_tool_candidates
+from tests.tool_search_fakes import FakeClientCatalog
 from app.ai.tool_search_tool import (
     ToolSearchOutput,
     _execute_tool_search,
@@ -24,6 +24,7 @@ from app.ai.tool_search_tool import (
 def search_runtime(monkeypatch):
     catalog = McpToolCatalog(mcp_manager=object())
     state = DeferredToolState()
+    monkeypatch.setattr("app.ai.tool_selection.find_server_runtime_tool", lambda *_: object())
 
     async def manager():
         return object()
@@ -32,8 +33,9 @@ def search_runtime(monkeypatch):
         return catalog
 
     monkeypatch.setattr("app.ai.tool_search_tool.get_global_mcp_manager", manager)
+    monkeypatch.setattr("app.ai.tool_selection.get_global_mcp_manager", manager)
     monkeypatch.setattr("app.ai.tool_search_tool.get_tool_catalog", get_catalog)
-    monkeypatch.setattr("app.ai.tool_search_tool.get_deferred_tool_state", lambda: state)
+    monkeypatch.setattr("app.ai.tool_selection.get_deferred_tool_state", lambda: state)
     monkeypatch.setattr(
         "app.ai.tool_search_tool.get_tool_context",
         lambda: ToolContext(conversation_id="contract-conversation", agent_key="chat"),
@@ -43,6 +45,9 @@ def search_runtime(monkeypatch):
 
 
 def _populate(catalog, count=1):
+    from app.ai.mcp_registry import get_mcp_tools_generation
+
+    catalog._cached_generation = get_mcp_tools_generation()
     catalog._tools = [
         ToolDescriptor(
             tool_name="read_file" if index == 0 else f"read_file_variant_{index}",
@@ -223,14 +228,7 @@ async def test_healthy_client_results_survive_server_failure(search_runtime, mon
     )
     monkeypatch.setattr(
         "app.ai.tool_search_tool.get_client_tool_catalog",
-        lambda *_args: SimpleNamespace(
-            tool_count=1,
-            session_id="session-1",
-            search_scored=lambda **kwargs: rank_tool_candidates(
-                query=kwargs["query"],
-                candidates=[descriptor],
-            ),
-        ),
+        lambda *_args: FakeClientCatalog([descriptor], session_id="session-1"),
     )
 
     result = await _execute_tool_search(query="read file")
@@ -248,7 +246,7 @@ async def test_client_only_empty_inventory_is_an_inventory(search_runtime, monke
     )
     monkeypatch.setattr(
         "app.ai.tool_search_tool.get_client_tool_catalog",
-        lambda *_args: SimpleNamespace(tool_count=0, get_server_inventory=lambda **_kwargs: []),
+        lambda *_args: FakeClientCatalog(),
     )
 
     result = await _execute_tool_search()
@@ -268,10 +266,20 @@ async def test_inventory_can_fall_back_to_healthy_client_catalog(search_runtime,
     )
     monkeypatch.setattr(
         "app.ai.tool_search_tool.get_client_tool_catalog",
-        lambda *_args: SimpleNamespace(
-            get_server_inventory=lambda **_kwargs: [
-                {"server_name": "files", "description": "Local files", "tool_count": 1}
-            ],
+        lambda *_args: FakeClientCatalog(
+            [
+                ClientToolDescriptor(
+                    tool_name="client__files__read",
+                    server_name="files",
+                    description="Local files",
+                    arg_names=[],
+                    required_arg_names=[],
+                    qualified_tool_id="files::read",
+                    origin="client_mcp",
+                    device_id="device-1",
+                    session_id="session-7",
+                )
+            ]
         ),
     )
 

@@ -18,7 +18,7 @@ acceptance gate has not been run**. See [Known gaps](#known-gaps).
 | Before | After |
 |---|---|
 | `selected_agent` carried routing, stickiness, preselection, and handoff state | `routing_decision` (immutable), `active_agent_id`, and append-only `agent_history` |
-| Router called Gemini directly, defaulted to `chat_agent` on any failure | `RoutingService` resolves the configured provider strictly and returns a typed error. The route node then sends the turn to `chat_agent` only when Chat is routable (present, enabled, attached), records the transition as `router_degraded`, keeps an explicit web request, and logs the original error code. Without an eligible Chat, or when routing is not wired, the typed error ends the turn. |
+| Router called Gemini directly, defaulted to `chat_agent` on any failure | `RoutingService` resolves the configured provider strictly and returns a typed error. The route node then sends the turn to `chat_agent` only when Chat is routable (present, enabled, attached), records the transition as `router_degraded`, keeps an explicit web request, and logs the original error code. Reply only and document-scoped turns preserve the typed error. The error also ends the turn if Chat is ineligible or routing is unavailable at startup. |
 | Canvas continuity and custom-agent stickiness bypassed routing | Both are router *context*; neither preselects |
 | One checkpoint thread per conversation | One per turn: `routing-v2:{conversation_id}:{turn_id}` |
 | Agents could reach `END` directly | Only `finalize` reaches `END` |
@@ -122,7 +122,8 @@ Confirm before deploying:
 ```
 router_provider                        # gemini or openai when explicitly set
 router_model                           # defaults to gemini-3.5-flash-lite or gpt-6-luna
-routing_timeout_seconds                # default 8.0, the whole turn's ceiling
+route_all_turns                        # default false
+routing_timeout_seconds                # default 15.0, the whole turn's ceiling
 routing_attempt_timeout_seconds        # default 6.0, one attempt, under the above
 router_thinking_level                  # default low
 routing_max_attempts                   # 1 or 2

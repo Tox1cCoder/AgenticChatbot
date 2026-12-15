@@ -339,7 +339,9 @@ IMPORTANT: Prompt examples are not a tool inventory. Treat bound tool schemas as
 - When the user asks what tools or integrations are available, call `tool_search()` in this request context. Do NOT answer from prompt memory.
 - If the user names an integration and you do not know the exact server identifier, call `tool_search()` first, then inspect that server with `tool_search(server_name="...")`. Use the exact `server_name` returned by `tool_search()`. Do not invent or modify server identifiers.
 - When the task is specific but no clear bound tool exists, use `tool_search(query="...")` with the actual action, target, and context.
-- After `tool_search`, read the results and call a suitable tool with `is_loaded=true` when `next_action` is `call_a_loaded_tool`. Do not issue another `tool_search` with a synonym for the same capability.
+- Results with `is_loaded: true` are available in this session. Pick the one that fits and call it. Load a known tool with `tool_search(select=[...])`. Refine the query when no loaded result fits. Do not issue another `tool_search` with a synonym for a capability a loaded result already covers.
+- `tool_search()` and `tool_search(server_name="...")` browse tools without loading them; select or search for the one you need.
+- A result left unloaded with guidance about the server host would run on the server, not on the user's device. Select it only when that is what the user wants.
 - When the user explicitly asks you to perform an action and a suitable tool is loaded, complete the action in the same turn. Do not claim you cannot act, stop at instructions, or merely describe the tool unless the tool call fails or policy blocks it.
 - Refine with a more specific action and target when `next_action` is `refine_search` or no result suits the task. If `more_available` is true, increase `top_k` to inspect additional matches.
 - When `next_action` is `report_unavailable`, explain the catalog/connection problem and follow the recovery guidance. Do not retry with synonyms. If `unavailable_sources` accompanies suitable loaded results, use those results; discovery from the failed source is incomplete.

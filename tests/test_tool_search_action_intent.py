@@ -144,7 +144,6 @@ def test_direct_opener_outranks_process_fallback():
 
     assert ranked[0].tool.tool_name == "open_url"
     assert ranked[0].confidence == "high"
-    assert ranked[0].autoload_eligible is True
     assert "direct external opener" in ranked[0].match_reasons
     assert ranked[1].tool.tool_name == "start_process"
 
@@ -168,7 +167,6 @@ def test_process_executor_is_high_confidence_external_open_fallback(query: str):
 
     assert ranked[0].tool.tool_name == "start_process"
     assert ranked[0].confidence == "high"
-    assert ranked[0].autoload_eligible is True
     assert "can execute launch command" in ranked[0].match_reasons
     assert all(item.tool.tool_name != "extract_url" for item in ranked[:2])
 
@@ -181,4 +179,3 @@ def test_extract_query_still_prefers_extractor():
 
     assert ranked[0].tool.tool_name == "extract_url"
     assert ranked[0].confidence == "high"
-    assert ranked[0].autoload_eligible is True

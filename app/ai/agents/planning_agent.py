@@ -183,6 +183,9 @@ class PlanningAgent(BaseAgent):
         should_describe_plan: bool = False,
         **kwargs: Any,
     ) -> str:
+        # Planning is never offered tool_search, so a deferred-tool list would
+        # name tools it cannot load.
+        kwargs.pop("deferred_tool_inventory", None)
         base_prompt = super()._build_system_prompt(persona, has_tool_context, **kwargs)
         # The shared suffix tells every agent to reach for `tool_search` when a
         # capability is missing. Planning cannot execute it, so following that

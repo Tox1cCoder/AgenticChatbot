@@ -1781,9 +1781,24 @@ class Settings(BaseSettings):
         description="Include explicit tool_search score diagnostics in discovery output.",
     )
     mcp_tool_search_autoload_top_k: int = Field(
-        default=1,
+        default=3,
         description=(
-            "Maximum high-confidence eligible tools to automatically load after tool_search."
+            "How many of a discovery search's first eligible results tool_search loads. "
+            "0 makes discovery browse-only; tool_search(select=[...]) still loads."
+        ),
+    )
+    mcp_tool_search_max_select: int = Field(
+        default=8,
+        description=(
+            "Maximum distinct tool names one tool_search(select=[...]) call may load. "
+            "0 disables explicit selection."
+        ),
+    )
+    mcp_tool_search_prompt_inventory_max_tools: int = Field(
+        default=20,
+        description=(
+            "Deferred tools listed by exact name in the system prompt when tool_search is "
+            "offered, within a fixed 4,000-character block. 0 disables the list."
         ),
     )
     mcp_tool_search_inventory_default_top_k: int = Field(
@@ -1810,7 +1825,10 @@ class Settings(BaseSettings):
     )
     mcp_tool_search_max_loaded_tools_per_conversation: int = Field(
         default=8,
-        description="Maximum deferred tools that can be loaded per conversation.",
+        description=(
+            "Maximum deferred tools loaded per conversation, applied separately to the "
+            "server pool and to each client device session's pool."
+        ),
     )
     mcp_tool_search_loaded_tools_ttl_minutes: int = Field(
         default=30,
@@ -1835,14 +1853,6 @@ class Settings(BaseSettings):
         description=(
             "Minimum relevance score for a tool to appear in search results. Tools "
             "below this threshold are excluded entirely."
-        ),
-    )
-    mcp_tool_search_autoload_min_relevance_score: float = Field(
-        default=2.0,
-        ge=0.0,
-        description=(
-            "Minimum relevance score for a tool to be autoloaded. Stricter than "
-            "min_relevance_score to prevent arbitrary autoloading."
         ),
     )
     mcp_tool_search_log_queries: bool = Field(
@@ -2151,6 +2161,8 @@ class Settings(BaseSettings):
         "mcp_tool_search_description_max_chars",
         "mcp_tool_search_match_reasons_max",
         "mcp_tool_search_autoload_top_k",
+        "mcp_tool_search_max_select",
+        "mcp_tool_search_prompt_inventory_max_tools",
         "mcp_tool_search_inventory_default_top_k",
         "mcp_tool_search_inventory_max_top_k",
         "mcp_tool_search_max_pinned_tools",

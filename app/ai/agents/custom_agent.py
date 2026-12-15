@@ -9,6 +9,7 @@ model resolution. The per-agent provider/model/temperature come from the spec's
 
 from __future__ import annotations
 
+import dataclasses
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import BaseTool
@@ -25,15 +26,16 @@ from ..custom_agent_runtime import (
 )
 from ..deferred_tool_binding import (
     get_deferred_tools_for_binding,
+    loaded_client_tools_for_binding,
     should_use_deferred_loading,
 )
-from ..deferred_tool_state import get_deferred_tool_state
 from ..hand_off_tool import create_hand_off_tool
 from ..schemas import AgentType
 from ..skill_resolver import list_resolved_skills
 from ..skills_tool import create_activate_skill_tool, create_read_skill_resource_tool
 from ..tool_scope import is_client_only_scope
 from ..tool_search_tool import create_tool_search_tool_for_custom_agent
+from ..tool_selection import ToolLoadingPolicy, loading_policy
 from .base_agent import BaseAgent, has_tool_context
 
 if TYPE_CHECKING:
@@ -236,18 +238,17 @@ class CustomAgent(BaseAgent):
                     user_id=user_id,
                     device_id=device_id,
                 )
-                loaded_client_tools = get_deferred_tool_state().get_loaded_client_tools(
-                    conversation_id,
-                    self.tool_state_key,
-                    device_id=str(device_id) if device_id else None,
-                    session_id=(active_session.session_id if active_session is not None else None),
-                    user_id=str(user_id) if user_id else None,
-                )
-                loaded_client_names = {loaded.tool_name for loaded in loaded_client_tools}
                 external_candidates.extend(
-                    tool
-                    for tool in remote_tools
-                    if getattr(tool, "name", None) in loaded_client_names
+                    loaded_client_tools_for_binding(
+                        remote_tools,
+                        conversation_id=conversation_id,
+                        agent_key=self.tool_state_key,
+                        user_id=user_id,
+                        device_id=device_id,
+                        session_id=(
+                            active_session.session_id if active_session is not None else None
+                        ),
+                    )
                 )
             external, _ = filter_tools_for_custom_agent(
                 external_candidates,
@@ -318,6 +319,26 @@ class CustomAgent(BaseAgent):
         )
         return spec, resolution.warnings
 
+    def deferred_loading_policy(
+        self,
+        *,
+        user_id: str | None,
+        device_id: str | None,
+        excluded_tool_names: set[str] | frozenset[str] | None = None,
+    ) -> ToolLoadingPolicy:
+        """The policy of this request's resolved spec, without touching ``self._spec``."""
+        spec, _ = self._request_spec(
+            user_id=user_id,
+            device_id=device_id,
+            live_tools=self._get_client_runtime_tools(user_id=user_id, device_id=device_id),
+        )
+        policy = custom_agent_loading_policy(spec)
+        if not excluded_tool_names:
+            return policy
+        return dataclasses.replace(
+            policy, excluded_tool_names=policy.excluded_tool_names | frozenset(excluded_tool_names)
+        )
+
     def restricted_internal_tools(
         self,
         *,
@@ -341,6 +362,7 @@ class CustomAgent(BaseAgent):
                 user_id=user_id,
                 device_id=device_id,
                 allowed_skill_refs=spec.allowed_skill_refs,
+                loading_policy=custom_agent_loading_policy(spec),
             ),
             # Same allowlist as activation: reading a skill's files must not be a
             # way around a restriction that applies to loading the skill itself.
@@ -361,6 +383,14 @@ class CustomAgent(BaseAgent):
                 )
             )
         return tools
+
+
+def custom_agent_loading_policy(spec: AgentRuntimeSpec) -> ToolLoadingPolicy:
+    """The loading policy of one request's resolved spec, shared with its tool_search."""
+    return loading_policy(
+        server_allowlist=spec.server_tool_search_allowlist(),
+        client_allowlist=spec.client_tool_search_allowlist(),
+    )
 
 
 def build_custom_specialist_definition(agent: CustomAgent) -> SpecialistDefinition:

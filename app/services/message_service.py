@@ -3949,14 +3949,13 @@ class MessageService(IMessageService):
             raise
         except Exception as exc:
             registry.remove(generation_id)
-            error_data = {"error": _client_error_text(exc)}
+            error_data = {"error": _client_error_text(exc), **_error_event_fields(exc)}
             terminal_reason = "stream_exception"
             if (
                 isinstance(exc, CustomHTTPException)
                 and exc.error_code in WORKFLOW_FAILURE_HTTP_STATUS
             ):
                 terminal_reason = exc.error_code
-                error_data.update(status_code=exc.status_code, error_code=exc.error_code)
             await await_to_completion(
                 self._amark_generation_failed(
                     lease.snapshot, user_id=user_id, terminal_reason=terminal_reason

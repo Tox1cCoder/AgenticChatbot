@@ -595,6 +595,10 @@ def _gemini_runtime_with_limit(max_input_tokens: int) -> ResolvedRuntimeModelCon
     )
 
 
+# Cross the 6,000-token window's escalation threshold without relying on tool guidance.
+_NATIVE_COUNT_QUESTION = "current question " * 300
+
+
 @pytest.mark.asyncio
 async def test_non_rag_preflight_uses_provider_counter_not_local_estimate(monkeypatch) -> None:
     """Item 1: the non-RAG chat preflight must reconcile Gemini's local byte-count
@@ -631,7 +635,7 @@ async def test_non_rag_preflight_uses_provider_counter_not_local_estimate(monkey
     )
 
     response = await agent.invoke_model_with_history(
-        messages=[HumanMessage(content="current question " * 100)],
+        messages=[HumanMessage(content=_NATIVE_COUNT_QUESTION)],
         conversation_history=[],
         persona=None,
         disable_tools=True,
@@ -672,6 +676,8 @@ async def test_base_agent_reduces_before_emitting_provider_request(monkeypatch) 
         messages=emitted,
     )
     assert counted.input_tokens <= int((1_000 - 100 - 50) * 0.85)
+    assert "TOOLS AND ENVIRONMENT" not in emitted[0].content
+    assert "tool_search" not in emitted[0].content
     assert all("oldest persisted detail" not in str(message.content) for message in emitted)
     assert response.metadata["request_budget"]["action"] == "reduced"
 
@@ -905,7 +911,7 @@ async def test_provider_error_fallback_preflight_uses_the_fallback_models_counte
     )
 
     response = await agent.invoke_model_with_history(
-        messages=[HumanMessage(content="current question " * 100)],
+        messages=[HumanMessage(content=_NATIVE_COUNT_QUESTION)],
         conversation_history=[],
         persona=None,
         disable_tools=True,
@@ -1029,7 +1035,7 @@ async def test_reasoning_summary_fallback_preflight_uses_the_fallback_models_cou
     )
 
     response = await agent.invoke_model_with_history(
-        messages=[HumanMessage(content="current question " * 100)],
+        messages=[HumanMessage(content=_NATIVE_COUNT_QUESTION)],
         conversation_history=[],
         persona=None,
         disable_tools=True,
