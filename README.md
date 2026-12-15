@@ -38,8 +38,9 @@ requires its own credentials and configuration.
 
 The sidecar runs as an unprivileged Linux user. Its shell, MCP servers, skills,
 and workspace operate **inside the container**. Its persistent workspace is
-`/home/chatbot/workspace`, and skill uploads install under
-`/home/chatbot/profile/skills`. It does not run commands in the Windows host.
+`~/workspace`, and skill uploads install under `~/profile/skills`. Both paths
+are relative to the container user's home directory. The sidecar does not run
+commands on the Windows host.
 Node.js/npm are included for MCP servers started with `npx`. The demo shares
 the sidecar's launch token through a read-only profile mount; sidecar trust
 checks remain enabled.

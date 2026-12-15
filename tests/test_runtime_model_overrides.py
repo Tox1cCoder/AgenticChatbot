@@ -617,7 +617,8 @@ def test_context_window_default_gemini_resolution_with_configured_provider():
 # ----------------------------------------------------------------------
 
 
-def test_strict_resolution_accepts_an_account_with_a_second_provider():
+@pytest.mark.parametrize("provider", ["gemini", "openai"])
+def test_strict_resolution_accepts_an_account_with_a_second_provider(monkeypatch, provider):
     """A configured standby must not make an account unroutable.
 
     This was a live outage. `_enforce_strict_resolution` refused whenever
@@ -629,6 +630,11 @@ def test_strict_resolution_accepts_an_account_with_a_second_provider():
     """
     from uuid import uuid4
 
+    from app.ai.agent_config import AGENT_CONFIG
+    from app.core.config import DEFAULT_ROUTER_MODELS
+
+    monkeypatch.setitem(AGENT_CONFIG["router"], "provider", provider)
+    monkeypatch.setitem(AGENT_CONFIG["router"], "model", DEFAULT_ROUTER_MODELS[provider])
     service = _make_service(
         provider_snapshots={"gemini": _gemini_snapshot(), "openai": _openai_snapshot()},
         credentials_by_provider={
@@ -645,7 +651,7 @@ def test_strict_resolution_accepts_an_account_with_a_second_provider():
         allow_provider_fallback=False,
     )
 
-    assert resolved.provider == "gemini"
+    assert resolved.provider == provider
     assert resolved.provider_fallback is None
     assert resolved.fallback_config is None, (
         "a strict caller opted out of fallback and must be handed nothing to fall back to"
