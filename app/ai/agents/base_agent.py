@@ -1011,16 +1011,6 @@ class BaseAgent(ABC):
         llm = ModelFactory.create_model_from_runtime(runtime_config, **model_kwargs)
         return llm, include_reasoning_summary
 
-    def _create_gemini_client_from_runtime(
-        self, runtime_config: ResolvedRuntimeModelConfig
-    ) -> Any | None:
-        if runtime_config.provider != "gemini":
-            return None
-        if not runtime_config.api_key:
-            return self.gemini_client
-
-        return create_gemini_client(api_key_override=runtime_config.api_key)
-
     def _apply_runtime_metadata(
         self,
         metadata: dict[str, Any],
@@ -2028,11 +2018,8 @@ class BaseAgent(ABC):
         if hasattr(response, "thinking") and response.thinking:
             thinking = response.thinking
         if not thinking:
-            # Gemini thought blocks are normalized to standard ``reasoning``
-            # blocks so they survive the streaming pipeline, so accept both
-            # shapes here. OpenAI ``reasoning`` blocks are excluded: they are
-            # harvested into ``reasoning_summary`` and must not also
-            # land in ``thinking_summary``.
+            # Gemini messages can carry raw thinking or standardized reasoning.
+            # The OpenAI path records reasoning separately.
             thinking_block_types = {"thinking"}
             if provider != "openai":
                 thinking_block_types.add("reasoning")
@@ -2210,43 +2197,64 @@ class BaseAgent(ABC):
         self,
         persona: str | None,
         has_tool_context: bool,
-        *,
-        base_prompt: str | None = None,
-        tools_disabled: bool = False,
         **_: Any,
     ) -> str:
-        base_prompt = base_prompt or self._get_base_system_prompt()
-        system_prompt = f"{base_prompt}{MARKDOWN_CURRENCY_GUIDANCE}"
+        no_tools_notice = _.get("no_tools_notice")
+        if no_tools_notice:
+            system_prompt = self._build_no_tools_prompt(
+                str(no_tools_notice), _.get("rich_response_inventory")
+            )
+        else:
+            system_prompt = self._build_tool_capable_prompt(has_tool_context, **_)
+
+        if persona:
+            system_prompt = f"Custom Persona:\n{persona.strip()}\n\n---\n{system_prompt}"
+
+        return system_prompt
+
+    def _get_no_tools_system_prompt(self) -> str:
+        """The base prompt for a turn that binds no tools; an agent whose base
+        prompt names tools overrides this."""
+        return self._get_base_system_prompt()
+
+    def _build_no_tools_prompt(self, notice: str, rich_response_inventory: Any) -> str:
+        """Every block that advertises a tool, a skill, memory or a hand-off is
+        left out: none of them is bound, and naming one invites a call."""
+        system_prompt = (
+            f"{self._get_no_tools_system_prompt()}{MARKDOWN_CURRENCY_GUIDANCE}"
+            f"{build_runtime_time_context_block()}"
+            f"\n\nNO TOOLS THIS TURN:\n{notice.strip()}"
+        )
+        if rich_response_inventory:
+            system_prompt = f"{system_prompt}\n\n{str(rich_response_inventory).strip()}"
+        return system_prompt
+
+    def _build_tool_capable_prompt(self, has_tool_context: bool, **_: Any) -> str:
+        system_prompt = f"{self._get_base_system_prompt()}{MARKDOWN_CURRENCY_GUIDANCE}"
 
         user_id = _.get("user_id")
         device_id = _.get("device_id")
 
         # Append active client-side skills
-        if not tools_disabled:
-            skills_suffix = self._build_skills_suffix(user_id=user_id, device_id=device_id)
-            if skills_suffix:
-                system_prompt = f"{system_prompt}{skills_suffix}"
+        skills_suffix = self._build_skills_suffix(user_id=user_id, device_id=device_id)
+        if skills_suffix:
+            system_prompt = f"{system_prompt}{skills_suffix}"
 
         system_prompt = f"{system_prompt}{build_runtime_time_context_block()}"
 
         # Append shared tool-usage guidance.
-        if not tools_disabled:
-            system_prompt = f"{system_prompt}{TOOL_EXPLORATION_SUFFIX}"
+        system_prompt = f"{system_prompt}{TOOL_EXPLORATION_SUFFIX}"
 
         # Only describe memory when the tools are actually bound; otherwise the
         # model is told about capabilities it cannot reach.
-        if not tools_disabled and getattr(settings, "enable_user_memory_tools", False) and user_id:
+        if getattr(settings, "enable_user_memory_tools", False) and user_id:
             system_prompt = f"{system_prompt}{USER_MEMORY_SUFFIX}"
 
-        if (
-            not tools_disabled
-            and getattr(settings, "enable_conversation_search_tools", False)
-            and user_id
-        ):
+        if getattr(settings, "enable_conversation_search_tools", False) and user_id:
             system_prompt = f"{system_prompt}{CONVERSATION_SEARCH_SUFFIX}"
 
         # Append delegation instructions only when the tool is actually bound.
-        hand_off_prompt_enabled = not tools_disabled and bool(_.get("include_hand_off"))
+        hand_off_prompt_enabled = bool(_.get("include_hand_off"))
         if hand_off_prompt_enabled:
             handoff_target_descriptions = _.get("handoff_target_descriptions")
             system_prompt = (
@@ -2272,9 +2280,6 @@ class BaseAgent(ABC):
 
         if has_tool_context:
             system_prompt = f"{system_prompt}\n\n{TOOL_CONTEXT_SUFFIX}"
-
-        if persona:
-            system_prompt = f"Custom Persona:\n{persona.strip()}\n\n---\n{system_prompt}"
 
         return system_prompt
 
@@ -2317,24 +2322,6 @@ class BaseAgent(ABC):
             parts.append(f"• **{lookup_name}** [{source}] – {description}")
         parts.append("\n── End Available Skills ──")
         return "\n".join(parts)
-
-    def _get_full_system_prompt(
-        self,
-        *,
-        user_id: str | None = None,
-        device_id: str | None = None,
-    ) -> str:
-        """Return base system prompt + active skills suffix.
-
-        Used by code paths that call the Gemini SDK directly (e.g. ChatAgent
-        vision, RAGAgent traditional _generate) where _build_system_prompt()
-        is not invoked.
-        """
-        base = f"{self._get_base_system_prompt()}{MARKDOWN_CURRENCY_GUIDANCE}"
-        suffix = self._build_skills_suffix(user_id=user_id, device_id=device_id)
-        if suffix:
-            base = f"{base}{suffix}"
-        return f"{base}{build_runtime_time_context_block()}"
 
     def _build_error_response(
         self,

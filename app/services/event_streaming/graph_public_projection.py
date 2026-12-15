@@ -1,9 +1,9 @@
 """Canonical v3 stream normalization for the graph boundary.
 
 ``MultiAgentWorkflow.execute_request_stream``/``resume_with_decisions_stream``
-consume canonical ``V3StreamEvent``s from ``iter_v3_events_from_graph`` (either
-the experimental v3 protocol or the v1/v2 tuple fallback — see
-``langchain_v3.py``) and re-emit canonical ``V3StreamEvent``s. This module
+consume canonical ``V3StreamEvent``s from ``iter_v3_events_from_graph`` (the
+experimental v3 protocol -- see ``langchain_v3.py``) and re-emit canonical
+``V3StreamEvent``s. This module
 holds the curation between those two canonical forms — message-delta dedup,
 tool-call dedup, token suppression, and deriving handoff / node-complete /
 tool-start signals from state snapshots — so it stays unit-testable
@@ -12,35 +12,25 @@ independently of the graph.
 
 from __future__ import annotations
 
-import json
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
 
-from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+from langchain_core.messages import AIMessage
 
 from ...ai.utils import coerce_response_text, make_json_safe, normalize_tool_call
 from ...ai.web_research.policy import is_vietnamese_web_request
 from ...core.rich_response import RichMarkerStreamFilter
 from ..rag_grounding import CitationStreamFilter
-from .events import SubagentRef, V3StreamEvent, make_event
-from .text_chunks import ChunkMode, StreamKey, TextChunkAccumulator
-
-# Planning nodes whose state carries user-visible progress. ``planning_package``
-# is where a Planning turn's answer is assembled, so it is what completion is
-# derived from. There is no parent-level tool stage to watch any more -- fan-out
-# is real topology.
-PLANNING_PROGRESS_NODES: frozenset[str] = frozenset(
-    {"planning_agent", "planning_model", "planning_actions", "planning_package"}
+from .events import (
+    ANSWER_ATTEMPT_KEY,
+    ANSWER_VISIBILITIES,
+    ANSWER_VISIBILITY_KEY,
+    V3StreamEvent,
+    make_event,
 )
-
-# Bound to MultiAgentWorkflow._tool_end_events_from_node_state — stays on the
-# workflow because it is a tool-loop helper shared with non-streaming code. It
-# yields legacy ``tool_end`` dicts; the projector converts them to canonical
-# ``tool_execution_end`` events.
-ToolEndEventsFromNodeState = Callable[..., Iterator[dict[str, Any]]]
-
+from .text_chunks import StreamKey, TextChunkAccumulator
 
 # Agents whose streamed model tokens are internal (an enhanced image prompt,
 # not an answer). Their tokens are suppressed; the finalized response is the
@@ -64,9 +54,8 @@ class StreamProjectionContext:
     suppress_tokens: bool = False
     internal_content_only: bool = True
     # Text chunk semantics are explicit (see text_chunks.py): canonical
-    # ``message_delta`` is incremental; only a whole tuple-path ``AIMessage`` is
-    # a snapshot. State is per model run, so a repair never dedupes against
-    # the draft it replaces.
+    # ``message_delta`` is incremental. State is per model run, so a repair
+    # never dedupes against the draft it replaces.
     text_chunks: TextChunkAccumulator = field(default_factory=TextChunkAccumulator)
     # Stands in for run identity when an upstream event carries none; advanced
     # at each model boundary (``message_start`` / ``message_end``).
@@ -75,7 +64,6 @@ class StreamProjectionContext:
     last_reasoning_run_id: str | None = None
     reasoning_break_pending: bool = False
     last_state_values: dict[str, Any] | None = None
-    current_tool_calls: dict[Any, dict[str, Any]] = field(default_factory=dict)
     emitted_tool_call_ids: set[str] = field(default_factory=set)
     emitted_tool_result_ids: set[str] = field(default_factory=set)
     # Web answers are held until terminal output validation. This flips before
@@ -83,11 +71,24 @@ class StreamProjectionContext:
     requires_web: bool = False
     web_tool_completed: bool = False
     preview_started: bool = False
-    preview_run_id: str | None = None
-    answer_run_id: str | None = None
+    preview_attempt_id: str | None = None
+    # Answer visibility (see ``ANSWER_VISIBILITY_KEY``). ``live_attempt_id`` is
+    # the one attempt of the current execution epoch whose text went out as
+    # ``message_delta``; any other attempt after it in that epoch is a retry or
+    # fallback and is withheld, and the saved response reconciles the display.
+    # A new epoch (an auto-continued turn) is not a retry, so it clears the
+    # attempt and its answer may stream. ``answer_streamed`` records that some
+    # answer text went out live in any epoch, and ``answer_withheld`` that some
+    # was held back: together they tell the terminal path whether the validated
+    # answer still has to be published, or would land after text already shown.
+    execution_epoch: int = 0
+    live_attempt_id: str | None = None
+    answer_streamed: bool = False
+    answer_withheld: bool = False
     # Applies the server's citation rule to answer text as it arrives, using
-    # the same helper the renderer uses on the finished answer. Per stream:
-    # one turn's retrieved ids authorize that turn's citations and no other's.
+    # the same helper the renderer uses on the finished answer. The stream
+    # learns no retrieved ids, so every evidence marker is dropped from live
+    # text; the validated answer published at the end carries the citations.
     citation_filter: CitationStreamFilter = field(default_factory=CitationStreamFilter)
     # Same reason as the citation filter, for the other marker grammar: an
     # unresolvable rich marker used to be published verbatim and only removed
@@ -95,8 +96,71 @@ class StreamProjectionContext:
     rich_marker_filter: RichMarkerStreamFilter = field(default_factory=RichMarkerStreamFilter)
 
 
-def _publish_answer_text(delta: str, ctx: StreamProjectionContext, *, run_id: str | None = None):
-    """Emit answer text once both marker rules can be applied to it.
+AnswerChannel = Literal["answer", "draft"]
+
+
+def answer_attempt(metadata: Any) -> tuple[str, str] | None:
+    """The runtime's visibility verdict and attempt identity for one model run.
+
+    ``None`` when either is missing or unrecognized: text nobody vouched for is
+    withheld, never published by default.
+    """
+    if not isinstance(metadata, dict):
+        return None
+    visibility = metadata.get(ANSWER_VISIBILITY_KEY)
+    attempt_id = metadata.get(ANSWER_ATTEMPT_KEY)
+    if visibility not in ANSWER_VISIBILITIES or not attempt_id:
+        return None
+    return str(visibility), str(attempt_id)
+
+
+def _admit_answer_text(
+    attempt: tuple[str, str] | None, ctx: StreamProjectionContext
+) -> AnswerChannel | None:
+    """Decide where this attempt's text may go, before anything consumes it.
+
+    A web turn publishes its validated answer at the end, so until then its
+    text is a draft at most, and only once evidence exists. Outside one, only
+    an ``answer`` attempt streams -- and only the first: a later attempt is a
+    retry or fallback whose text would be appended to a reply it replaces.
+    """
+    visibility, attempt_id = attempt or ("private", "")
+    if visibility == "private":
+        ctx.answer_withheld = True
+        return None
+    if ctx.requires_web:
+        if ctx.web_tool_completed:
+            return "draft"
+        ctx.answer_withheld = True
+        return None
+    if visibility != "answer":
+        ctx.answer_withheld = True
+        return None
+    if ctx.live_attempt_id is None:
+        ctx.live_attempt_id = attempt_id
+        ctx.answer_streamed = True
+    elif ctx.live_attempt_id != attempt_id:
+        ctx.answer_withheld = True
+        return None
+    return "answer"
+
+
+def _enter_execution_epoch(epoch: Any, ctx: StreamProjectionContext) -> None:
+    """Open answer streaming for a new execution epoch.
+
+    An auto-continued turn rolls into its next epoch inside the same stream.
+    That epoch's answer is the turn going on, not a retry of the last epoch's,
+    so it gets its own live attempt instead of being withheld behind it.
+    """
+    if isinstance(epoch, int) and epoch != ctx.execution_epoch:
+        ctx.execution_epoch = epoch
+        ctx.live_attempt_id = None
+
+
+def _publish_answer_text(
+    delta: str, ctx: StreamProjectionContext, *, channel: AnswerChannel, attempt_id: str
+):
+    """Emit admitted answer text once both marker rules can be applied to it.
 
     A marker split across chunks would otherwise reach the reader half-judged,
     so the filters may hold a few characters back. Whatever they hold is
@@ -105,23 +169,20 @@ def _publish_answer_text(delta: str, ctx: StreamProjectionContext, *, run_id: st
     delta = ctx.rich_marker_filter.feed(delta)
     if not delta:
         return
-    if ctx.requires_web:
-        if ctx.web_tool_completed:
-            operation = (
-                "replace"
-                if not ctx.preview_started or (run_id is not None and run_id != ctx.preview_run_id)
-                else "append"
-            )
-            ctx.preview_started = True
-            ctx.preview_run_id = run_id
-            yield make_event(
-                "answer_preview", sequence=0, data={"operation": operation, "text": delta}
-            )
+    if channel == "draft":
+        operation = (
+            "replace"
+            if not ctx.preview_started or attempt_id != ctx.preview_attempt_id
+            else "append"
+        )
+        ctx.preview_started = True
+        ctx.preview_attempt_id = attempt_id
+        yield make_event("answer_preview", sequence=0, data={"operation": operation, "text": delta})
         return
     publishable = ctx.citation_filter.feed(delta)
     if publishable:
         data: dict[str, Any] = {"text": publishable}
-        if ctx.answer_run_id is not None:
+        if ctx.live_attempt_id is not None:
             data["provisional"] = True
         yield make_event("message_delta", sequence=0, data=data)
 
@@ -146,6 +207,20 @@ def _web_progress_text(supplied: Any, user_text: str, tool_name: str) -> str:
     return "I’ll search the web and compare what the sources say."
 
 
+def publishes_answer_at_terminal(ctx: StreamProjectionContext) -> bool:
+    """Whether the validated answer has to be published whole when the turn ends.
+
+    True for a web turn, whose live text was a draft at most, and for a turn
+    whose answer text was withheld -- as long as no answer text streamed live
+    in any epoch. A turn that streamed an answer keeps it; when a retry or a
+    later epoch replaced it, the saved response reconciles the display instead
+    of being appended after text the user already saw.
+    """
+    if ctx.answer_streamed:
+        return False
+    return ctx.requires_web or ctx.answer_withheld
+
+
 def flush_answer_text(ctx: StreamProjectionContext):
     """Release any text the filters are still holding, in the same order."""
     if ctx.requires_web:
@@ -154,58 +229,9 @@ def flush_answer_text(ctx: StreamProjectionContext):
     remainder += ctx.citation_filter.flush()
     if remainder:
         data: dict[str, Any] = {"text": remainder}
-        if ctx.answer_run_id is not None:
+        if ctx.live_attempt_id is not None:
             data["provisional"] = True
         yield make_event("message_delta", sequence=0, data=data)
-
-
-def _learn_turn_evidence(node_state: dict[str, Any], ctx: StreamProjectionContext) -> None:
-    """Record the evidence ids this turn retrieved, as its tools report them.
-
-    Retrieval completes before the answer is generated, which is the whole
-    reason a citation can be judged mid-stream: by the time the first answer
-    token arrives, the set of ids that could legitimately be cited is closed.
-    """
-    context = node_state.get("context")
-    if not isinstance(context, dict):
-        return
-    for artifact in context.get("tool_artifacts") or ():
-        if not isinstance(artifact, dict):
-            continue
-        evidence = artifact.get("rag_evidence")
-        if not isinstance(evidence, dict):
-            continue
-        ctx.citation_filter.learn(
-            str(record.get("evidence_id"))
-            for record in evidence.get("records") or ()
-            if isinstance(record, dict) and record.get("evidence_id")
-        )
-
-
-def _is_internal_stream_chunk(metadata: Any) -> bool:
-    """Return True if this stream chunk originates from an internal (non-user-facing) LLM run.
-
-    Checks, in priority order:
-    1. The `tags` list for the 'internal' tag (set via RunnableConfig in generate_summary).
-    2. The nested `metadata` dict's `internal` key (also set via RunnableConfig).
-    """
-    if not isinstance(metadata, dict):
-        return False
-
-    tags = metadata.get("tags") or []
-    if "internal" in tags:
-        return True
-
-    nested_metadata = metadata.get("metadata") or {}
-    return isinstance(nested_metadata, dict) and nested_metadata.get("internal") is True
-
-
-def _is_internal_node_metadata(metadata: Any) -> bool:
-    if not isinstance(metadata, dict):
-        return False
-    from .langchain_v3 import _is_internal_node, _node_from_metadata
-
-    return _is_internal_node(_node_from_metadata(metadata), metadata=metadata)
 
 
 def _run_text_key(run_id: Any, ctx: StreamProjectionContext) -> StreamKey:
@@ -214,110 +240,52 @@ def _run_text_key(run_id: Any, ctx: StreamProjectionContext) -> StreamKey:
     return ("local", str(ctx.local_text_run))
 
 
-def _message_text_key(message: Any, ctx: StreamProjectionContext) -> StreamKey:
-    message_id = getattr(message, "id", None)
-    if message_id:
-        return ("message", str(message_id))
-    return ("local", str(ctx.local_text_run))
-
-
-def _message_text_mode(message: Any) -> ChunkMode:
-    """A whole ``AIMessage`` restates its text; a chunk carries only new text."""
-    if isinstance(message, AIMessage) and not isinstance(message, AIMessageChunk):
-        return "snapshot"
-    return "delta"
-
-
-def _thinking_from_non_standard_block(block: dict[str, Any]) -> str:
-    """Return thought text from a ``non_standard``-wrapped provider block."""
-    value = block.get("value")
-    if not isinstance(value, dict) or value.get("type") not in {"thinking", "reasoning"}:
-        return ""
-    for key in ("thinking", "reasoning", "summary", "text"):
-        candidate = value.get(key)
-        if isinstance(candidate, str) and candidate:
-            return candidate
-    return ""
-
-
 class GraphPublicStreamProjector:
     """Curates the graph's canonical v3 stream into the canonical v3 stream the
     service layer consumes.
 
     Both sides speak :class:`V3StreamEvent`; this projector owns the curation
-    between them (message-delta dedup, tool-call dedup, token suppression, and
-    deriving handoff / node-complete / tool-start signals from state
-    snapshots).
-
-    ``tool_end_events_from_node_state`` stays injected rather than moved
-    because it is a tool-loop helper shared with non-streaming workflow code
-    (``MultiAgentWorkflow._tool_end_events_from_node_state``); it yields legacy
-    ``tool_end`` dicts which this projector converts to ``tool_execution_end``.
+    between them (answer-visibility enforcement, message-delta dedup, tool-call
+    dedup, token suppression, and deriving handoff / node-complete / tool-start
+    signals from state snapshots).
     """
-
-    def __init__(
-        self,
-        *,
-        tool_end_events_from_node_state: ToolEndEventsFromNodeState,
-        suppress_internal_stream_chunks: bool,
-        require_answer_visibility: bool = False,
-    ) -> None:
-        self._tool_end_events_from_node_state = tool_end_events_from_node_state
-        self._suppress_internal_stream_chunks = suppress_internal_stream_chunks
-        self._require_answer_visibility = require_answer_visibility
-
-    def _allows_text(
-        self, visibility: str | None, run_id: str | None, ctx: StreamProjectionContext
-    ) -> bool:
-        if ctx.suppress_tokens or visibility == "private":
-            return False
-        if visibility is None and not self._require_answer_visibility:
-            return True
-        if visibility != "answer" or not run_id:
-            return False
-        if ctx.requires_web and not ctx.web_tool_completed:
-            return False
-        if ctx.answer_run_id is None:
-            ctx.answer_run_id = run_id
-        # A retry can follow an attempt that already streamed text. Complete
-        # settles the saved replacement instead of appending a second answer.
-        return ctx.answer_run_id == run_id
 
     def map_event(self, event: Any, ctx: StreamProjectionContext) -> Iterator[V3StreamEvent]:
         """Curate one canonical ``V3StreamEvent`` into the service-facing
         canonical stream.
 
-        ``iter_v3_events_from_graph`` yields canonical events from either the
-        experimental v3 protocol (clean ``message_delta`` / ``tool_call_available``
-        / ``tool_execution_end`` / ``state_snapshot[kind=values]``) or the v1/v2
-        tuple fallback (``state_snapshot[kind=messages_tuple|updates_tuple]``
-        carrying raw chunks). Both converge here into the curated canonical
-        stream the service/adapter layers consume. ``sequence=0`` is fine — the
+        ``iter_v3_events_from_graph`` yields canonical events translated from
+        the experimental v3 protocol (``message_delta`` / ``tool_call_available``
+        / ``tool_execution_end`` / ``state_snapshot[kind=values]``). They are
+        curated here into the canonical stream
+        the service/adapter layers consume. ``sequence=0`` is fine — the
         service layer re-stamps sequence numbers.
         """
         etype = event.type
         data = event.data or {}
 
         if etype == "answer_preview":
-            if not ctx.preview_started and not ctx.suppress_tokens:
-                # The specialist emits this only after a successful model
-                # round with admitted, turn-scoped evidence.
-                ctx.requires_web = True
-                ctx.web_tool_completed = True
-                yield from _publish_answer_text(data["text"], ctx)
+            # Non-streaming providers can return an entire grounded draft at once.
+            if not ctx.preview_started and not ctx.suppress_tokens and not ctx.answer_streamed:
+                yield from _publish_answer_text(
+                    data["text"], ctx, channel="draft", attempt_id="completed"
+                )
             return
 
         if etype == "message_delta":
-            if not self._allows_text(data.get("answer_visibility"), event.run_id, ctx):
-                return
             ctx.internal_content_only = False
+            text = coerce_response_text(data.get("text", ""))
+            if not text or ctx.suppress_tokens:
+                return
+            attempt = answer_attempt(event.metadata)
+            channel = _admit_answer_text(attempt, ctx)
+            if channel is None or attempt is None:
+                return
             delta = ctx.text_chunks.consume(
-                coerce_response_text(data.get("text", "")),
-                mode="delta",
-                stream_key=_run_text_key(event.run_id, ctx),
+                text, mode="delta", stream_key=_run_text_key(event.run_id, ctx)
             )
             if delta:
-                yield from _publish_answer_text(delta, ctx, run_id=event.run_id)
+                yield from _publish_answer_text(delta, ctx, channel=channel, attempt_id=attempt[1])
             return
 
         if etype in {"message_start", "message_end"}:
@@ -380,13 +348,7 @@ class GraphPublicStreamProjector:
 
         if etype == "state_snapshot":
             kind = data.get("kind")
-            if kind == "messages_tuple":
-                yield from self._map_legacy_message_chunk(
-                    data.get("chunk"), data.get("metadata"), ctx
-                )
-            elif kind == "updates_tuple":
-                yield from self._map_legacy_update_node(event.node, data.get("node_state"), ctx)
-            elif kind == "values":
+            if kind == "values":
                 yield from self._map_v3_values_snapshot(data, ctx)
             return
 
@@ -514,283 +476,6 @@ class GraphPublicStreamProjector:
             data={**node_info, "legacy_type": "node_complete"},
         )
 
-    def _map_legacy_message_chunk(
-        self, message_chunk: Any, metadata: Any, ctx: StreamProjectionContext
-    ):
-        """Reproduce the legacy ``stream_mode="messages"`` chunk handling."""
-        if isinstance(message_chunk, ToolMessage):
-            return
-        if isinstance(metadata, dict):
-            from .langchain_v3 import _subagent_ref_from_metadata
-
-            subagent = _subagent_ref_from_metadata(metadata)
-            if subagent is not None:
-                yield from self._map_legacy_subagent_chunk(message_chunk, subagent, ctx)
-                return
-        if self._suppress_internal_stream_chunks and _is_internal_stream_chunk(metadata):
-            return
-        # Same structural backstop the v3 translator applies. It has to be
-        # repeated here because this path does not go through the translator:
-        # the tag above would cover the router, which is tagged, but not an
-        # untagged internal call like the planning rubric grader.
-        if _is_internal_node_metadata(metadata):
-            return
-
-        ctx.internal_content_only = False
-        metadata = metadata if isinstance(metadata, dict) else {}
-        attempt_id = metadata.get("answer_attempt_id") or getattr(message_chunk, "id", None)
-        publish_text = self._allows_text(metadata.get("answer_visibility"), attempt_id, ctx)
-
-        # A whole message restates its text, so it is consumed once as a
-        # snapshot; a chunk's text blocks are each new text.
-        whole_message = _message_text_mode(message_chunk) == "snapshot"
-        if whole_message and publish_text:
-            yield from self._publish_legacy_text(
-                message_chunk,
-                coerce_response_text(getattr(message_chunk, "content", "")),
-                ctx,
-            )
-
-        if hasattr(message_chunk, "content_blocks") and message_chunk.content_blocks:
-            for block in message_chunk.content_blocks:
-                block_type = block.get("type")
-                if block_type == "text":
-                    if publish_text and not whole_message:
-                        yield from self._publish_legacy_text(
-                            message_chunk, block.get("text", ""), ctx
-                        )
-                elif block_type == "thinking":
-                    thinking_content = block.get("thinking", "") or block.get("text", "")
-                    if thinking_content:
-                        ctx.accumulated_thinking += thinking_content
-                        yield make_event(
-                            "reasoning_delta", sequence=0, data={"text": thinking_content}
-                        )
-                elif block_type == "reasoning":
-                    reasoning_content = block.get("reasoning", "") or block.get("text", "")
-                    if reasoning_content:
-                        ctx.accumulated_thinking += reasoning_content
-                        yield make_event(
-                            "reasoning_delta", sequence=0, data={"text": reasoning_content}
-                        )
-                elif block_type == "non_standard":
-                    # ``content_blocks`` wraps unrecognized provider blocks
-                    # (Gemini's ``thinking`` among them). Without this branch a
-                    # chunk that has any content_blocks skips the raw-content
-                    # branch below and loses its thought summary entirely.
-                    non_standard_thinking = _thinking_from_non_standard_block(block)
-                    if non_standard_thinking:
-                        ctx.accumulated_thinking += non_standard_thinking
-                        yield make_event(
-                            "reasoning_delta", sequence=0, data={"text": non_standard_thinking}
-                        )
-                elif block_type == "tool_call_chunk":
-                    tool_index = block.get("index", 0)
-                    tool_id = block.get("id")
-                    tool_name = block.get("name")
-                    tool_args = block.get("args", "")
-                    if tool_index not in ctx.current_tool_calls:
-                        ctx.current_tool_calls[tool_index] = {
-                            "id": tool_id,
-                            "name": tool_name,
-                            "args": "",
-                        }
-                    if tool_args:
-                        ctx.current_tool_calls[tool_index]["args"] += tool_args
-                    if tool_name and not ctx.current_tool_calls[tool_index]["name"]:
-                        ctx.current_tool_calls[tool_index]["name"] = tool_name
-                    if tool_id and not ctx.current_tool_calls[tool_index]["id"]:
-                        ctx.current_tool_calls[tool_index]["id"] = tool_id
-
-        elif hasattr(message_chunk, "content") and isinstance(message_chunk.content, list):
-            for part in message_chunk.content:
-                if isinstance(part, dict):
-                    part_type = part.get("type", "")
-                    if part_type == "thinking":
-                        thinking_content = part.get("thinking", "") or part.get("text", "")
-                        if thinking_content:
-                            ctx.accumulated_thinking += thinking_content
-                            yield make_event(
-                                "reasoning_delta", sequence=0, data={"text": thinking_content}
-                            )
-                    elif part_type == "reasoning":
-                        reasoning_content = part.get("reasoning", "") or part.get("text", "")
-                        if reasoning_content:
-                            ctx.accumulated_thinking += reasoning_content
-                            yield make_event(
-                                "reasoning_delta", sequence=0, data={"text": reasoning_content}
-                            )
-                    elif part_type == "text" and publish_text and not whole_message:
-                        yield from self._publish_legacy_text(
-                            message_chunk, part.get("text", ""), ctx
-                        )
-                elif isinstance(part, str) and part and publish_text and not whole_message:
-                    yield from self._publish_legacy_text(message_chunk, part, ctx)
-
-        elif (
-            hasattr(message_chunk, "content")
-            and message_chunk.content
-            and isinstance(message_chunk.content, str)
-            and publish_text
-            and not whole_message
-        ):
-            yield from self._publish_legacy_text(
-                message_chunk, coerce_response_text(message_chunk.content), ctx
-            )
-
-        if hasattr(message_chunk, "chunk_position") and message_chunk.chunk_position == "last":
-            for tool_call in ctx.current_tool_calls.values():
-                if tool_call["name"]:
-                    try:
-                        args = json.loads(tool_call["args"]) if tool_call["args"] else {}
-                    except Exception:
-                        args = tool_call["args"]
-                    yield from self._emit_tool_start_from_canonical(
-                        tool_call_id=tool_call["id"],
-                        tool_name=tool_call["name"],
-                        args=args,
-                        ctx=ctx,
-                    )
-            ctx.current_tool_calls = {}
-
-    @staticmethod
-    def _publish_legacy_text(message: Any, text: str, ctx: StreamProjectionContext):
-        delta = ctx.text_chunks.consume(
-            text,
-            mode=_message_text_mode(message),
-            stream_key=_message_text_key(message, ctx),
-        )
-        if delta and not ctx.suppress_tokens:
-            # The message id is the model run's identity on the tuple path; it
-            # is what makes a web repair a ``replace`` rather than an append.
-            yield from _publish_answer_text(delta, ctx, run_id=getattr(message, "id", None))
-
-    @staticmethod
-    def _map_legacy_subagent_chunk(
-        message_chunk: Any,
-        subagent: SubagentRef,
-        ctx: StreamProjectionContext,
-    ):
-        pieces: list[tuple[str, str]] = []
-        for block in getattr(message_chunk, "content_blocks", None) or []:
-            if not isinstance(block, dict):
-                continue
-            block_type = block.get("type")
-            if block_type == "text":
-                pieces.append(("text", block.get("text", "")))
-            elif block_type in {"thinking", "reasoning"}:
-                pieces.append(("reasoning", block.get(block_type, "") or block.get("text", "")))
-        pieces = [(channel, text) for channel, text in pieces if text]
-        if not pieces:
-            text = coerce_response_text(getattr(message_chunk, "content", ""))
-            pieces = [("text", text)] if text else []
-
-        mode = _message_text_mode(message_chunk)
-        if mode == "snapshot":
-            # A whole message restates each channel once, in full.
-            merged: dict[str, str] = {}
-            for channel, text in pieces:
-                merged[channel] = merged.get(channel, "") + text
-            pieces = list(merged.items())
-
-        message_key = _message_text_key(message_chunk, ctx)
-        for channel, text in pieces:
-            delta = ctx.text_chunks.consume(
-                text,
-                mode=mode,
-                stream_key=("subagent", subagent.id, channel, *message_key),
-            )
-            if delta:
-                yield make_event(
-                    "subagent_message_delta",
-                    sequence=0,
-                    subagent=subagent,
-                    data={"text": delta, "channel": channel},
-                )
-
-    def _map_legacy_update_node(
-        self, node_name: Any, node_state: Any, ctx: StreamProjectionContext
-    ):
-        """Reproduce the legacy ``stream_mode="updates"`` per-node handling."""
-        if isinstance(node_state, dict):
-            if ctx.last_state_values is None:
-                ctx.last_state_values = {}
-            ctx.last_state_values.update(node_state)
-            _learn_turn_evidence(node_state, ctx)
-            decision = node_state.get("routing_decision")
-            if bool(getattr(decision, "requires_web", False)):
-                ctx.requires_web = True
-
-            new_agent = node_state.get("active_agent_id")
-            if isinstance(new_agent, str) and new_agent != ctx.last_emitted_agent:
-                cause = self._selection_cause(ctx)
-                ctx.last_emitted_agent = new_agent
-                ctx.emitted_initial_selection = True
-                ctx.suppress_tokens = new_agent in INTERNAL_TOKEN_AGENTS
-                yield self._agent_selected_event(new_agent, cause=cause)
-
-        if node_name in PLANNING_PROGRESS_NODES and isinstance(node_state, dict):
-            node_info: dict[str, Any] = {"node": node_name}
-            if node_name in ("planning_agent", "planning_model") and "messages" in node_state:
-                messages = node_state.get("messages", [])
-                if messages:
-                    last_msg = messages[-1] if isinstance(messages, list) else messages
-                    if (
-                        isinstance(last_msg, AIMessage)
-                        and hasattr(last_msg, "tool_calls")
-                        and last_msg.tool_calls
-                    ):
-                        node_info["tool_calls"] = [
-                            {
-                                "name": normalized_tc.get("name"),
-                                "id": normalized_tc.get("id"),
-                                "args": make_json_safe(normalized_tc.get("args", {})),
-                            }
-                            for normalized_tc in (
-                                normalize_tool_call(tc) for tc in last_msg.tool_calls
-                            )
-                        ]
-            if node_name == "planning_actions":
-                # ``planning_actions`` is where write_todos is applied, so it
-                # is the node whose state carries a changed plan.
-                todos = node_state.get("todos", [])
-                if todos:
-                    node_info["todos_count"] = len(todos)
-                    node_info["current_task_index"] = node_state.get("current_task_index")
-            yield self._node_complete_event(node_info)
-
-        if isinstance(node_state, dict) and "messages" in node_state:
-            messages = node_state["messages"]
-            if messages:
-                last_msg = messages[-1] if isinstance(messages, list) else messages
-                if isinstance(last_msg, AIMessage):
-                    if hasattr(last_msg, "tool_calls") and last_msg.tool_calls:
-                        for tool_call in last_msg.tool_calls:
-                            normalized_tool_call = normalize_tool_call(tool_call)
-                            tool_call_id = normalized_tool_call.get("id")
-                            if tool_call_id:
-                                yield from self._emit_tool_start_from_canonical(
-                                    tool_call_id=tool_call_id,
-                                    tool_name=normalized_tool_call.get("name", "unknown"),
-                                    args=normalized_tool_call.get("args", {}),
-                                    ctx=ctx,
-                                )
-                elif isinstance(last_msg, ToolMessage):
-                    for legacy_tool_end in self._tool_end_events_from_node_state(
-                        node_state=node_state,
-                        last_state_values=ctx.last_state_values,
-                        emitted_tool_result_ids=ctx.emitted_tool_result_ids,
-                    ):
-                        if legacy_tool_end.get("name") in {"web_search", "web_open"}:
-                            ctx.requires_web = True
-                            ctx.web_tool_completed = True
-                        yield self._tool_execution_end_event(
-                            tool_call_id=legacy_tool_end.get("tool_call_id"),
-                            tool_name=legacy_tool_end.get("name"),
-                            output=legacy_tool_end.get("result"),
-                            render=legacy_tool_end.get("render"),
-                        )
-
     def _map_v3_values_snapshot(self, data: dict[str, Any], ctx: StreamProjectionContext):
         """Derive handoff / planning node_complete / tool_start from a v3 full-state
         ``values`` snapshot, since the v3 protocol has no per-node ``updates`` channel.
@@ -810,6 +495,7 @@ class GraphPublicStreamProjector:
             decision = values.get("routing_decision")
             if bool(getattr(decision, "requires_web", False)):
                 ctx.requires_web = True
+            _enter_execution_epoch(values.get("execution_epoch"), ctx)
 
         if isinstance(active_agent_id, str) and active_agent_id != ctx.last_emitted_agent:
             cause = self._selection_cause(ctx)

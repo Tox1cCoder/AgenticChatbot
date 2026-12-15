@@ -1,8 +1,10 @@
 # Answer streaming: frontend contract
 
 The AI SDK chat stream now passes the SDK's strict parser and reports failed or cut-off answers
-explicitly. Sections 1-2 apply to every AI SDK client. Progressive web drafts and Reply only are
-optional. The full event catalog is in
+explicitly. Sections 1-2 apply to every AI SDK client. Section 3 (progressive web answers) is
+opt-in, but its reconcile part can arrive on any response (see "Reconciliation outside web
+drafts"). Sections 4-5 (Reply only, progress) are optional. Endpoints, auth and request bodies
+are otherwise unchanged. Full event catalog:
 [`plans/AI_SDK_FE_CONTRACT.md`](../../plans/AI_SDK_FE_CONTRACT.md).
 
 Deploy the updated local sidecar together with the updated server.
@@ -115,6 +117,20 @@ Rules:
 4. On error, abort or Stop, drop the draft and repair text and refetch history. Never save a draft
    as the assistant message. On history load, persisted content wins.
 
+### Reconciliation outside web drafts
+
+`data-answer-reconcile` is not only for web drafts. Every AI SDK client can receive it, once per
+response, whenever the text it showed is not the saved message:
+
+| Case | `content` |
+| --- | --- |
+| A provider retry or fallback after answer text was shown (the retry's text is not streamed) | The saved answer |
+| Stop, an error, or a stream that ended with no outcome, after answer text was shown | `""`: drop the shown text and refetch history |
+| An approval pause or a budget pause whose saved message differs from what streamed | The saved message |
+
+A response whose shown text already equals the saved message gets no reconcile part. Apply it with
+the same rule as above: `data.content` replaces the SDK text, and `""` is a real value.
+
 ### Answer visuals without `answerVisualsV1`
 
 `data-answer-reconcile` also arrives on a non-web answer when the server withheld an
@@ -124,6 +140,64 @@ Handle it exactly as above; a client that ignores it keeps a draft without the v
 gets the fallback on the next history load. See `plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md`
 section 2 for the flag.
 
+## 4. Reply only (optional)
+
+Automatic stays the default. When the model router chooses Chat and determines that the request
+needs no tools, Chat streams from the first answer token. A tool-capable turn shows activity first
+and its answer when it is ready. **Reply only**
+answers with the Chat agent and no tools, so its answer streams from the answering model's first
+token after the same model router has evaluated the request.
+
+Send it per message. Omit it (or send `"auto"`) for Automatic.
+
+| Endpoint | Field |
+| --- | --- |
+| `POST /api/chat/{conversationId}` (AI SDK) | `"responseMode": "answer_only"` |
+| `POST /messages/stream` (internal) | `"response_mode": "answer_only"` (`responseMode` also accepted) |
+
+`/ai/resume-interrupt` and `/ai/continue` take no mode: a resumed or continued turn keeps the mode
+it started with. Any other value is a `422`.
+
+If the router determines that the request needs tools or another specialist, Reply only emits a
+typed conflict before the answering model runs. The turn fails without creating an assistant
+message. The same routing policy applies in every language.
+
+```text
+data: {"type":"data-stream-error","data":{"statusCode":409,"errorCode":"response_mode_conflict"},"transient":true}
+data: {"type":"error","errorText":"This request needs tools or another specialist. Switch to Automatic and send it again."}
+```
+
+Read `data.errorCode === "response_mode_conflict"` on the `data-stream-error` part to offer a
+resend in Automatic. When a turn requires web evidence and the final answer has no admitted source,
+the same error part carries `web_evidence_unavailable` and status code 503.
+
+## 5. Progress before the answer
+
+Show progress from parts that already arrive; none of them is answer text and none is saved:
+
+| Part | Show |
+| --- | --- |
+| `data-generation` with `phase: "start"` | "Working" (the turn was accepted) |
+| `tool-input-start` | What the tool does, for example "Searching the web" for `web_search`, "Reading a web page" for `web_open` |
+| `tool-output-available` | The tool finished |
+| `data-agent-selected`, `data-subagent`, `reasoning-*` | Agent, subagent and reasoning activity |
+| `: keepalive` comment | Nothing: it only keeps the connection open |
+
+Clear the progress line when answer text starts or the response finishes.
+
+## Latency measures
+
+The server records two separately labelled histograms, both labelled only by `operation`
+(`chat`, `resume`, `continue`):
+
+| Metric | From response start to |
+| --- | --- |
+| `ai_sdk_stream_first_activity_seconds` | The first public activity frame: generation accepted, agent selected, a tool, reasoning, a subagent, an image preview, or answer text. Never a keepalive or the `start`/`start-step`/`text-start` preamble. |
+| `ai_sdk_stream_first_answer_seconds` | The first frame carrying answer text (`text-delta` or an answer preview). |
+
+For Reply only, first-answer latency includes routing plus the time to the first token of the
+answering model. Neither measure records prompts, IDs or content.
+
 ## Stop and recovery
 
 1. Call `stop()`, then `POST /messages/stop` with `generationId`, `conversationId`,
@@ -132,6 +206,8 @@ section 2 for the flag.
 2. `202` means accepted, not confirmed: poll
    `GET /messages/generations/{generationId}?conversation_id={conversationId}`.
 3. Aborting the fetch alone ends the turn as a disconnect, not a user Stop.
+4. Text shown before a Stop is provisional: the response ends with `data-answer-reconcile`
+   `content: ""`. Refetch history for what was saved.
 
 ## Send back
 
@@ -140,4 +216,6 @@ section 2 for the flag.
 2. Confirmation that error codes and tool renders work from the new parts.
 3. If web drafts are enabled: the final text matches history after a reload, and a Stop or failure
    never leaves a spinner.
-4. Any frame the SDK rejected, with the raw `data:` line.
+4. If Reply only is offered, its answer starts streaming without a tool step and a
+   `response_mode_conflict` error offers to resend in Automatic.
+5. Any frame the SDK rejected, with the raw `data:` line.

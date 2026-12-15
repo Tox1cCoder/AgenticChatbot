@@ -515,7 +515,9 @@ def test_terminal_resume_error_reruns_after_clearing_the_approval(monkeypatch):
     )
     monkeypatch.setattr(
         demo, "_StreamingRichResponseRenderer",
-        lambda *_args, **_kwargs: SimpleNamespace(append_text=lambda *_a, **_k: None),
+        lambda *_args, **_kwargs: SimpleNamespace(
+            append_text=lambda *_a, **_k: None, discard=lambda: None
+        ),
     )
     monkeypatch.setattr(demo, "_reset_stream_trace_state", lambda **_kwargs: None)
     monkeypatch.setattr(demo, "_clear_inflight_state", lambda: None)
@@ -592,7 +594,9 @@ def test_nonduplicate_resume_error_does_not_reconcile_or_replay(monkeypatch):
     )
     monkeypatch.setattr(
         demo, "_StreamingRichResponseRenderer",
-        lambda *_args, **_kwargs: SimpleNamespace(append_text=lambda *_a, **_k: None),
+        lambda *_args, **_kwargs: SimpleNamespace(
+            append_text=lambda *_a, **_k: None, discard=lambda: None
+        ),
     )
     monkeypatch.setattr(demo, "_reset_stream_trace_state", lambda **_kwargs: None)
     monkeypatch.setattr(demo, "_clear_inflight_state", lambda: None)
@@ -673,7 +677,9 @@ def test_expired_resume_error_clears_stale_approval_without_reconciliation(monke
     )
     monkeypatch.setattr(
         demo, "_StreamingRichResponseRenderer",
-        lambda *_args, **_kwargs: SimpleNamespace(append_text=lambda *_a, **_k: None),
+        lambda *_args, **_kwargs: SimpleNamespace(
+            append_text=lambda *_a, **_k: None, discard=lambda: None
+        ),
     )
     monkeypatch.setattr(demo, "_reset_stream_trace_state", lambda **_kwargs: None)
     monkeypatch.setattr(demo, "_clear_inflight_state", lambda: None)
@@ -891,7 +897,9 @@ def test_duplicate_resume_reconciles_once_without_replay_for_every_lifecycle_out
     )
     monkeypatch.setattr(
         demo, "_StreamingRichResponseRenderer",
-        lambda *_args, **_kwargs: SimpleNamespace(append_text=lambda *_a, **_k: None),
+        lambda *_args, **_kwargs: SimpleNamespace(
+            append_text=lambda *_a, **_k: None, discard=lambda: None
+        ),
     )
     monkeypatch.setattr(demo, "_reset_stream_trace_state", lambda **_kwargs: None)
     monkeypatch.setattr(demo, "_clear_inflight_state", lambda: None)

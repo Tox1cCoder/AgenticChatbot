@@ -87,6 +87,20 @@ _ANSWER_FRAME_PREFIXES = (
     'data: {"type":"data-answer-preview","data":{"operation":"append"',
 )
 
+#: Frames that show the reader the turn is progressing: acceptance and status
+#: (``data-generation``), the chosen agent, tools, reasoning, subagents, image
+#: previews, and answer text. Never a keepalive comment, never the fixed
+#: ``start``/``start-step``/``text-start`` preamble every response opens with.
+_ACTIVITY_FRAME_PREFIXES = (
+    *_ANSWER_FRAME_PREFIXES,
+    'data: {"type":"data-generation"',
+    'data: {"type":"data-agent-selected"',
+    'data: {"type":"tool-input-start"',
+    'data: {"type":"reasoning-start"',
+    'data: {"type":"data-subagent"',
+    'data: {"type":"data-image-preview"',
+)
+
 
 async def _drain_one_at_a_time(
     queue: asyncio.Queue[Any],
@@ -245,6 +259,9 @@ class AISDKV6StreamState:
         self.web_reconciled = False
         # Set once provisional text has been retired; later previews are stale.
         self.answer_settled = False
+        # Set once the shown text was settled against a saved message, so the
+        # end of the stream does not then discard an answer history holds.
+        self.saved_answer_settled = False
         self.tool_seq = 0
         self.pending_tool_call_ids: list[str] = []
         self.inline_rich_response_v1 = bool(inline_rich_response_v1)
@@ -282,6 +299,7 @@ class AISDKV6StreamAdapter:
         self._metrics = metrics or streaming_metrics
         self._started_at = 0.0
         self._first_answer_recorded = False
+        self._first_activity_recorded = False
         self._heartbeat_interval = (
             heartbeat_interval_seconds
             if heartbeat_interval_seconds is not None
@@ -324,6 +342,7 @@ class AISDKV6StreamAdapter:
                     async with contextlib.aclosing(self._map_event(event)) as frames:
                         async for chunk in frames:
                             frame = self._within_ceiling(chunk)
+                            self._observe_first_activity(frame)
                             if not is_progress:
                                 self._observe_first_answer(frame, received_at)
                             yield frame
@@ -345,6 +364,15 @@ class AISDKV6StreamAdapter:
                 yield frame
         # CancelledError and GeneratorExit propagate: a disconnected client gets
         # no further frames, and a socket close is never a lifecycle outcome.
+
+    def _observe_first_activity(self, frame: str) -> None:
+        """Time the first frame that shows the reader the turn is progressing."""
+        if self._first_activity_recorded or not frame.startswith(_ACTIVITY_FRAME_PREFIXES):
+            return
+        self._first_activity_recorded = True
+        self._metrics.record_first_activity(
+            time.monotonic() - self._started_at, operation=self._state.operation
+        )
 
     def _observe_first_answer(self, frame: str, received_at: float) -> None:
         """Time the first frame that shows the reader answer text."""
@@ -379,14 +407,17 @@ class AISDKV6StreamAdapter:
             _sse({"type": "data-answer-preview", "data": {"operation": "clear"}, "transient": True})
         ]
 
-    def _settle_answer(self, content: str | None, *, visual_content: bool = False) -> list[str]:
+    def _settle_answer(self, content: str | None) -> list[str]:
         """Retire provisional answer text: the one path every terminal takes.
 
-        Clears any preview overlay, then -- once per stream, and only when a
-        draft went out as ``text-delta`` -- replaces the draft with ``content``,
-        the persisted answer. ``None`` means nothing authoritative was supplied:
-        the draft is discarded (``""``) and the client recovers the saved text
-        from history or generation status. Idempotent.
+        Clears any preview overlay, then -- once per stream -- sends
+        ``data-answer-reconcile`` when the text the client shows is not the
+        persisted answer ``content``: a web draft, a withheld visual marker, or
+        live text a provider retry superseded. ``None`` means nothing
+        authoritative was supplied (Stop, failure, a lost stream): shown text
+        is discarded (``""``) and the client recovers the saved text from
+        history or generation status, unless an earlier terminal already
+        settled it against a saved message. Idempotent.
         """
         state = self._state
         state.answer_settled = True
@@ -397,13 +428,15 @@ class AISDKV6StreamAdapter:
             state.any_text_delta = True
             state.streamed_draft += held
             frames.append(_sse({"type": "text-delta", "id": state.text_id, "delta": held}))
+        if content is None:
+            shown_differs = state.any_text_delta and not state.saved_answer_settled
+        else:
+            state.saved_answer_settled = True
+            shown_differs = state.any_text_delta and content != state.streamed_draft
         # Inline declarations are private upstream. Their compiled placement
         # first exists in the persisted answer, even when no web tool ran.
         needs_reconcile = (
-            state.web_answer_streamed
-            or state.visual_markers_withheld
-            or (state.provisional_answer_streamed and (content or "") != state.streamed_draft)
-            or (visual_content and state.any_text_delta and content != state.streamed_draft)
+            state.web_answer_streamed or state.visual_markers_withheld or shown_differs
         )
         if needs_reconcile and not state.web_reconciled:
             state.web_reconciled = True
@@ -433,10 +466,7 @@ class AISDKV6StreamAdapter:
         """A paused turn's persisted partial replaces whatever was provisional."""
         state = self._state
         content = self._authoritative_content(message)
-        for frame in self._settle_answer(
-            content,
-            visual_content=bool(_VISUAL_MARKER_RE.search(str(message.get("content") or ""))),
-        ):
+        for frame in self._settle_answer(content):
             yield frame
         if not state.any_text_delta and content.strip():
             # Web previews are not text: a client without the draft capability
@@ -960,13 +990,7 @@ class AISDKV6StreamAdapter:
             saved = self._authoritative_content(message)
         elif isinstance(message, str):
             saved = message.strip()
-        for frame in self._settle_answer(
-            saved,
-            visual_content=bool(
-                isinstance(original_message, dict)
-                and _VISUAL_MARKER_RE.search(str(original_message.get("content") or ""))
-            ),
-        ):
+        for frame in self._settle_answer(saved):
             yield frame
         if isinstance(message, str) and message.strip():
             yield _sse({"type": "text-delta", "id": state.text_id, "delta": message.strip()})
@@ -1038,13 +1062,7 @@ class AISDKV6StreamAdapter:
 
         # ``message`` is already capability-projected, as history projects it.
         saved = str(message.get("content") or "") if isinstance(message, dict) else None
-        for frame in self._settle_answer(
-            saved,
-            visual_content=bool(
-                isinstance(original_message, dict)
-                and _VISUAL_MARKER_RE.search(str(original_message.get("content") or ""))
-            ),
-        ):
+        for frame in self._settle_answer(saved):
             yield frame
 
         if not state.any_text_delta:

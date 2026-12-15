@@ -26,7 +26,8 @@ from app.ai.workflow.finalization import make_finalize_node, make_validate_outpu
 from app.ai.workflow.planning_execution import PLANNING_NODE_NAMES
 from app.ai.workflow.routing import RoutingContext
 from app.ai.workflow.specialists import make_subgraph_specialist_wrapper
-from app.ai.workflow.state import WorkflowState
+from app.ai.workflow.state import WorkflowState, is_reply_only
+from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,7 @@ __all__ = [
 # The one Planning node a router or a handoff may enter. Planning is six
 # parent nodes; entering any other one would answer for work that never ran.
 PLANNING_ENTRY_NODE = "planning_model"
+REPLY_ONLY_AGENT_ID = "chat_agent"
 
 BASE_SPECIALIST_NODES: tuple[str, ...] = (
     "chat_agent",
@@ -98,9 +100,11 @@ def make_route_node():
                     _routing_error("routing_provider_unavailable", request_id, "runtime_missing")
                 )
             routing_context = await _build_routing_context(context, state, inventory, request_id)
-            decision = _ordinary_chat_decision(routing_context, state, inventory)
+            decision = None if settings.route_all_turns else _ordinary_chat_decision(
+                routing_context, state, inventory
+            )
             if decision is None:
-                if state.get("response_mode") == "answer_only":
+                if is_reply_only(state) and not settings.route_all_turns:
                     raise WorkflowRoutingException(
                         workflow_error(
                             "response_mode_conflict",
@@ -115,6 +119,19 @@ def make_route_node():
                     model_request=state.get("model_request"),
                     request_id=request_id,
                     run_config={"tags": ["internal"], "metadata": {"internal": True}},
+                )
+            if is_reply_only(state) and (
+                decision.requires_web
+                or decision.requires_tools
+                or decision.agent_id != REPLY_ONLY_AGENT_ID
+            ):
+                reason = "web_grounding_required" if decision.requires_web else "tools_required"
+                raise WorkflowRoutingException(
+                    workflow_error(
+                        "response_mode_conflict",
+                        request_id=request_id,
+                        details={"reason": reason},
+                    )
                 )
             target_node = inventory.resolve_node(decision.agent_id)
         except WorkflowRoutingException as exc:

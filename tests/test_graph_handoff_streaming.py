@@ -12,11 +12,12 @@ Covers:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TypedDict
 from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.graph import END, START, StateGraph
 
 from app.ai.graph import MultiAgentWorkflow
 from app.ai.schemas import (
@@ -30,6 +31,14 @@ from app.ai.schemas import (
 
 def _make_workflow() -> MultiAgentWorkflow:
     return MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+
+
+class _HandoffState(TypedDict, total=False):
+    messages: list
+    conversation_id: str | None
+    active_agent_id: str | None
+    context: dict
+    response: Any
 
 
 @pytest.mark.asyncio
@@ -92,23 +101,21 @@ async def test_planning_handoff_stream_returns_delegated_agent_answer():
         "context": handoff_context,
     }
 
-    class FakeGraph:
-        async def astream(self, *_args, **_kwargs):
-            # The route node's state update is what the stream adapter derives
-            # the turn's initial selection from — it never pre-runs routing.
-            yield ("updates", {"route": {"active_agent_id": "planning_agent"}})
-            yield (
-                "updates",
-                {
-                    "planning_tools": {
-                        "active_agent_id": "search_agent",
-                        "context": handoff_context,
-                    }
-                },
-            )
-            yield ("updates", {"search_agent": final_state})
-
-    workflow.graph = FakeGraph()
+    # A real compiled graph, streamed on the production v3 protocol. The route
+    # node's state update is what the stream adapter derives the turn's initial
+    # selection from -- it never pre-runs routing.
+    builder = StateGraph(_HandoffState)
+    builder.add_node("route", lambda _state: {"active_agent_id": "planning_agent"})
+    builder.add_node(
+        "planning_tools",
+        lambda _state: {"active_agent_id": "search_agent", "context": handoff_context},
+    )
+    builder.add_node("search_agent", lambda _state: final_state)
+    builder.add_edge(START, "route")
+    builder.add_edge("route", "planning_tools")
+    builder.add_edge("planning_tools", "search_agent")
+    builder.add_edge("search_agent", END)
+    workflow.graph = builder.compile()
 
     events: list[Any] = []
     async for event in workflow.execute_request_stream(

@@ -4,7 +4,6 @@ import json
 
 import pytest
 
-from app.ai.graph import MultiAgentWorkflow
 from app.ai.tool_execution import (
     build_tool_artifact,
     execute_tool_calls,
@@ -345,26 +344,6 @@ def test_tool_artifact_preserves_full_output_by_default():
     )
 
     assert artifact["output"] == output
-
-
-def test_lookup_tool_render_payload_from_state_context():
-    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
-    state_values = {
-        "context": {
-            "tool_render_results": {
-                "tool-call-1": {
-                    "version": 1,
-                    "type": "mcp_app",
-                    "template_uri": "ui://canva/presentation-viewer.html",
-                }
-            }
-        }
-    }
-
-    render = workflow._lookup_tool_render_payload(state_values, "tool-call-1")
-
-    assert render["type"] == "mcp_app"
-    assert render["template_uri"] == "ui://canva/presentation-viewer.html"
 
 
 @pytest.mark.asyncio

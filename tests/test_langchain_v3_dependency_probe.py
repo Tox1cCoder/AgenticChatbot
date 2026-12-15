@@ -69,3 +69,17 @@ async def test_plain_runnable_does_not_implement_v3():
     # the awaitable resolves to the stream on subclasses that implement it).
     with pytest.raises(NotImplementedError):
         await chain.astream_events("hello", version="v3")
+
+
+def test_the_v3_stream_mux_accepts_a_custom_channel_transformer():
+    """The production stream subscribes to ``custom`` through this base class.
+
+    There is no other protocol to fall back to, so it has to exist on every
+    supported LangGraph.
+    """
+    from langgraph.pregel.main import StreamTransformer
+
+    from app.services.event_streaming.langchain_v3 import _CustomChannelTransformer
+
+    assert issubclass(_CustomChannelTransformer, StreamTransformer)
+    assert _CustomChannelTransformer.required_stream_modes == ("custom",)

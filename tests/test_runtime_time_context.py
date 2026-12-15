@@ -70,19 +70,6 @@ def test_base_agent_build_system_prompt_injects_runtime_time_context(monkeypatch
     assert prompt.index("Dummy system prompt.") < prompt.index("RUNTIME TIME BLOCK")
 
 
-def test_base_agent_full_system_prompt_injects_runtime_time_context(monkeypatch):
-    monkeypatch.setattr(
-        "app.ai.agents.base_agent.build_runtime_time_context_block",
-        lambda: "RUNTIME TIME BLOCK",
-    )
-    agent = _DummyAgent(agent_config_key="chat")
-
-    prompt = agent._get_full_system_prompt()
-
-    assert "Dummy system prompt." in prompt
-    assert "RUNTIME TIME BLOCK" in prompt
-
-
 async def test_router_context_carries_runtime_time_as_data():
     """Clock context reaches the router as bounded context data, not an instruction."""
     from app.ai.workflow.inventory import build_routing_inventory

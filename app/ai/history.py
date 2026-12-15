@@ -273,18 +273,10 @@ class ConversationHistoryProvider:
         # Preserve the provider's identifier validation at this trusted boundary.
         self._coerce_uuid(user_id)
 
-        try:
-            candidates = self.message_repository.get_canvas_artifact_candidates(conversation_uuid)
-            latest_assistant = self.message_repository.get_latest_assistant_by_conversation(
-                conversation_uuid
-            )
-        except Exception as exc:
-            logger.warning(
-                "History provider could not load canvas state for %s: %s",
-                conversation_uuid,
-                exc,
-            )
-            return None
+        candidates = self.message_repository.get_canvas_artifact_candidates(conversation_uuid)
+        latest_assistant = self.message_repository.get_latest_assistant_by_conversation(
+            conversation_uuid
+        )
 
         latest_assistant_id = str(latest_assistant.id) if latest_assistant is not None else None
         for candidate in candidates:

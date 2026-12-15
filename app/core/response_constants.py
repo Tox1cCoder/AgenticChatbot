@@ -39,6 +39,19 @@ ERROR_RESPONSE_AFTER_RESUME = "Error: No response after resuming"
 # === General Errors ===
 UNKNOWN_ERROR = "Unknown error"
 
+#: Display copy for typed workflow failures a user can act on.
+_WORKFLOW_ERROR_DISPLAY_TEXT = {
+    "routing_timeout": "The request took too long to route. Try again.",
+    "routing_provider_unavailable": "The routing model is unavailable. Try again.",
+    "routing_invalid_output": "The routing model couldn't classify this request. Try again.",
+    "routing_target_unavailable": "The agent selected for this request is unavailable. Try again.",
+    "response_mode_conflict": (
+        "This request needs tools or another specialist. "
+        "Switch to Automatic and send it again."
+    ),
+    "web_evidence_unavailable": "I couldn't verify this answer with a web source. Try again.",
+}
+
 
 def _extract_metadata_message(metadata: dict[str, Any] | None) -> str:
     """Derive displayable content from message metadata when body text is empty."""
@@ -83,6 +96,9 @@ def extract_response_content(
             return content
 
     if response and response.error:
+        code = response.error.get("code") if isinstance(response.error, dict) else None
+        if code in _WORKFLOW_ERROR_DISPLAY_TEXT:
+            return _WORKFLOW_ERROR_DISPLAY_TEXT[code]
         error_text = str(response.error).strip()
         if error_text:
             return error_text

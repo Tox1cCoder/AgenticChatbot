@@ -30,9 +30,7 @@ def captured(monkeypatch):
 
     # The subclass is what the factory constructs; patching the plain class
     # would patch a name the factory no longer calls.
-    monkeypatch.setattr(
-        "app.ai.model_factory.ReasoningNormalizedChatGoogleGenerativeAI", constructor
-    )
+    monkeypatch.setattr("app.ai.model_factory.GeminiChatModel", constructor)
     monkeypatch.setattr("app.ai.model_factory.ChatOpenAI", constructor)
     return seen
 
@@ -57,6 +55,16 @@ def test_gemini_asks_for_the_thoughts_it_enables(captured, model):
         "thinking was configured but the thoughts were never requested, so the "
         "provider returns no thought parts to stream"
     )
+
+
+def test_gemini_router_keeps_the_effort_without_requesting_a_thought_summary(captured):
+    config = _runtime("gemini", "gemini-3-flash-preview", "low")
+    config.agent_key = "router"
+
+    ModelFactory.create_model_from_runtime(config)
+
+    assert captured["reasoning_effort"] == "low"
+    assert captured["include_thoughts"] is False
 
 
 def test_gemini_3_uses_a_control_the_client_actually_reads(captured):

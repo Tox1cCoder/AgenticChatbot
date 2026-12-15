@@ -338,6 +338,28 @@ async def test_route_node_failure_never_substitutes_chat_agent():
 
 
 # ----------------------------------------------------------------------
+# model routing metrics
+# ----------------------------------------------------------------------
+
+
+def test_provider_routing_is_labelled_as_provider_backed():
+    from app.observability.routing import RoutingMetricsRecorder
+
+    recorder = RoutingMetricsRecorder()
+    recorder.routing_completed(
+        agent_id="search_agent",
+        provider="gemini",
+        model="m",
+        inventory_version="v" * 64,
+        attempts=1,
+        latency_ms=12.0,
+        schema_ok=True,
+    )
+
+    assert recorder.export()["counters"]["routing.decided_by.provider"] == 1
+
+
+# ----------------------------------------------------------------------
 # turn isolation
 # ----------------------------------------------------------------------
 

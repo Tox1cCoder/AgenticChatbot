@@ -6,7 +6,11 @@ import pytest
 
 from app.services.event_streaming.ai_sdk_v6 import AISDKV6StreamAdapter, AISDKV6StreamState
 from app.services.event_streaming.events import make_event
-from scripts.verify_answer_streaming_contract import analyze_wire, compare_with_history
+from scripts.verify_answer_streaming_contract import (
+    StreamLatencyWatch,
+    analyze_wire,
+    compare_with_history,
+)
 
 
 async def _wire(events, **state_kwargs) -> str:
@@ -99,20 +103,31 @@ def test_contract_violations_are_reported(wire, problem):
     ],
 )
 def test_first_answer_is_detected_on_parsed_frames(chunks):
-    from scripts.verify_answer_streaming_contract import FirstAnswerWatch
-
-    watch = FirstAnswerWatch()
-    seen = [watch.feed(chunk) for chunk in chunks]
-
-    assert seen == [False, True]
+    watch = StreamLatencyWatch()
+    watch.feed(chunks[0], 0.1)
+    assert watch.first_answer is None
+    watch.feed(chunks[1], 0.2)
+    assert watch.first_answer == watch.first_activity == 0.2
 
 
 def test_keepalives_and_reasoning_are_not_a_first_answer():
-    from scripts.verify_answer_streaming_contract import FirstAnswerWatch
+    watch = StreamLatencyWatch()
+    watch.feed(': keepalive\n\ndata: {"type":"reasoning-delta","delta":"x"}\n\n', 0.3)
+    assert watch.first_answer is None
 
-    watch = FirstAnswerWatch()
 
-    assert watch.feed(': keepalive\n\ndata: {"type":"reasoning-delta","delta":"x"}\n\n') is False
+def test_activity_and_answer_latency_are_recorded_separately():
+    watch = StreamLatencyWatch()
+    watch.feed(': keepalive\n\ndata: {"type":"start"}\n\ndata: {"type":"data-gener', 0.5)
+    assert watch.first_activity is None
+    watch.feed('ation","data":{"phase":"start"}}\n\n', 0.8)
+    assert watch.first_activity == 0.8
+    watch.feed('data: {"type":"data-answer-preview","data":{"operation":"withdraw"}}\n\n', 1.0)
+    assert watch.first_answer is None
+    watch.feed('data: {"type":"text-delta","delta":" "}\n\n', 1.1)
+    assert watch.first_answer is None
+    watch.feed('data: {"type":"text-delta","delta":"answer"}\n\n', 1.9)
+    assert watch.first_answer == 1.9
 
 
 def test_history_comparison_requires_the_streamed_message_and_its_text():

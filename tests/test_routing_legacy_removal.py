@@ -81,6 +81,46 @@ REMOVED_RUNTIME_TOKENS = (
     # Renamed to _finalized_response, which is what it does. The old name
     # described salvage that was removed in 051092b.
     "_recover_terminal_response",
+    # The direct Chat vision path: a second model loop, with its own provider
+    # fallback and usage recording, that no production caller reached. Chat
+    # images run through the specialist subgraph.
+    "_generate_with_vision",
+    "_invoke_vision_gemini",
+    "_begin_vision_usage",
+    "_MAX_VISION_FALLBACK_ATTEMPTS",
+    "_create_gemini_client_from_runtime",
+    # The v1/v2 tuple stream: a second protocol chosen by catching the first
+    # event's exception, so a real startup failure re-ran the whole graph.
+    "_iter_tuple_fallback",
+    "LangGraphV3Normalizer",
+    "normalize_update_chunk",
+    "messages_tuple",
+    "_map_legacy_message_chunk",
+    "_publish_legacy_text",
+    "_map_legacy_subagent_chunk",
+    "_aclose_quietly",
+    # Prompt builders and direct-SDK helpers only those removed paths called.
+    # Every specialist builds its prompt through BaseAgent._build_system_prompt.
+    "build_chat_prompt",
+    "build_search_prompt",
+    "_build_persona_block",
+    "_select_history_for_prompt",
+    "SEARCH_WITH_RESULTS_SYSTEM_PROMPT",
+    "build_gemini_generate_config",
+    "_get_full_system_prompt",
+    # The v3 ``updates`` channel: production subscribes to values, messages,
+    # lifecycle and custom only, so this mapping (with its live evidence
+    # learning, tool-end rebuild, and planning todo counts) never ran.
+    "_translate_updates",
+    "updates_tuple",
+    "_map_legacy_update_node",
+    "_learn_turn_evidence",
+    "_tool_end_events_from_node_state",
+    "tool_end_events_from_node_state",
+    "ToolEndEventsFromNodeState",
+    "_lookup_tool_render_payload",
+    "PLANNING_PROGRESS_NODES",
+    "todos_count",
 )
 
 
@@ -98,6 +138,43 @@ def test_the_router_owns_no_provider_sdk_client():
 def test_routing_never_returns_a_hard_coded_agent():
     routing = (REPO_ROOT / "app" / "ai" / "workflow" / "routing.py").read_text(encoding="utf-8")
     assert 'return "chat_agent"' not in routing
+
+
+@pytest.mark.parametrize(
+    ("module", "class_name"),
+    [("app.ai.agents.chat_agent", "ChatAgent"), ("app.ai.agents.search_agent", "SearchAgent")],
+)
+def test_chat_and_search_have_no_direct_execution_entry_point(module, class_name):
+    """Both run only as specialist subgraphs; the agent class is configuration."""
+    import importlib
+
+    agent_class = getattr(importlib.import_module(module), class_name)
+
+    assert "process_message" not in agent_class.__dict__
+    assert "invoke_model" not in agent_class.__dict__
+
+
+def test_the_graph_stream_has_one_protocol():
+    """No tuple ``astream`` call and no exception-driven protocol switch."""
+    import ast
+    import inspect
+
+    from app.services.event_streaming import langchain_v3
+
+    tree = ast.parse(inspect.getsource(langchain_v3))
+    called = {
+        node.func.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    entry = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.AsyncFunctionDef) and node.name == "iter_v3_events_from_graph"
+    )
+
+    assert "astream" not in called
+    assert not [node for node in ast.walk(entry) if isinstance(node, ast.Try)]
 
 
 def test_delegation_depth_is_no_longer_a_top_level_state_field():
@@ -137,8 +214,7 @@ def test_only_the_finalizer_reaches_end():
 # runs through it, so the remaining work is visible rather than implied.
 STILL_LIVE_LEGACY_MODULES = {
     "app/ai/workflow/tool_loop.py": (
-        "specialist wrappers still use its rich-candidate, tool-end event, and "
-        "tool-error helpers; its tool, approval, and handoff helpers are gone"
+        "specialist wrappers still lift rich candidates through it; that is all it holds now"
     ),
     "app/ai/agents/base_agent.py": (
         "specialist definitions delegate prompt and tool assembly to it; only its "

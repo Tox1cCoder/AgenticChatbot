@@ -248,10 +248,7 @@ class _PreviewCollector:
 
 
 def test_projector_maps_image_preview_despite_token_suppression():
-    projector = GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda **_kwargs: iter(()),
-        suppress_internal_stream_chunks=True,
-    )
+    projector = GraphPublicStreamProjector()
     ctx = StreamProjectionContext(suppress_tokens=True)
     event = make_event(
         "image_preview",

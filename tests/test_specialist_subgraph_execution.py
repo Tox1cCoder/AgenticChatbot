@@ -201,11 +201,7 @@ async def test_public_answer_text_depends_on_the_actual_tool_offer(reply_only):
     builder.add_node("chat_agent", chat_agent)
     builder.add_edge(START, "chat_agent")
     builder.add_edge("chat_agent", END)
-    projector = GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda **_: iter(()),
-        suppress_internal_stream_chunks=True,
-        require_answer_visibility=True,
-    )
+    projector = GraphPublicStreamProjector()
     context = StreamProjectionContext()
     chunks = []
     offered_tools = []
@@ -273,11 +269,7 @@ async def test_grounded_draft_follows_a_completed_tool_capable_model_round():
     builder.add_node("chat_agent", chat_agent)
     builder.add_edge(START, "chat_agent")
     builder.add_edge("chat_agent", END)
-    projector = GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda **_: iter(()),
-        suppress_internal_stream_chunks=True,
-        require_answer_visibility=True,
-    )
+    projector = GraphPublicStreamProjector()
     context = StreamProjectionContext()
     visible = []
     async for event in iter_v3_events_from_graph(
@@ -288,6 +280,32 @@ async def test_grounded_draft_follows_a_completed_tool_capable_model_round():
     assert [(event.type, event.data["text"]) for event in visible] == [
         ("answer_preview", "The record says four [[source:S1]].")
     ]
+@pytest.mark.parametrize("capable", [True, False])
+async def test_a_tool_free_specialist_can_author_a_static_visual_without_web(capable):
+    declaration = (
+        '<!--rich:visual:{"variant":"steps","title":"Cycle","steps":'
+        '[{"title":"Gather"},{"title":"Review"}]}-->'
+    )
+    model = scripted_model([AIMessage(content=f"Gather, then review.\n\n{declaration}")])
+    factory = _factory(model)
+    request = _request(
+        state={"context": {"inline_rich_response_v1": True, "answer_visuals_v1": capable}},
+        extras={"disable_tools": True, "turn_id": "turn-1"},
+    )
+
+    outcome = await factory.invoke(request)
+
+    system_prompt = model.model_inputs[0][0].content
+    assert ("<!--rich:visual:" in system_prompt) is capable
+    assert model.call_count == 1
+    assert model.bound_tools == []
+    assert "<!--rich:visual:{" not in outcome.response.message.content
+    if capable:
+        [visual] = outcome.provenance.rich_items
+        assert visual["type"] == "answer_visual"
+        assert f"<!--rich:{visual['id']}-->" in outcome.response.message.content
+    else:
+        assert outcome.provenance.rich_items == ()
 
 
 async def test_worker_parent_context_reaches_real_model_as_untrusted_human_input():
@@ -569,7 +587,7 @@ async def test_usage_is_recorded_for_every_model_turn_in_the_loop():
     recorded: list[tuple[str, str]] = []
 
     class Recorder:
-        async def record_one_async_attempt(self, *, call, provider, model, operation):
+        async def record_one_async_attempt(self, *, call, provider, model, operation, **_kwargs):
             recorded.append((provider, model))
             return await call()
 
@@ -713,3 +731,95 @@ async def test_a_turn_within_its_budget_reports_no_exhaustion():
 
     assert budget["exhausted_by"] is None
     assert budget["forced_synthesis"] is False
+
+
+# ----------------------------------------------------------------------
+# Coverage moved from the retired direct ``ChatAgent.process_message`` path:
+# provider retry/fallback, per-attempt usage, and multimodal history all run
+# on this production specialist path now.
+# ----------------------------------------------------------------------
+
+
+class _FailingChatModel(ScriptedChatModel):
+    async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
+        self.model_inputs.append(list(messages))
+        raise ConnectionError("primary provider down")
+
+
+async def test_a_provider_error_falls_back_and_records_each_attempt():
+    from app.core.runtime_modeling import RuntimeFallbackConfig
+
+    recorded: list[tuple[str, str, str]] = []
+
+    class Recorder:
+        async def record_one_async_attempt(self, *, call, provider, model, operation, **_kwargs):
+            try:
+                result = await call()
+            except Exception:
+                recorded.append((provider, model, "failed"))
+                raise
+            recorded.append((provider, model, "success"))
+            return result
+
+    primary = _FailingChatModel(responses=[])
+    fallback = scripted_model([AIMessage(content="Recovered answer.")])
+    primary_config = _resolver().resolve_runtime_config()
+    primary_config.fallback_config = RuntimeFallbackConfig(
+        provider="openai",
+        model="gpt-5",
+        temperature=1.0,
+        api_key="k2",
+        key_source="env",
+        capabilities={},
+    )
+    factory = _factory(
+        None,
+        runtime_model_resolver=SimpleNamespace(
+            resolve_runtime_config=lambda *a, **k: primary_config
+        ),
+        model_factory=SimpleNamespace(
+            create_model_from_runtime=lambda config, **kw: (
+                fallback if config.provider == "openai" else primary
+            )
+        ),
+        usage_recorder=Recorder(),
+    )
+
+    outcome = await factory.invoke(_request())
+
+    assert outcome.response.message.content == "Recovered answer."
+    assert len(primary.model_inputs) == 1
+    assert recorded == [
+        ("gemini", "gemini-3-flash-preview", "failed"),
+        ("openai", "gpt-5", "success"),
+    ]
+
+
+async def test_image_history_and_current_turn_images_reach_the_model():
+    """The workflow's own conversions feed the subgraph, images included."""
+    from app.ai.agents.chat_agent import ChatAgent
+    from app.ai.graph import MultiAgentWorkflow
+    from app.ai.schemas import AgentMessage, MessageRole
+
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    workflow.chat_agent = ChatAgent()
+    image = {"name": "a.png", "mime": "image/png", "data": "abc"}
+    history = workflow._convert_history_for_specialist(
+        [
+            AgentMessage(role=MessageRole.USER, content="earlier image", attachments=[image]),
+            AgentMessage(role=MessageRole.ASSISTANT, content="I see a chart."),
+        ]
+    )
+    current, has_images = workflow._build_turn_messages_with_attachments(
+        [HumanMessage(content="and this one?")], [image]
+    )
+    model = scripted_model([AIMessage(content="Both are charts.")])
+
+    outcome = await _factory(model).invoke(_request(messages=current, history=history))
+
+    assert has_images is True
+    assert outcome.response.message.content == "Both are charts."
+    image_part = {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}
+    sent = [m.content for m in model.model_inputs[0] if isinstance(m, HumanMessage)]
+    assert [{"type": "text", "text": "earlier image"}, image_part] in sent
+    assert [{"type": "text", "text": "and this one?"}, image_part] in sent

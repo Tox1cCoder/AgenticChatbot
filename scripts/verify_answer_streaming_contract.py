@@ -20,8 +20,10 @@ Usage::
 
 ``--save-wire`` writes the raw stream plus a ``manifest.json`` entry, so
 ``AI_SDK_FIXTURE_DIR=<dir> npm --prefix tests/ai_sdk_wire test`` parses the live
-stream with the real SDK. Exit status: 0 all checks passed, 1 a check failed,
-2 configuration error.
+stream with the real SDK. Pass ``--response-mode answer_only`` with a prompt
+that can be answered without tools. The verifier reports both first activity
+and first answer from the start of the HTTP request.
+Exit status: 0 all checks passed, 1 a check failed, 2 configuration error.
 """
 
 from __future__ import annotations
@@ -37,6 +39,14 @@ from typing import Any
 
 _V1_HEADER = "x-vercel-ai-ui-message-stream"
 _DEFAULT_PROMPT = "Search the web: what is the latest stable Python release? Cite sources."
+_ACTIVITY_TYPES = {
+    "data-generation",
+    "data-agent-selected",
+    "tool-input-start",
+    "reasoning-start",
+    "data-subagent",
+    "data-image-preview",
+}
 
 #: Keys the pinned SDK accepts on the standard chunks this backend sends that
 #: carry backend data; anything else fails the SDK's strict schema.
@@ -157,28 +167,31 @@ def analyze_wire(wire: str) -> WireReport:
 
 def _is_answer_frame(frame: dict[str, Any]) -> bool:
     kind = frame.get("type")
+    if kind == "text-delta":
+        text = frame.get("delta")
+        return isinstance(text, str) and bool(text.strip())
+
     data = frame.get("data") if isinstance(frame.get("data"), dict) else {}
-    return kind == "text-delta" or (
-        kind == "data-answer-preview" and data.get("operation") in {"replace", "append"}
-    )
+    if kind == "data-answer-preview" and data.get("operation") in {"replace", "append"}:
+        text = data.get("text")
+    elif kind == "data-answer-reconcile":
+        text = data.get("content")
+    else:
+        return False
+    return isinstance(text, str) and bool(text.strip())
 
 
-class FirstAnswerWatch:
-    """Notice the first answer frame as network chunks arrive.
-
-    Parses complete ``data:`` lines rather than matching text, because the
-    sidecar re-serialises frames with different spacing and a frame can be
-    split across chunks.
-    """
+class StreamLatencyWatch:
+    """Record the first activity and answer as complete SSE lines arrive."""
 
     def __init__(self) -> None:
         self._pending = ""
-        self.seen = False
+        self.first_activity: float | None = None
+        self.first_answer: float | None = None
 
-    def feed(self, text: str) -> bool:
-        """Return True on the chunk that completes the first answer frame."""
-        if self.seen:
-            return False
+    def feed(self, text: str, elapsed: float) -> None:
+        if self.first_answer is not None:
+            return
         self._pending += text
         *complete, self._pending = self._pending.split("\n")
         for line in complete:
@@ -188,10 +201,14 @@ class FirstAnswerWatch:
                 frame = json.loads(line[len("data: ") :])
             except json.JSONDecodeError:
                 continue
-            if isinstance(frame, dict) and _is_answer_frame(frame):
-                self.seen = True
-                return True
-        return False
+            if not isinstance(frame, dict):
+                continue
+            answer = _is_answer_frame(frame)
+            if self.first_activity is None and (answer or frame.get("type") in _ACTIVITY_TYPES):
+                self.first_activity = elapsed
+            if answer:
+                self.first_answer = elapsed
+                return
 
 
 def compare_with_history(message_id: str | None, visible: str, history: dict) -> list[str]:
@@ -242,13 +259,13 @@ def _run(args: argparse.Namespace, config: dict[str, Any]) -> list[str]:
             {"role": "user", "parts": [{"type": "text", "text": config["prompt"]}]},
         ],
         "streamWebAnswerV1": not args.no_web_capability,
+        "responseMode": args.response_mode,
     }
     chat_url = f"{config['url'].rstrip('/')}/api/chat/{config['conversation_id']}"
     timeout = httpx.Timeout(connect=30, read=None, write=30, pool=30)
     started = time.monotonic()
     chunks: list[str] = []
-    first_answer_at: float | None = None
-    watch = FirstAnswerWatch()
+    watch = StreamLatencyWatch()
     with httpx.Client(timeout=timeout) as client:
         with client.stream("POST", chat_url, json=body, headers=headers) as response:
             if response.status_code != 200:
@@ -258,8 +275,8 @@ def _run(args: argparse.Namespace, config: dict[str, Any]) -> list[str]:
                 problems.append(f"missing {_V1_HEADER}: v1 header")
             for text in response.iter_text():
                 chunks.append(text)
-                if watch.feed(text):
-                    first_answer_at = time.monotonic()
+                watch.feed(text, time.monotonic() - started)
+        stream_seconds = time.monotonic() - started
         wire = "".join(chunks)
         report = analyze_wire(wire)
         problems += report.problems
@@ -267,18 +284,24 @@ def _run(args: argparse.Namespace, config: dict[str, Any]) -> list[str]:
             f"{config['url'].rstrip('/')}/ai/conversations/{config['conversation_id']}"
             "/messages?limit=20&orderDirection=desc"
         )
-        if report.finish_reason != "error":
+        if report.finish_reason == "error":
+            problems.append(f"chat failed with {report.error_code or 'unknown error'}")
+        else:
             history = client.get(history_url, headers=headers).json()
             problems += compare_with_history(report.message_id, report.visible_answer, history)
+            if watch.first_activity is None or watch.first_answer is None:
+                problems.append("stream completed without a visible text answer")
 
     if args.save_wire:
         path = _save_wire(Path(args.save_wire), wire, origin=args.origin)
         print(f"saved stream: {path}")
-    first = f"{first_answer_at - started:.2f}s" if first_answer_at else "none"
+    activity = f"{watch.first_activity:.3f}s" if watch.first_activity is not None else "none"
+    answer = f"{watch.first_answer:.3f}s" if watch.first_answer is not None else "none"
     print(
-        f"origin={args.origin} frames={report.frames} reconciles={report.reconciles} "
+        f"origin={args.origin} mode={args.response_mode} "
+        f"frames={report.frames} reconciles={report.reconciles} "
         f"finish_reason={report.finish_reason or 'none'} error_code={report.error_code or 'none'} "
-        f"first_text_delta={first} total={time.monotonic() - started:.2f}s "
+        f"first_activity={activity} first_answer={answer} total={stream_seconds:.3f}s "
         f"answer_chars={len(report.visible_answer)}"
     )
     return problems
@@ -287,6 +310,7 @@ def _run(args: argparse.Namespace, config: dict[str, Any]) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--origin", choices=("direct", "sidecar"), required=True)
+    parser.add_argument("--response-mode", choices=("auto", "answer_only"), default="auto")
     parser.add_argument("--save-wire", metavar="DIR")
     parser.add_argument(
         "--no-web-capability",

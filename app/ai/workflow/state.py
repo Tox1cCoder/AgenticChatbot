@@ -14,7 +14,7 @@ turn-local by construction and never accumulate across user turns.
 
 from __future__ import annotations
 
-from typing import Annotated, Any, NotRequired, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
@@ -33,19 +33,26 @@ from app.ai.workflow.contracts import (
     WorkerResult,
     WorkflowError,
 )
-from app.schemas.workflow import ResponseMode
 
 __all__ = [
     "CHECKPOINT_THREAD_PREFIX",
+    "REPLY_ONLY",
+    "ResponseMode",
     "WorkflowState",
     "append_transitions",
     "append_worker_results",
     "build_checkpoint_thread_id",
+    "is_reply_only",
     "parse_checkpoint_thread_id",
     "set_routing_decision_once",
 ]
 
 CHECKPOINT_THREAD_PREFIX = "routing-v2"
+
+ResponseMode = Literal["auto", "answer_only"]
+
+#: The ``response_mode`` value clients call Reply only.
+REPLY_ONLY: ResponseMode = "answer_only"
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -113,6 +120,11 @@ def set_routing_decision_once(
     )
 
 
+def is_reply_only(state: Any) -> bool:
+    """Whether the turn's checkpointed mode is Reply only. Absent means Automatic."""
+    return isinstance(state, dict) and state.get("response_mode") == REPLY_ONLY
+
+
 def build_checkpoint_thread_id(conversation_id: str, turn_id: str) -> str:
     """Build the one canonical per-turn checkpoint thread ID."""
     conversation = str(conversation_id or "").strip()
@@ -174,6 +186,9 @@ class WorkflowState(TypedDict):
     carried_messages: NotRequired[list[Any] | None]
     carried_web_sources: NotRequired[list[dict[str, Any]] | None]
     workflow_error: NotRequired[WorkflowError | None]
+    # The answer mode the user asked for when the turn started: ``auto`` or
+    # ``answer_only`` (Reply only). Written once by the initial state; Resume
+    # and Continue run under it and supply none of their own.
     # Supersteps this graph run has left before the recursion limit. Managed by
     # LangGraph and never checkpointed. Planning reads it to answer while the
     # run can still reach ``finalize``, instead of ending in a recursion error.

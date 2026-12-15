@@ -171,10 +171,13 @@ def _build_workflow(*, store: _RecordingStore, checkpoint_values: dict):
             values=checkpoint_values,
         )
 
-    async def _astream(state, config=None, stream_mode=None, context=None):
-        """Run the resumed image node, then emit the narrative deltas.
+    def _v3(method, data):
+        return {"type": "event", "method": method, "params": {"namespace": [], "data": data}}
 
-        ``context`` is accepted because the production caller now passes the
+    async def _astream_events(state, config=None, *, version, transformers=(), context=None):
+        """Run the resumed image node, then emit what the v3 stream would carry.
+
+        ``context`` is accepted because the production caller passes the
         runtime context as a keyword -- a double that rejected it would make
         the resume path raise where the real graph does not.
 
@@ -182,46 +185,48 @@ def _build_workflow(*, store: _RecordingStore, checkpoint_values: dict):
         is the checkpointed state merged with any ``Command.update``, which is
         exactly how LangGraph feeds a resumed node.
         """
+        assert version == "v3"
         node_state = dict(checkpoint_values)
         update = getattr(state, "update", None)
         if isinstance(update, dict):
             node_state.update(update)
 
-        # Stand in for LangGraph's custom channel: install a writer around the
-        # node exactly as a real run does, then surface what it wrote as
-        # ``("custom", payload)`` tuples.
-        written: list[dict] = []
-        import app.ai.graph as _graph_module
+        async def _run():
+            # Stand in for LangGraph's custom channel: install a writer around
+            # the node exactly as a real run does, then surface what it wrote
+            # on the v3 ``custom`` channel.
+            written: list[dict] = []
+            import app.ai.graph as _graph_module
 
-        monkeypatch_writer = _graph_module._graph_stream_writer
-        _graph_module._graph_stream_writer = lambda: written.append
-        try:
-            outcome = await workflow.invoke_specialist_subgraph("image_generator_agent", node_state)
-        finally:
-            _graph_module._graph_stream_writer = monkeypatch_writer
-        response = outcome.response
+            monkeypatch_writer = _graph_module._graph_stream_writer
+            _graph_module._graph_stream_writer = lambda: written.append
+            try:
+                outcome = await workflow.invoke_specialist_subgraph(
+                    "image_generator_agent", node_state
+                )
+            finally:
+                _graph_module._graph_stream_writer = monkeypatch_writer
+            response = outcome.response
 
-        for payload in written:
-            yield ("custom", payload)
+            for payload in written:
+                yield _v3("custom", payload)
 
-        chunk = SimpleNamespace(content=response.message.content, content_blocks=None)
-        yield ("messages", (chunk, {"langgraph_node": "image_generator_agent"}))
-        yield ("updates", {"image_generator_agent": {"messages": []}})
-        # Only ``finalize`` publishes a response, so the resumed run must reach
-        # it before the stream can complete.
-        yield (
-            "updates",
-            {
-                "finalize": {
+            # Only ``finalize`` publishes a response, so the resumed run must
+            # reach it before the stream can complete.
+            yield _v3(
+                "values",
+                {
+                    **node_state,
                     "messages": [],
                     "response": response,
                     "final_agent_id": "image_generator_agent",
                     "execution_phase": "completed",
-                }
-            },
-        )
+                },
+            )
 
-    workflow.graph = SimpleNamespace(aget_state=_aget_state, astream=_astream)
+        return _run()
+
+    workflow.graph = SimpleNamespace(aget_state=_aget_state, astream_events=_astream_events)
     return workflow
 
 

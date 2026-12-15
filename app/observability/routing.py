@@ -88,6 +88,7 @@ class RoutingMetricsRecorder:
         schema_ok: bool,
     ) -> None:
         label = bounded_agent_label(agent_id)
+        self.counters["routing.decided_by.provider"] += 1
         self.counters[f"routing.completed.{label}"] += 1
         self.counters[f"routing.provider.{provider}.{model}"] += 1
         self.counters[f"routing.inventory.{inventory_version[:16]}"] += 1

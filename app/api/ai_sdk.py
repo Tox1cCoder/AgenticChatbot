@@ -59,7 +59,6 @@ class AISDKChatRequest(BaseModel):
     messages: list[dict[str, Any]] = Field(default_factory=list)
     message: Any | None = None
     content: Any | None = None
-    response_mode: ResponseMode = Field(default="auto", alias="responseMode")
     user_id: UUID | None = Field(default=None, alias="userId")
     inline_rich_response_v1: bool = Field(
         default=False,
@@ -94,6 +93,15 @@ class AISDKChatRequest(BaseModel):
             "Render composed source figures: labelled image cells and a caption. "
             "Requires inlineRichResponseV1. Without it a figure reads as source-linked "
             "text followed by a legacy image or image group."
+        ),
+    )
+    response_mode: ResponseMode = Field(
+        default="auto",
+        alias="responseMode",
+        description=(
+            "`auto` (default) or `answer_only` (Reply only: Chat with no tools, "
+            "streamed from the first answer token after routing). A turn that needs tools "
+            "or another specialist fails with `response_mode_conflict`; send it as `auto`."
         ),
     )
 
@@ -640,13 +648,13 @@ async def chat_ui_message_stream(
         message_create = MessageCreate(
             conversation_id=conversation_id,
             content=user_text or "Please analyze the attached image.",
-            response_mode=payload.response_mode,
             role=MessageRole.user,
             attachments=user_attachments or None,
             device_id=extra.get("device_id") or extra.get("deviceId"),
             inline_rich_response_v1=inline_rich_response_v1,
             answer_visuals_v1=answer_visuals_v1,
             source_figures_v1=source_figures_v1,
+            response_mode=payload.response_mode,
         )
         return message_service.create_message_stream(
             message_create, current_user_id, bot_message_id=bot_message_id

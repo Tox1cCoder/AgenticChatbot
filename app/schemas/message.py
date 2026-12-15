@@ -22,7 +22,6 @@ from app.utils.case_conversion import (
 class MessageCreate(BaseModel):
     conversation_id: UUID = Field(..., description="Conversation ID this message belongs to")
     content: str = Field(..., min_length=1, description="Message content")
-    response_mode: ResponseMode = "auto"
     device_id: UUID | None = Field(
         default=None,
         description="Optional client device ID used for device-local tool dispatch.",
@@ -76,6 +75,15 @@ class MessageCreate(BaseModel):
         description=(
             "Effective source-figure capability (base rich contract, client flag, and "
             "rollout gate). Lets a public web answer compose labelled figures."
+        ),
+    )
+    response_mode: ResponseMode = Field(
+        default="auto",
+        description=(
+            "`auto` (default) routes the turn and lets the answering agent use tools. "
+            "`answer_only` (Reply only) answers with Chat and no tools, streaming from "
+            "the first answer token after routing. If the router requires tools or another "
+            "specialist, the turn fails with `response_mode_conflict`. Accepted as `responseMode`."
         ),
     )
 

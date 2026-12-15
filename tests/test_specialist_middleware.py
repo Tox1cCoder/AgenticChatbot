@@ -8,17 +8,21 @@ provider attempt whether or not that attempt succeeded.
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
+from langchain.agents.middleware.types import AgentMiddleware
 from langchain_core.messages import AIMessage, HumanMessage
 
+from app.ai.request_budget import ContextBudgetExceededError
 from app.ai.workflow.middleware import (
     RequestBudgetMiddleware,
     RuntimeModelMiddleware,
     SpecialistToolScope,
     ToolExecutionMiddleware,
     UsageRecordingMiddleware,
+    WorkerToolScopeMiddleware,
     build_specialist_middleware,
 )
 from app.core.runtime_modeling import (
@@ -227,7 +231,7 @@ class SpyUsageRecorder:
     def __init__(self):
         self.attempts: list[tuple[str, str, str]] = []
 
-    async def record_one_async_attempt(self, *, call, provider, model, operation):
+    async def record_one_async_attempt(self, *, call, provider, model, operation, **_kwargs):
         try:
             result = await call()
         except BaseException:
@@ -671,6 +675,66 @@ def test_specialist_stack_records_usage_inside_the_fallback_loop():
     """Each provider attempt must be recorded, including a fallback attempt."""
     names = [type(item).__name__ for item in _stack(usage_recorder=SpyUsageRecorder())]
     assert names.index("RuntimeModelMiddleware") < names.index("UsageRecordingMiddleware")
+
+
+@pytest.mark.parametrize("reject_primary", [False, True])
+async def test_specialist_preflights_the_tools_each_provider_will_receive(reject_primary):
+    recorder = SpyUsageRecorder()
+    resolve = FakeResolver(
+        _runtime_config(
+            fallback_config=RuntimeFallbackConfig(
+                provider="openai",
+                model="gpt-5",
+                temperature=1.0,
+                api_key="fallback-key",
+                key_source="env",
+                capabilities={},
+            )
+        )
+    )
+    seen = []
+
+    async def live_tools():
+        return [FakeTool("discovered"), FakeTool("outside_worker_scope")]
+
+    async def preflight(request, config):
+        seen.append(("preflight", config.provider, [item.name for item in request.tools]))
+        if reject_primary and config.provider == "gemini":
+            raise ContextBudgetExceededError("context_budget_exceeded")
+
+    async def infer(request):
+        provider = request.model.name.split(":")[0]
+        seen.append(("provider", provider, [item.name for item in request.tools]))
+        if provider == "gemini":
+            raise ConnectionError("primary provider down")
+        return AIMessage(content="recovered")
+
+    stack = _stack(
+        runtime_model_resolver=resolve,
+        usage_recorder=recorder,
+        tool_execution=ToolExecutionMiddleware(scope=_scope(), tool_factory=live_tools),
+        worker_tool_scope=WorkerToolScopeMiddleware(allowed_tool_ids=["discovered"]),
+        preflight=preflight,
+    )
+    handler = infer
+    for middleware in reversed(stack):
+        if type(middleware).awrap_model_call is not AgentMiddleware.awrap_model_call:
+            handler = partial(middleware.awrap_model_call, handler=handler)
+
+    response = await handler(_model_request(tools=[FakeTool("compile_time_tool")]))
+
+    expected = [("preflight", "gemini", ["discovered"])]
+    if not reject_primary:
+        expected.append(("provider", "gemini", ["discovered"]))
+    expected.extend(
+        [("preflight", "openai", ["discovered"]), ("provider", "openai", ["discovered"])]
+    )
+    assert seen == expected
+    assert response.content == "recovered"
+    assert recorder.attempts == (
+        ([] if reject_primary else [("gemini", "gemini-3-flash-preview", "error")])
+        + [("openai", "gpt-5", "success")]
+    )
 
 
 def _stack(**overrides):

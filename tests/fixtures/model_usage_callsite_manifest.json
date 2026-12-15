@@ -8,7 +8,7 @@
   {
     "file": "app/ai/agent_config.py",
     "function": "create_langchain_model",
-    "call_chain": "ReasoningNormalizedChatGoogleGenerativeAI",
+    "call_chain": "GeminiChatModel",
     "disposition": "startup_validation"
   },
   {
@@ -34,15 +34,6 @@
     "function": "_wrap_widget_session_tool._dispatch_widget_tool",
     "call_chain": "tool.ainvoke",
     "disposition": "non_provider_tool_dispatch"
-  },
-  {
-    "file": "app/ai/agents/chat_agent.py",
-    "function": "ChatAgent._invoke_vision_gemini._call",
-    "call_chain": "gemini_client.models.generate_content",
-    "disposition": "instrumented",
-    "operation": "vision",
-    "exercising_test": "tests/test_model_usage_direct_sdk.py::test_vision_gemini_records_provider_usage",
-    "exercise_symbol": "_invoke_vision_gemini"
   },
   {
     "file": "app/ai/agents/image_generator_agent.py",
@@ -137,7 +128,7 @@
   {
     "file": "app/ai/model_factory.py",
     "function": "ModelFactory._create_gemini_model",
-    "call_chain": "ReasoningNormalizedChatGoogleGenerativeAI",
+    "call_chain": "GeminiChatModel",
     "disposition": "startup_validation"
   },
   {
@@ -262,12 +253,6 @@
     "operation": "image_caption",
     "exercising_test": "tests/test_model_usage_direct_sdk.py::test_caption_records_image_caption_operation",
     "exercise_symbol": "_generate_image_caption_with_retry"
-  },
-  {
-    "file": "app/services/event_streaming/langchain_v3.py",
-    "function": "_iter_tuple_fallback",
-    "call_chain": "graph.astream",
-    "disposition": "workflow_stream"
   },
   {
     "file": "app/services/provider_service.py",

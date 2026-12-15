@@ -332,6 +332,41 @@ async def test_only_accepted_handoffs_consume_transition_depth():
     assert command.update["active_agent_id"] == "search_agent"
 
 
+async def test_the_entry_decision_survives_handoff_and_depth_checks():
+    """Model-directed moves keep the initial decision and the depth limit."""
+    inventory = _inventory()
+    state = _routed_state()
+    state["pending_transition"] = _pending(target="search_agent")
+
+    accepted = await _resolver(inventory, max_depth=1)(state)
+
+    assert accepted.goto == "search_agent"
+    assert "routing_decision" not in accepted.update, "a handoff never rewrites the entry"
+
+    moved = {
+        **state,
+        "active_agent_id": "search_agent",
+        "agent_history": [*state["agent_history"], *accepted.update["agent_history"]],
+        "pending_transition": _pending(source="search_agent", target="rag_agent", call_id="c2"),
+    }
+    refused = await _resolver(inventory, max_depth=1)(moved)
+
+    assert refused.goto == "search_agent"
+    assert "maximum delegation depth of 1" in refused.update["messages"][0].content
+
+
+async def test_a_policy_entry_cannot_reach_an_unattached_agent():
+    inventory = _inventory()
+    state = _routed_state()
+    state["pending_transition"] = _pending(target="custom_agent:not-attached")
+
+    command = await _resolver(inventory)(state)
+
+    assert command.goto == "chat_agent"
+    feedback = command.update["messages"][0]
+    assert (feedback.tool_call_id, feedback.status) == ("call-1", "error")
+
+
 async def test_missing_pending_transition_fails_closed():
     command = await _resolver()(_routed_state())
     assert command.goto == "finalize"

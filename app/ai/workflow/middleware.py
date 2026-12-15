@@ -11,11 +11,11 @@ is itself a contract — see :func:`build_specialist_middleware`.
 
 from __future__ import annotations
 
-import asyncio
 import copy
 import logging
-from collections.abc import Awaitable, Callable, Sequence
-from typing import Any
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from langchain.agents.middleware import (
@@ -24,11 +24,10 @@ from langchain.agents.middleware import (
     ToolCallLimitMiddleware,
 )
 from langchain_core.messages import AIMessage, ToolMessage
-from langchain_core.runnables.config import ensure_config, merge_configs, set_config_context
+from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
-from app.ai.context_overflow import is_context_overflow_error
 from app.ai.hitl_config import (
     build_tool_interrupt_payload,
     calls_requiring_approval,
@@ -44,6 +43,11 @@ from app.ai.tool_execution import (
 from app.ai.utils import apply_hitl_decisions, normalize_tool_call
 from app.ai.web_research.model_context import inject_latest_web_evidence
 from app.core.runtime_modeling import ResolvedRuntimeModelConfig
+from app.services.event_streaming.events import (
+    ANSWER_ATTEMPT_KEY,
+    ANSWER_VISIBILITY_KEY,
+    AnswerVisibility,
+)
 from app.services.tool_execution_receipt_service import (
     MutationExecutionScope,
     MutationOutcomeUnknown,
@@ -53,6 +57,8 @@ from app.services.tool_execution_receipt_service import (
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "AnswerVisibilityMiddleware",
+    "EvidenceStatus",
     "RequestBudgetMiddleware",
     "RuntimeModelMiddleware",
     "SpecialistToolScope",
@@ -61,6 +67,7 @@ __all__ = [
     "UsageRecordingMiddleware",
     "WebEvidenceMiddleware",
     "WorkerToolScopeMiddleware",
+    "answer_attempt_scope",
     "build_specialist_middleware",
     "tool_identities",
 ]
@@ -255,9 +262,8 @@ class RuntimeModelMiddleware(AgentMiddleware):
     """Resolve the model for this invocation and own provider recovery.
 
     Resolution happens per invocation because provider, model, and credential
-    are user-scoped. Recovery is deliberately narrow: one context-overflow
-    retry with compacted messages, then at most one configured fallback
-    provider. Nothing here changes the *agent*.
+    are user-scoped. A failed request can use one configured fallback provider.
+    Each provider runs its own request preflight, including context compaction.
     """
 
     def __init__(
@@ -268,7 +274,6 @@ class RuntimeModelMiddleware(AgentMiddleware):
         agent_key: str,
         user_id: str | None,
         model_request: dict[str, Any] | None,
-        compact_messages: Callable[[list[Any]], list[Any]] | None = None,
     ) -> None:
         super().__init__()
         self._resolver = runtime_model_resolver
@@ -276,7 +281,6 @@ class RuntimeModelMiddleware(AgentMiddleware):
         self._agent_key = agent_key
         self._user_id = user_id
         self._model_request = model_request
-        self._compact_messages = compact_messages
         self._runtime_config: ResolvedRuntimeModelConfig | None = None
 
     @property
@@ -299,10 +303,6 @@ class RuntimeModelMiddleware(AgentMiddleware):
         try:
             return await handler(attempt)
         except Exception as exc:
-            if self._compact_messages is not None and is_context_overflow_error(exc):
-                compacted = attempt.override(messages=self._compact_messages(attempt.messages))
-                return await handler(compacted)
-
             fallback = getattr(config, "fallback_config", None)
             if fallback is None or not (getattr(fallback, "api_key", "") or "").strip():
                 raise
@@ -366,6 +366,7 @@ class UsageRecordingMiddleware(AgentMiddleware):
             return await handler(request)
 
         from app.usage import begin_usage_operation, bind_usage_context, current_usage_context
+        from app.usage.normalizers import normalize_provider_usage
 
         config = self._runtime_config_provider()
         provider = getattr(config, "provider", "unknown")
@@ -374,11 +375,40 @@ class UsageRecordingMiddleware(AgentMiddleware):
         async def _call() -> Any:
             return await handler(request)
 
+        def _provider_usage(response: Any, usage: Any) -> Any:
+            # The handler answers with the framework's ``ModelResponse``, which
+            # wraps the provider's message; its usage is on that message.
+            if getattr(usage, "source", None) != "unavailable":
+                return usage
+            message = _attempt_message(response)
+            if message is None:
+                return usage
+            return normalize_provider_usage(provider=provider, payload=message)
+
         context = current_usage_context().child(agent_id=self._agent_id)
         with bind_usage_context(context), begin_usage_operation() as operation:
             return await self._usage_recorder.record_one_async_attempt(
-                call=_call, provider=provider, model=model, operation=operation
+                call=_call,
+                provider=provider,
+                model=model,
+                operation=operation,
+                usage_transform=_provider_usage,
             )
+
+
+def _attempt_message(response: Any) -> AIMessage | None:
+    """The provider's message inside a model-call result, whichever shape it has.
+
+    ``wrap_model_call`` handlers return an ``AIMessage``, a ``ModelResponse``
+    (``result``), or an ``ExtendedModelResponse`` (``model_response``).
+    """
+    if isinstance(response, AIMessage):
+        return response
+    response = getattr(response, "model_response", response)
+    for message in reversed(getattr(response, "result", None) or ()):
+        if isinstance(message, AIMessage):
+            return message
+    return None
 
 
 class RequestBudgetMiddleware(AgentMiddleware):
@@ -400,14 +430,8 @@ class RequestBudgetMiddleware(AgentMiddleware):
         self._runtime_config_provider = runtime_config_provider
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
-        # This runs inside the answer attempt the execution middleware opened,
-        # and the preflight may call a summariser without a config of its own.
-        # Under the attempt's metadata its tokens would stream as the answer.
-        config = merge_configs(ensure_config(), {"metadata": {"answer_visibility": "private"}})
-        with set_config_context(config) as context:
-            replacement = await asyncio.create_task(
-                self._preflight(request, self._runtime_config_provider()), context=context
-            )
+        with answer_attempt_scope("private"):
+            replacement = await self._preflight(request, self._runtime_config_provider())
         if replacement:
             request = request.override(messages=replacement)
         return await handler(request)
@@ -423,6 +447,90 @@ class WebEvidenceMiddleware(AgentMiddleware):
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         messages = inject_latest_web_evidence(list(request.messages), self._session)
         return await handler(request.override(messages=messages))
+
+
+#: Where a specialist stands on evidence it must ground its answer in.
+#: ``admitted``: this turn holds web evidence, so the answer is grounded and
+#: may only be previewed. ``unresolved``: the turn requires research it has not
+#: got. ``not_required``: neither.
+EvidenceStatus = Literal["admitted", "unresolved", "not_required"]
+
+
+@contextmanager
+def answer_attempt_scope(visibility: AnswerVisibility) -> Iterator[str]:
+    """Run one model attempt with its visibility and a fresh identity in metadata.
+
+    ``create_agent`` invokes the bound model with no config of its own, so the
+    run inherits the ambient runnable config -- the same channel LangGraph uses
+    to put ``langgraph_node`` on a run. Metadata added there reaches the stream
+    metadata of exactly the runs started inside this scope. Neither alternative
+    works: ``with_config`` on the model is dropped by ``bind_tools``, and
+    stamping the model object would label every other attempt that shares the
+    instance with this one's identity.
+    """
+    current = var_child_runnable_config.get() or {}
+    attempt_id = uuid4().hex
+    metadata = {
+        **(current.get("metadata") or {}),
+        ANSWER_VISIBILITY_KEY: visibility,
+        ANSWER_ATTEMPT_KEY: attempt_id,
+    }
+    token = var_child_runnable_config.set({**current, "metadata": metadata})
+    try:
+        yield attempt_id
+    finally:
+        var_child_runnable_config.reset(token)
+
+
+class AnswerVisibilityMiddleware(AgentMiddleware):
+    """Decide, per provider attempt, who may see the attempt's text.
+
+    The model cannot decide this: text written in a round that can still call
+    a tool is a guess about an answer that does not exist yet, however much it
+    reads like one. So the verdict is the runtime's, from the tool list the
+    provider is actually offered and the turn's evidence requirement:
+
+    * a Planning worker -> ``private``;
+    * evidence admitted, tools bound or not -> ``draft`` (a grounded preview
+      at most, as the existing preview rules always allowed after a search);
+    * any bound tool otherwise -> ``private``;
+    * no tools, required evidence still missing -> ``private``;
+    * no tools, nothing to ground -> ``answer``.
+
+    It must be the innermost model-call wrapper so it sees the final tool list
+    and stamps every attempt -- a context-overflow retry and a provider
+    fallback re-enter the chain below provider recovery and get their own
+    identity. Recomputed from the request on every build, so a resumed or
+    continued turn derives it from the checkpointed policy, never from memory.
+    """
+
+    def __init__(
+        self,
+        *,
+        private: bool = False,
+        evidence: Callable[[], EvidenceStatus] | None = None,
+    ) -> None:
+        super().__init__()
+        self._private = private
+        self._evidence = evidence
+
+    def visibility_for(self, tools: Sequence[Any]) -> AnswerVisibility:
+        if self._private:
+            return "private"
+        status = self._evidence() if self._evidence is not None else "not_required"
+        if status == "admitted":
+            # A grounded round writes its answer with its tools still bound.
+            # A draft is only ever a transient preview the validated answer
+            # replaces, so admitting it here cannot publish an unchecked claim.
+            return "draft"
+        if tools or status == "unresolved":
+            return "private"
+        return "answer"
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        visibility = self.visibility_for(list(getattr(request, "tools", None) or ()))
+        with answer_attempt_scope(visibility):
+            return await handler(request)
 
 
 class ToolExecutionMiddleware(AgentMiddleware):
@@ -456,20 +564,7 @@ class ToolExecutionMiddleware(AgentMiddleware):
         """Bind the tool set as it stands now, not as it stood at compile time."""
         tools = list(await self._tool_factory() or [])
         self._scope.offer(tools)
-        visibility = "private" if tools or request.response_format else "answer"
-        config = merge_configs(
-            ensure_config(),
-            {
-                "metadata": {
-                    "answer_visibility": visibility,
-                    "answer_attempt_id": str(uuid4()),
-                }
-            },
-        )
-        with set_config_context(config) as context:
-            return await asyncio.create_task(
-                handler(request.override(tools=tools)), context=context
-            )
+        return await handler(request.override(tools=tools))
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         call = normalize_tool_call(request.tool_call)
@@ -805,36 +900,19 @@ def build_specialist_middleware(
     approval: ToolApprovalMiddleware | None = None,
     worker_tool_scope: WorkerToolScopeMiddleware | None = None,
     preflight: PreflightCallable | None = None,
-    compact_messages: Callable[[list[Any]], list[Any]] | None = None,
     web_research_session: Any = None,
+    answer_visibility: AnswerVisibilityMiddleware | None = None,
 ) -> list[AgentMiddleware]:
     """Assemble one specialist's middleware stack.
 
-    Composition order is the contract. First in the list is the outermost
-    layer, so model calls run limits -> provider recovery -> web evidence ->
-    execution budget -> live tool binding -> worker scope -> token preflight ->
-    usage recording. The preflight therefore counts the request the provider
-    receives: the synthesis decision, the deferred-tool refresh, and the worker
-    allowlist have all been applied, and a provider fallback re-enters the
-    same preparation before it is counted against its own window. Usage stays
-    innermost, so one record wraps each real provider attempt and a request
-    the preflight refuses is never recorded as one.
+    Each provider attempt injects evidence, applies the execution budget,
+    binds live tools, and filters them by worker scope before token preflight.
+    Usage and answer visibility then wrap inference using that prepared request.
 
-    ``budget`` sits immediately before ``tool_execution``, and that position is
-    the contract rather than a preference. It must be *before* for tool calls,
-    because ``ToolExecutionMiddleware.awrap_tool_call`` runs ordinary tools
-    itself and never calls the next handler -- an inner budget would never see
-    a tool call at all. It cannot suppress the tool list from here either:
-    ``tool_execution`` runs inside it and re-offers the live factory's tools,
-    so suppression is the factory's job and the budget only records that
-    synthesis is forced.
-
-    Approval runs after the model and before the tool node dispatches, so a
-    gated call is decided on before its implementation can run.
-
-    ``after_model`` hooks run in reverse list order, so the worker tool scope
-    is appended last in order to run *first* — an unauthorized call is refused
-    before it can be presented to a human for approval.
+    The execution budget goes outside tool execution because ordinary tools run
+    in that wrapper. Worker scope goes after approval in the list because the
+    framework runs ``after_model`` hooks in reverse. This refuses unauthorized
+    calls before the approval gate can ask a human about them.
     """
     runtime_model = RuntimeModelMiddleware(
         runtime_model_resolver=runtime_model_resolver,
@@ -842,7 +920,6 @@ def build_specialist_middleware(
         agent_key=agent_key,
         user_id=user_id,
         model_request=model_request,
-        compact_messages=compact_messages,
     )
 
     stack: list[AgentMiddleware] = [
@@ -864,8 +941,6 @@ def build_specialist_middleware(
     if worker_tool_scope is not None:
         stack.append(worker_tool_scope)
 
-    # Neither of these has a tool-call or after-model hook, so placing them
-    # last changes only the model-call chain: they see the final request.
     if preflight is not None:
         stack.append(
             RequestBudgetMiddleware(
@@ -881,6 +956,8 @@ def build_specialist_middleware(
             runtime_config_provider=lambda: runtime_model.runtime_config,
         )
     )
+    if answer_visibility is not None:
+        stack.append(answer_visibility)
 
     return stack
 

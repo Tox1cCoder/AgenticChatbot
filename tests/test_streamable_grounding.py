@@ -19,6 +19,7 @@ vouch for and appends the source list it owns.
 from __future__ import annotations
 
 from types import MappingProxyType
+from typing import Any, TypedDict
 from uuid import UUID
 
 from app.services.rag_evidence import EvidencePack, EvidenceRecord
@@ -368,80 +369,33 @@ def _projector_and_context():
         StreamProjectionContext,
     )
 
-    projector = GraphPublicStreamProjector(
-        tool_end_events_from_node_state=lambda **_kwargs: iter(()),
-        suppress_internal_stream_chunks=False,
-    )
-    return projector, StreamProjectionContext()
-
-
-def _retrieval_update(*evidence_ids: str):
-    from app.services.event_streaming.events import make_event
-
-    return make_event(
-        "state_snapshot",
-        sequence=1,
-        node="rag_tools",
-        data={
-            "kind": "updates_tuple",
-            "node_state": {
-                "context": {
-                    "tool_artifacts": [
-                        {
-                            "tool_call_id": "call-1",
-                            "rag_evidence": {
-                                "records": [
-                                    {"evidence_id": evidence_id} for evidence_id in evidence_ids
-                                ]
-                            },
-                        }
-                    ]
-                }
-            },
-        },
-    )
+    return GraphPublicStreamProjector(), StreamProjectionContext()
 
 
 def _answer_chunks(projector, ctx, *chunks: str):
-    from app.services.event_streaming.events import make_event
+    from app.services.event_streaming.events import (
+        ANSWER_ATTEMPT_KEY,
+        ANSWER_VISIBILITY_KEY,
+        make_event,
+    )
     from app.services.event_streaming.graph_public_projection import flush_answer_text
 
+    # The citation rule applies to admitted text, so the chunks come from an
+    # attempt the runtime stamped as an answer.
+    stamp = {ANSWER_VISIBILITY_KEY: "answer", ANSWER_ATTEMPT_KEY: "attempt-1"}
     emitted = []
     # Canonical message_delta is incremental: each event carries only new text.
     for index, chunk in enumerate(chunks):
         for event in projector.map_event(
-            make_event("message_delta", sequence=index + 2, data={"text": chunk}), ctx
+            make_event(
+                "message_delta", sequence=index + 2, data={"text": chunk}, metadata=stamp
+            ),
+            ctx,
         ):
             if event.type == "message_delta":
                 emitted.append(event.data["text"])
     emitted.extend(event.data["text"] for event in flush_answer_text(ctx))
     return "".join(emitted)
-
-
-def test_the_projector_learns_this_turns_evidence_from_its_retrieval():
-    projector, ctx = _projector_and_context()
-    list(projector.map_event(_retrieval_update("E1", "E2"), ctx))
-
-    assert ctx.citation_filter._known == {"E1", "E2"}
-
-
-def test_a_streamed_answer_keeps_citations_the_turn_retrieved():
-    projector, ctx = _projector_and_context()
-    list(projector.map_event(_retrieval_update("E1"), ctx))
-
-    published = _answer_chunks(projector, ctx, "Revenue rose ", "[E1]", ".")
-
-    assert published == "Revenue rose [E1]."
-
-
-def test_a_streamed_answer_drops_a_citation_the_turn_never_retrieved():
-    """The hole this closes: an invented citation reaching the reader live."""
-    projector, ctx = _projector_and_context()
-    list(projector.map_event(_retrieval_update("E1"), ctx))
-
-    published = _answer_chunks(projector, ctx, "Revenue rose ", "[E9]", ".")
-
-    assert published == "Revenue rose."
 
 
 def test_a_turn_with_no_retrieval_publishes_no_citations():
@@ -455,8 +409,109 @@ def test_a_turn_with_no_retrieval_publishes_no_citations():
 def test_held_text_is_released_rather_than_lost():
     """Judging a marker must never cost the reader the end of the answer."""
     projector, ctx = _projector_and_context()
-    list(projector.map_event(_retrieval_update("E1"), ctx))
 
     published = _answer_chunks(projector, ctx, "Revenue rose [E1")
 
     assert published == "Revenue rose [E1"
+
+
+# ----------------------------------------------------------------------
+# the production stream: live text loses its markers, the answer keeps them
+# ----------------------------------------------------------------------
+#
+# The stream learns no retrieved ids, so the live filter drops every evidence
+# marker. The citations the reader keeps arrive with the validated answer at
+# the end of the turn. This drives a real compiled graph through the workflow's
+# own v3 stream, so it pins what a user actually receives.
+
+CITED_ANSWER = "Revenue rose [E1].\n\nSources\n[E1] Annual report"
+
+
+class _TurnState(TypedDict, total=False):
+    messages: list
+    conversation_id: str | None
+    active_agent_id: str | None
+    context: dict
+    response: Any
+
+
+def _cited_answer_workflow(model):
+    from unittest.mock import AsyncMock
+
+    from langchain.agents import create_agent
+    from langchain_core.messages import HumanMessage
+    from langgraph.graph import END, START, StateGraph
+
+    from app.ai.graph import MultiAgentWorkflow
+    from app.ai.schemas import AgentMessage, AgentResponse, AgentType, MessageRole
+    from app.ai.workflow.middleware import AnswerVisibilityMiddleware
+
+    agent = create_agent(model=model, tools=[], middleware=[AnswerVisibilityMiddleware()])
+    response = AgentResponse(
+        agent_type=AgentType.CHAT,
+        agent_id="chat_agent",
+        message=AgentMessage(role=MessageRole.ASSISTANT, content=CITED_ANSWER),
+        metadata={},
+    )
+
+    async def chat_agent(state, config):
+        result = await agent.ainvoke({"messages": state["messages"]}, config=config)
+        return {
+            "messages": result["messages"],
+            "active_agent_id": "chat_agent",
+            "response": response,
+        }
+
+    builder = StateGraph(_TurnState)
+    builder.add_node("route", lambda _state: {"active_agent_id": "chat_agent"})
+    builder.add_node("chat_agent", chat_agent)
+    builder.add_edge(START, "route")
+    builder.add_edge("route", "chat_agent")
+    builder.add_edge("chat_agent", END)
+
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    workflow.checkpointer = None
+    workflow.agents = {"chat_agent": object()}
+    workflow._build_graph_config = lambda thread_id=None: None
+    workflow._resolve_thread_id = lambda thread_id, conversation_id, turn_id=None: (
+        thread_id or conversation_id
+    )
+    workflow._build_initial_state_from_request = lambda request: {
+        "messages": [HumanMessage(content=request.message)],
+        "conversation_id": request.conversation_id,
+        "active_agent_id": None,
+        "context": {},
+    }
+    workflow._get_conversation_history = AsyncMock(return_value=[])
+    workflow.routing_service = object()
+    workflow.routing_context_builder = object()
+    workflow.history_provider = None
+    workflow.document_repository = None
+    workflow._attach_context_outputs = lambda state, response: response
+    workflow._attach_planning_state_metadata = lambda response, state: response
+    workflow.graph = builder.compile()
+    return workflow
+
+
+async def test_live_text_drops_markers_and_the_complete_answer_keeps_them():
+    from langchain_core.messages import AIMessageChunk
+
+    from app.ai.schemas import WorkflowExecutionRequest
+    from tests.test_internal_node_streams_stay_private import _scripted_model
+
+    chunks = ("Revenue rose ", "[E1]", ".")
+    model = _scripted_model([[AIMessageChunk(content=text, id="m1") for text in chunks]])
+    workflow = _cited_answer_workflow(model)
+
+    events = []
+    async for event in workflow.execute_request_stream(
+        WorkflowExecutionRequest(message="How did revenue move?", conversation_id="conv-1")
+    ):
+        events.append(event)
+        if event.type == "complete":
+            break
+
+    live = "".join(event.data["text"] for event in events if event.type == "message_delta")
+    assert live == "Revenue rose."
+    complete = next(event for event in events if event.type == "complete")
+    assert complete.data["response"].message.content == CITED_ANSWER

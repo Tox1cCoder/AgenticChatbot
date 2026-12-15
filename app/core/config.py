@@ -442,6 +442,10 @@ class Settings(BaseSettings):
     rag_agent_model: str = Field(default="gemini-3.1-pro-preview")
     chat_agent_model: str = Field(default="gemini-3-flash-preview")
     search_agent_model: str = Field(default="gemini-3-flash-preview")
+    route_all_turns: bool = Field(
+        default=False,
+        description="Use the model router for every new turn, including plain chat and Reply only.",
+    )
     router_provider: str = Field(
         default="gemini",
         description=(
@@ -621,12 +625,6 @@ class Settings(BaseSettings):
     rag_embedding_max_concurrency: int = Field(
         default=4,
         description="Max concurrent Gemini embed_content requests during indexing.",
-    )
-
-    # Gemini code execution (agentic vision)
-    enable_gemini_code_execution: bool = Field(
-        default=True,
-        description="Enable Gemini code execution tool for agentic vision workflows across agents",
     )
 
     # Image Generation Configuration

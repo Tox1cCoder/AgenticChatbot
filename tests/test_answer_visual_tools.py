@@ -197,6 +197,7 @@ def test_a_source_cited_only_inside_a_referenced_visual_is_published():
 
     assert [record["source_id"] for record in outcome.provenance.web_sources] == ["S1"]
     assert outcome.response.metadata["web_sources"][0]["source_id"] == "S1"
+    assert outcome.provenance.web_research_available is True
 
 
 def test_an_unreferenced_visual_publishes_no_source():

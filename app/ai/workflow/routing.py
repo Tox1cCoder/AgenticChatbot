@@ -25,13 +25,13 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.ai.reasoning_controls import validate_reasoning_effort
-from app.ai.web_research.policy import enforce_web_requirement
 from app.ai.workflow.contracts import (
     RoutingDecision,
     WorkflowError,
     WorkflowRoutingException,
 )
 from app.ai.workflow.inventory import AgentDescriptor, RoutingInventory
+from app.ai.workflow.state import ResponseMode
 from app.core.runtime_modeling import (
     ResolvedRuntimeModelConfig,
     StrictRuntimeResolutionError,
@@ -149,6 +149,8 @@ class RoutingContextRequest(BaseModel):
     locale: str | None = None
     runtime_time: str | None = None
     allowed_skill_refs: list[dict[str, Any]] | None = None
+    response_mode: ResponseMode = "auto"
+    inline_answer_visuals: bool = False
 
 
 class RoutingContext(BaseModel):
@@ -171,6 +173,8 @@ class RoutingContext(BaseModel):
     attachment_count: int = 0
     locale: str | None = None
     runtime_time: str | None = None
+    response_mode: ResponseMode = "auto"
+    inline_answer_visuals: bool = False
     inventory_version: str = ""
     truncated_fields: tuple[str, ...] = ()
     serialized_json: str = ""
@@ -283,6 +287,8 @@ class RoutingContextBuilder:
             attachment_count=max(0, int(request.attachment_count or 0)),
             locale=request.locale,
             runtime_time=request.runtime_time,
+            response_mode=request.response_mode,
+            inline_answer_visuals=request.inline_answer_visuals,
             inventory_version=request.inventory.version,
             truncated_fields=tuple(dict.fromkeys(truncated)),
         )
@@ -552,9 +558,26 @@ How to choose:
   does not change how your choice is used.
 - `reason` is a short, factual justification of the capability match.
 - Set `requires_web=true` when the user explicitly asks to browse/search/look
-  something up, or when the answer depends on current or changeable facts.
+  something up, or when the requested answer depends on information that may
+  have changed. Apply this to any language, including implied requests and
+  follow-ups whose subject comes from history. A URL included only as text to
+  edit, translate, or quote does not require opening it. Use the user's
+  meaning to distinguish a request for live facts from a mention of them.
   Use `research_mode=quick` for a focused lookup and `agentic` for multi-part
   research. Otherwise use `requires_web=false` and `research_mode=none`.
+- Set `requires_tools=true` when fulfilling the request needs retrieval from an
+  external source or workspace, an action, a change to product state, or
+  generating an artifact. Set it for required web research as well. Writing,
+  translating, or reasoning from information already supplied in the prompt
+  usually needs no tools. Set `requires_tools=false` only if the complete
+  request can be answered using the information already available. If uncertain
+  in `auto`, leave tools available by setting `requires_tools=true`.
+- `response_mode` is `answer_only` when the user chose Reply only: the answer is
+  written by chat_agent with no tools. Judge the request exactly as in `auto`,
+  but choose another agent or set `requires_tools=true` only when the request
+  cannot be fulfilled without that agent or a tool. Set `requires_web` by the
+  same rule as in `auto`. If uncertain in `answer_only`, choose chat_agent with
+  `requires_tools=false`.
   Supplied example data does not require web research merely because a visual
   was requested.
 
@@ -564,6 +587,15 @@ Inline visuals versus standalone artifacts:
   that answer; it does not request a standalone browser artifact.
 - Compact in-chat widgets are likewise owned by the answering specialist. Do
   not choose canvas_agent merely because a widget could help inside the reply.
+- When `inline_answer_visuals` is true, Chat and Search can author a static
+  chart, timeline, or comparison in the answer itself. This alone never
+  requires a tool. Otherwise a simple text table or list may do the same job.
+- In Automatic mode, keep tools available (`requires_tools=true`) when a
+  sourced image would materially improve understanding, when the reader would
+  learn more by manipulating a widget, or when a source figure is needed.
+  Knowing the underlying facts does not make those visuals tool-free. Honor
+  text-only requests and keep simple replies tool-free. In Reply only, a
+  useful optional visual is never a reason to require tools.
 - Choose canvas_agent when creating or editing the standalone artifact is the
   requested deliverable.
 
@@ -783,8 +815,16 @@ class RoutingService:
                 if isinstance(exc, (ValidationError, RoutingInvalidOutput)):
                     self._record_schema_invalid()
                 continue
+            except Exception as exc:
+                # Provider adapters expose HTTP status as either status_code or code.
+                status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
+                if not isinstance(status, int) or not 400 <= status <= 599:
+                    raise
+                last_failure = exc
+                if status in {408, 429, 500, 502, 503, 504}:
+                    continue
+                break
 
-            decision = enforce_web_requirement(decision, context.message)
             latency_ms = (time.monotonic() - started) * 1000.0
             self._record_success(
                 decision=decision,

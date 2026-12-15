@@ -129,7 +129,6 @@ The native Python setup below remains available. Use
 | **Durable conversation compaction** | PostgreSQL-backed compacted memory with sequence cursors, leased Celery jobs, request-budget preflight, and a bounded emergency path. |
 | **Bounded execution** | A per-epoch soft budget reserves one tool-free model call, so a turn that runs long answers from the evidence it has instead of being cut off. The framework's own ceiling sits above it as a last resort and produces a server-owned partial, never a generic execution error. A delegated Planning worker that exhausts its budget reports `partial` to its parent; only the top-level turn pauses for a Continue decision. |
 | **Thinking / reasoning** | First-class support for Gemini 3 thinking levels (`minimal` / `low` / `medium` / `high`) and Gemini 2.5 thinking budgets, surfaced as streaming `reasoning` events. |
-| **Gemini code execution** | Optional native tool for agentic vision + computation across agents (`enable_gemini_code_execution`). |
 | **Observability** | Opt-in LangSmith tracing, centralised exception handler, per-service health endpoints (`/health`, `/health/celery`, `/health/redis`, `/health/qdrant`, `/health/all`), and structured stream events. |
 
 ---
@@ -410,7 +409,6 @@ The API resolves both keys at startup, right after the migrations, and each Cele
 | `ENABLE_THINKING` | `true` | |
 | `THINKING_LEVEL` | `high` | `minimal` / `low` / `medium` / `high` (Gemini 3) |
 | `THINKING_BUDGET` | `-1` | Token budget for Gemini 2.5 (-1 dynamic, 0 off) |
-| `ENABLE_GEMINI_CODE_EXECUTION` | `true` | Native code-execution tool |
 
 ### Model usage analytics
 
@@ -778,7 +776,7 @@ The agent workflow is a **LangGraph state machine** defined in [`app/ai/graph.py
 
 1. **Persist current user message** — `MessageService` writes the row to PostgreSQL and reserves the assistant message id. Both ids ride into the workflow so prompt history can exclude the current turn by id (not by tail position) and the final assistant `AIMessage` carries the same id later persisted to the DB.
 2. **Hydrate prompt memory** — `ConversationHistoryProvider` (`app/ai/history.py`) returns the durable summary plus recent unsummarized DB messages after the summary cursor. Soft-deleted rows and empty paused/interrupt placeholders are filtered. Per-agent budgets (`chat_history_max_messages` / `_tokens`, …) trim the result.
-3. **Router** — [`RoutingService`](app/ai/workflow/routing.py) resolves the configured router model through the runtime model abstraction (no provider SDK of its own, no fallback) and returns a schema-constrained `RoutingDecision` naming one of `chat_agent` / `rag_agent` / `search_agent` / `image_generator_agent` / `planning_agent` / `canvas_agent` or an attached custom agent. `START` connects directly to `route`, which runs exactly once per turn.
+3. **Router** — [`RoutingService`](app/ai/workflow/routing.py) resolves the configured router model through the runtime model abstraction (no provider SDK of its own, no fallback) and returns a schema-constrained `RoutingDecision` naming one of `chat_agent` / `rag_agent` / `search_agent` / `image_generator_agent` / `planning_agent` / `canvas_agent` or an attached custom agent. `START` connects directly to `route`, which runs exactly once per turn. With `ROUTE_ALL_TURNS=true`, the model chooses the initial route for both modes. By default server policy decides first, without a model call. Reply only enters Chat, and an Automatic turn with no documents, plan, canvas, attached custom agent, or attachment enters Chat directly (Chat keeps its tools and `hand_off`). Automatic requests requiring web research or specialist context go to the router. Reply only returns a conflict when it cannot answer directly.
 4. **Agent execution** — the selected agent runs a ReAct-style loop with deferred tool binding, HITL gating, streaming, and the same runtime time context in its system prompt. Configure the local time anchor with `RUNTIME_TIME_CONTEXT_TIMEZONE`; UTC is always included.
 5. **Tool execution** — `tool_execution.execute_tool_calls` resolves an origin-aware soft/hard/total deadline policy, shares its attempt budget across retries and MCP reconnect, emits sanitized attempt diagnostics, and keeps compact model-facing errors separate from full UI artifacts.
 6. **Execution limits** — a shared, framework-free accountant ([`execution_budget.py`](app/ai/workflow/execution_budget.py)) counts model and tool calls per epoch on the same path the specialist, RAG, and delegated-worker loops all take. Crossing the soft rung refuses the pending tool call with a paired `ToolMessage` and suppresses tools at the request boundary, so the next model call answers from the evidence already gathered. `ModelCallLimitMiddleware` and `ToolCallLimitMiddleware` remain above it as a last resort; their exception becomes a server-owned partial carrying the recorded artifacts, not an `agent_execution_limit` shown to the client. Re-entering `route` is still forbidden — a validated partial pauses at a control interrupt and Continue resumes that exact checkpoint with the previous epoch's evidence carried forward, so the turn's routing decision stays set-once.
@@ -901,6 +899,8 @@ the Celery worker's log.
 ### Per-agent model configuration
 
 `PATCH /model-config` sets provider + model + temperature per agent (chat / rag / search / planning). Defaults fall back to environment-configured models. `GET /model-config/options` returns available combinations. `POST /model-config/reset` restores defaults.
+
+Chat inference supports Gemini and OpenAI. OpenAI uses the Responses API for all configured chat model IDs and lets the provider choose the sampling defaults. Set `OPENAI_USE_RESPONSES_API=false` for a gateway that only supports Chat Completions. Reasoning presets describe documented options. A new model ID can use provider defaults before it has a preset.
 
 ---
 

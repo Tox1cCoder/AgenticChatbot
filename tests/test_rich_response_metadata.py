@@ -766,6 +766,8 @@ def test_specialist_outcome_provenance_keeps_admitted_tool_descriptors():
     )
 
     assert [item["id"] for item in outcome.provenance.rich_items] == ["tool:shown"]
+    # No research session: a requires_web route cannot hold this answer to it.
+    assert outcome.provenance.web_research_available is False
 
 
 def test_referenced_inline_only_non_image_candidate_is_persisted():

@@ -329,7 +329,6 @@ def _workflow_over(graph) -> MultiAgentWorkflow:
         "recursion_limit": 25,
     }
     workflow._build_chat_image_loader = lambda user_id: None
-    workflow._tool_end_events_from_node_state = lambda *a, **k: []
     return workflow
 
 

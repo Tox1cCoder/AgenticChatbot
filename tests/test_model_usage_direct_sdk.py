@@ -1,9 +1,10 @@
-"""Task 10: direct-SDK provider calls (vision + captioning) are recorded.
+"""Task 10: direct-SDK provider calls (captioning) are recorded.
 
-These paths call the Gemini SDK's ``generate_content`` synchronously rather
+This path calls the Gemini SDK's ``generate_content`` synchronously rather
 than through LangChain. Each attempt is recorded as its own operation
-(``vision`` / ``image_caption``) with provider-reported usage, inheriting the
-bound request/document ownership context.
+(``image_caption``) with provider-reported usage, inheriting the bound
+request/document ownership context. Chat vision runs on the specialist path,
+where ``UsageRecordingMiddleware`` records it.
 """
 
 from __future__ import annotations
@@ -54,62 +55,6 @@ def _gemini_response(text: str = "a serene fox") -> SimpleNamespace:
 
 def _gemini_client(response) -> SimpleNamespace:
     return SimpleNamespace(models=SimpleNamespace(generate_content=lambda **_kwargs: response))
-
-
-# ---------------------------------------------------------------------------
-# Vision (chat_agent Gemini generate_content)
-# ---------------------------------------------------------------------------
-
-
-def _chat_agent(recorder):
-    from app.ai.agents.chat_agent import ChatAgent
-
-    agent = ChatAgent.__new__(ChatAgent)
-    agent.recorder = recorder
-    # agent_id is a read-only property on ChatAgent ("chat_agent").
-    return agent
-
-
-@pytest.mark.asyncio
-async def test_vision_gemini_records_provider_usage():
-    repo = _FakeRepo()
-    agent = _chat_agent(_recorder(repo))
-    client = _gemini_client(_gemini_response())
-    user_id = uuid4()
-
-    with (
-        bind_usage_context(UsageContext(user_id=user_id, operation="workflow")),
-        agent._begin_vision_usage() as operation,
-    ):
-        response = await agent._invoke_vision_gemini(
-            client, model="gemini-3-pro", parts=[], config=None, operation=operation
-        )
-
-    assert response.text == "a serene fox"
-    assert len(repo.commands) == 1
-    command = repo.commands[0]
-    assert command.status == "success"
-    assert command.provider == "gemini"
-    assert command.model == "gemini-3-pro"
-    assert command.context.operation == "vision"
-    assert command.context.agent_id == "chat_agent"
-    assert command.context.user_id == user_id
-    assert command.usage.input_tokens == 100
-    assert command.usage.output_tokens == 12
-
-
-@pytest.mark.asyncio
-async def test_vision_gemini_without_recorder_records_nothing():
-    agent = _chat_agent(None)
-    client = _gemini_client(_gemini_response())
-
-    with agent._begin_vision_usage() as operation:
-        assert operation is None
-        response = await agent._invoke_vision_gemini(
-            client, model="gemini-3-pro", parts=[], config=None, operation=operation
-        )
-
-    assert response.text == "a serene fox"
 
 
 # ---------------------------------------------------------------------------

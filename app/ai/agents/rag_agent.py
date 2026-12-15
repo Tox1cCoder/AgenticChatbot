@@ -214,20 +214,6 @@ class RAGAgent(BaseAgent):
         """Return the agentic RAG system prompt (the only prompt path)."""
         return AGENTIC_RAG_SYSTEM_PROMPT
 
-    def _get_full_system_prompt(
-        self,
-        base_prompt: str,
-        *,
-        user_id: str | None = None,
-        device_id: str | None = None,
-    ) -> str:
-        """Return base prompt + tool exploration suffix + active skills suffix."""
-        prompt = f"{base_prompt}{MARKDOWN_CURRENCY_GUIDANCE}{TOOL_EXPLORATION_SUFFIX}"
-        suffix = self._build_skills_suffix(user_id=user_id, device_id=device_id)
-        if suffix:
-            return f"{prompt}{suffix}"
-        return prompt
-
     def _coerce_temperature(self, value: Any, default: float) -> float:
         if isinstance(value, (int, float)):
             return float(value)

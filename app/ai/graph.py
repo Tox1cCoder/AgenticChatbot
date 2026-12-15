@@ -25,6 +25,7 @@ from ..services.event_streaming.graph_public_projection import (
     GraphPublicStreamProjector,
     StreamProjectionContext,
     flush_answer_text,
+    publishes_answer_at_terminal,
 )
 from ..services.event_streaming.langchain_v3 import iter_v3_events_from_graph
 from ..services.rag_grounding import GroundedAnswerGate
@@ -63,6 +64,7 @@ from .image_generation import (
     use_media_delivery_service,
 )
 from .model_factory import ModelFactory
+from .prompts import CHAT_NO_TOOLS_NOTICE
 from .research_budget import reset_research_budget
 from .schemas import (
     AgentMessage,
@@ -93,8 +95,12 @@ from .workflow.contracts import (
     WorkflowRoutingException,
 )
 from .workflow.custom_agents import CustomAgentsMixin
+from .workflow.errors import WORKFLOW_FAILURE_HTTP_STATUS
 from .workflow.execution_budget import ExecutionBudgetLimits
-from .workflow.graph_builder import build_workflow_graph
+from .workflow.graph_builder import (
+    REPLY_ONLY_AGENT_ID,
+    build_workflow_graph,
+)
 from .workflow.inventory import CUSTOM_AGENT_NODE
 from .workflow.middleware import _stream_writer as _graph_stream_writer
 from .workflow.planning_execution import (
@@ -111,9 +117,12 @@ from .workflow.rag_execution import (
     RagExecutionRequest,
 )
 from .workflow.routing import RoutingContextBuilder, RoutingService
-from .workflow.runtime_context import WorkflowRuntimeContext, build_runtime_inventory
+from .workflow.runtime_context import (
+    WorkflowRuntimeContext,
+    build_runtime_inventory,
+)
 from .workflow.specialists import SpecialistFactory, SpecialistRequest
-from .workflow.state import build_checkpoint_thread_id
+from .workflow.state import build_checkpoint_thread_id, is_reply_only
 from .workflow.tool_loop import ToolLoopMixin
 from .workflow.transitions import TransitionResolver
 
@@ -297,7 +306,6 @@ class MultiAgentWorkflow(
         }
 
         self.checkpointer = checkpointer
-        self.document_repository = document_repository
         # Stored so per-turn CustomAgent instances resolve models the same way
         # base agents do. Custom agents are built on demand from workflow state.
         self._runtime_model_resolver = runtime_model_resolver
@@ -459,20 +467,16 @@ class MultiAgentWorkflow(
         conversation_id: str | None,
         user_id: str | None,
     ) -> CanvasArtifactSnapshot | None:
-        """Return durable canvas state without exposing failures to routing."""
+        """Load the current canvas, when the conversation has one."""
         provider = getattr(self, "history_provider", None)
-        if not conversation_id or not user_id or provider is None:
-            return None
         loader = getattr(provider, "get_latest_canvas_artifact", None)
-        if not callable(loader):
+        if not conversation_id or not user_id or not callable(loader):
             return None
         try:
             return await loader(conversation_id=conversation_id, user_id=user_id)
         except Exception as exc:
             logger.warning(
-                "Canvas state lookup failed for conversation=%s: %s",
-                conversation_id,
-                exc,
+                "Canvas state lookup failed for conversation=%s: %s", conversation_id, exc
             )
             return None
 
@@ -614,7 +618,6 @@ class MultiAgentWorkflow(
         # client's device_id from the checkpoint and dispatch tools there.
         initial_state["device_id"] = request.device_id
         initial_state["project_scoped"] = request.project_scoped
-        initial_state["response_mode"] = request.response_mode
         if request.model_request is not None:
             initial_state["model_request"] = request.model_request
         if request.user_message_id is not None:
@@ -623,6 +626,9 @@ class MultiAgentWorkflow(
             initial_state["assistant_message_id"] = request.assistant_message_id
         initial_state["response"] = None
         initial_state["execution_phase"] = "routing"
+        # Checkpointed once, for the whole turn: Resume and Continue read it
+        # from state and never take a new one.
+        initial_state["response_mode"] = request.response_mode
         turn_id = request.turn_id or request.user_message_id
         if request.conversation_id and turn_id:
             initial_state["turn_identity"] = TurnIdentity(
@@ -909,14 +915,9 @@ class MultiAgentWorkflow(
         )
 
     async def _prepare_turn_runtime_context(self, state: GraphState) -> WorkflowRuntimeContext:
-        """Snapshot the routable inventory and descriptive context for one turn.
-
-        Canvas state and attached custom agents are *context*: they widen what
-        the router can choose, and never preselect an agent.
-        """
-        conversation_id = state.get("conversation_id")
+        """Snapshot the routable inventory and canvas context for the router."""
         active_canvas = await self._get_active_canvas_snapshot(
-            conversation_id, state.get("user_id")
+            state.get("conversation_id"), state.get("user_id")
         )
         active_canvas_descriptor = active_canvas.descriptor() if active_canvas else None
         if active_canvas_descriptor:
@@ -1312,21 +1313,6 @@ class MultiAgentWorkflow(
 
         return bool(restored.get("server_tools") or restored.get("client_tools"))
 
-    @staticmethod
-    def _lookup_tool_render_payload(
-        state_values: dict[str, Any] | None,
-        tool_call_id: Any,
-    ) -> dict[str, Any] | None:
-        if not state_values or not tool_call_id:
-            return None
-        context = state_values.get("context")
-        if not isinstance(context, dict):
-            return None
-        render_results = context.get("tool_render_results")
-        if not isinstance(render_results, dict):
-            return None
-        render = render_results.get(str(tool_call_id))
-        return render if isinstance(render, dict) else None
 
     # ============================================================
     # Planning node collaborators
@@ -1626,10 +1612,21 @@ class MultiAgentWorkflow(
             **self._final_response_kwargs(state),
             **self._multi_agent_kwargs(state, active_agent_id),
         }
-        disable_tools = bool(
-            invocation_kwargs.pop("disable_tools", False)
-            or (node_name == "chat_agent" and state.get("response_mode") == "answer_only")
+        # The model can also choose an answer-only Chat round in Automatic.
+        # A handoff has its own tool scope, independent of the initial decision.
+        decision = state.get("routing_decision")
+        direct_chat = node_name == REPLY_ONLY_AGENT_ID and (
+            is_reply_only(state)
+            or (
+                getattr(decision, "agent_id", None) == node_name
+                and getattr(decision, "requires_tools", None) is False
+                and not decision.requires_web
+                and not any(t.source == "handoff" for t in state.get("agent_history", ()))
+            )
         )
+        if direct_chat:
+            invocation_kwargs["no_tools_notice"] = CHAT_NO_TOOLS_NOTICE
+        disable_tools = bool(invocation_kwargs.pop("disable_tools", False)) or direct_chat
         internal_tools = invocation_kwargs.pop("internal_tools", None)
         excluded_tool_names = invocation_kwargs.pop("excluded_tool_names", None)
         include_hand_off = invocation_kwargs.pop("include_hand_off", None)
@@ -1988,7 +1985,7 @@ class MultiAgentWorkflow(
         self,
         state: dict[str, Any] | None,
     ) -> AgentResponse | None:
-        """Return the finalizer's validated response, or nothing.
+        """Return the validated response or the finalizer's typed request failure.
 
         Named for what it does. Its predecessor salvaged assistant-looking
         text out of stream chunks and checkpoint messages -- a path around
@@ -2010,6 +2007,13 @@ class MultiAgentWorkflow(
         if not response:
             return None
         if getattr(response, "error", None) == "response_mode_conflict":
+            return response
+
+        error_code = getattr(state.get("workflow_error"), "code", None)
+        if (
+            error_code in WORKFLOW_FAILURE_HTTP_STATUS
+            and getattr(response, "error", None) == error_code
+        ):
             return response
 
         # A response still carrying tool calls is mid-flight, not an answer.
@@ -2110,11 +2114,7 @@ class MultiAgentWorkflow(
 
         suppressed_nodes: set = {"image_generator_agent"}
         suppress_tokens = active_agent_id in suppressed_nodes
-        projector = GraphPublicStreamProjector(
-            tool_end_events_from_node_state=self._tool_end_events_from_node_state,
-            suppress_internal_stream_chunks=settings.suppress_internal_stream_chunks,
-            require_answer_visibility=True,
-        )
+        projector = GraphPublicStreamProjector()
         ctx = StreamProjectionContext(
             last_emitted_agent=active_agent_id,
             suppress_tokens=suppress_tokens,
@@ -2191,11 +2191,7 @@ class MultiAgentWorkflow(
         active_agent_id = values.get("active_agent_id", "chat_agent")
         conversation_id = values.get("conversation_id")
 
-        projector = GraphPublicStreamProjector(
-            tool_end_events_from_node_state=self._tool_end_events_from_node_state,
-            suppress_internal_stream_chunks=settings.suppress_internal_stream_chunks,
-            require_answer_visibility=True,
-        )
+        projector = GraphPublicStreamProjector()
         ctx = StreamProjectionContext(
             last_emitted_agent=active_agent_id,
             suppress_tokens=active_agent_id == "image_generator_agent",
@@ -2255,11 +2251,7 @@ class MultiAgentWorkflow(
         # Per-stream accumulator state for the canonical event mapper. Token
         # suppression for agents whose raw stream is internal (image
         # generation) is applied once the route lands.
-        projector = GraphPublicStreamProjector(
-            tool_end_events_from_node_state=self._tool_end_events_from_node_state,
-            suppress_internal_stream_chunks=settings.suppress_internal_stream_chunks,
-            require_answer_visibility=True,
-        )
+        projector = GraphPublicStreamProjector()
         ctx = StreamProjectionContext(
             last_emitted_agent=None,
             suppress_tokens=False,
@@ -2341,6 +2333,11 @@ class MultiAgentWorkflow(
             yield make_event("error", sequence=0, data={"error": NO_RESPONSE_GENERATED})
             return
 
+        if getattr(response, "error", None) in WORKFLOW_FAILURE_HTTP_STATUS:
+            # Carry the typed failure to MessageService without publishing answer text.
+            yield make_event("complete", sequence=0, data={"response": response})
+            return
+
         metadata = response.metadata if isinstance(response.metadata, dict) else {}
         web_sources = metadata.get("web_sources")
         if isinstance(web_sources, list) and web_sources:
@@ -2350,7 +2347,15 @@ class MultiAgentWorkflow(
                 data={"operation": "upsert", "sources": web_sources},
             )
 
-        if ctx.requires_web:
+        # A web turn previewed drafts at most, and a turn whose answer text was
+        # withheld (a tool-capable round that ended with its answer) streamed
+        # none: either way the validated answer is published here, whole. A
+        # turn that streamed an answer attempt in any epoch only flushes what
+        # the marker filters still hold -- never appends the answer after text
+        # already shown, not even when a retry or a later (auto-continued,
+        # possibly web) epoch replaced it: that is reconciled from the saved
+        # response.
+        if publishes_answer_at_terminal(ctx):
             rich_items = metadata.get("_rich_item_candidates")
             if isinstance(rich_items, list) and rich_items:
                 yield make_event(

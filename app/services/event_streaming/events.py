@@ -63,6 +63,21 @@ StreamEventType = Literal[
 ]
 
 
+#: Who may see a model attempt's text, set by the runtime once tools and policy
+#: are resolved -- never by the model. ``answer`` streams as the reply,
+#: ``draft`` only as a grounded preview, ``private`` not at all. It rides on the
+#: model run's LangChain metadata and on a canonical event's ``metadata``.
+ANSWER_VISIBILITY_KEY = "answer_visibility"
+
+#: Identifies one provider attempt. A retry, a fallback, or a later round gets a
+#: new one, which is how the projector tells "more of the same answer" from "a
+#: replacement for it". Text missing either key is withheld.
+ANSWER_ATTEMPT_KEY = "answer_attempt_id"
+
+AnswerVisibility = Literal["answer", "draft", "private"]
+ANSWER_VISIBILITIES: frozenset[str] = frozenset({"answer", "draft", "private"})
+
+
 class SubagentRef(BaseModel):
     id: str
     name: str

@@ -8,14 +8,13 @@ This module provides:
 """
 
 import logging
-from typing import Any
 
 from google import genai
 from google.genai import types
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from ..core.config import settings
-from .gemini_content import ReasoningNormalizedChatGoogleGenerativeAI
+from .gemini_content import GeminiChatModel
 from .reasoning_controls import gemini_reasoning_kwargs
 
 logger = logging.getLogger(__name__)
@@ -108,23 +107,6 @@ def create_gemini_client(api_key_override: str | None = None) -> genai.Client:
     )
 
 
-def _build_thinking_config(model_name: str) -> types.ThinkingConfig | None:
-    if not settings.enable_thinking:
-        return None
-
-    thinking_kwargs: dict[str, Any] = {"include_thoughts": settings.include_thoughts_in_response}
-
-    if "2.5" in model_name or "flash-latest" in model_name.lower():
-        thinking_budget = settings.thinking_budget
-        if thinking_budget == -1:
-            thinking_budget = 8192
-        thinking_kwargs["thinking_budget"] = thinking_budget
-    else:
-        thinking_kwargs["thinking_level"] = settings.thinking_level
-
-    return types.ThinkingConfig(**thinking_kwargs)
-
-
 def _resolve_thinking_level(agent_type: str, thinking_level_override: str | None) -> str:
     """Resolve the Gemini 3 ``thinking_level`` for an agent call.
 
@@ -139,60 +121,6 @@ def _resolve_thinking_level(agent_type: str, thinking_level_override: str | None
     if per_agent:
         return per_agent
     return settings.thinking_level
-
-
-def build_gemini_generate_config(
-    model_name: str,
-    include_thinking: bool = True,
-    enable_code_execution: bool | None = None,
-    **extra_config: Any,
-) -> types.GenerateContentConfig | None:
-    """
-    Build a shared Gemini GenerateContentConfig used by direct SDK calls.
-
-    Includes:
-    - Thinking configuration (if enabled)
-    - Gemini code execution tool for Agentic Vision (if enabled)
-    - Optional extra config fields
-    """
-    config_kwargs: dict[str, Any] = {}
-
-    if include_thinking:
-        thinking_config = _build_thinking_config(model_name)
-        if thinking_config is not None:
-            config_kwargs["thinking_config"] = thinking_config
-
-    use_code_execution = (
-        settings.enable_gemini_code_execution
-        if enable_code_execution is None
-        else bool(enable_code_execution)
-    )
-    if use_code_execution:
-        existing_tools = extra_config.pop("tools", None) or []
-        code_execution_tool = types.Tool(code_execution=types.ToolCodeExecution())
-        config_kwargs["tools"] = [*existing_tools, code_execution_tool]
-
-    for key, value in extra_config.items():
-        if value is not None:
-            config_kwargs[key] = value
-
-    # This product runs its own tool loop: authorization, approval, mutation
-    # receipts, artifacts, and the execution budget all live there. Automatic
-    # function calling defaults to *enabled* in google-genai, and it executes
-    # any Python callable in `tools` itself -- which would bypass every one of
-    # those. It also prints a notice on every direct `generate_content` call
-    # while enabled.
-    #
-    # This sits above the empty-config check on purpose. Returning `None` for a
-    # config that had nothing else to say handed the SDK its own defaults, and
-    # the calls that reach that branch -- no thinking, no code execution, no
-    # extras -- are exactly the tool-free ones the notice fires on. The refusal
-    # has to be the one thing a config always carries.
-    config_kwargs.setdefault(
-        "automatic_function_calling",
-        types.AutomaticFunctionCallingConfig(disable=True),
-    )
-    return types.GenerateContentConfig(**config_kwargs)
 
 
 def create_langchain_model(
@@ -259,4 +187,4 @@ def create_langchain_model(
             model_kwargs["thinking_level"] = _resolve_thinking_level(
                 agent_type, thinking_level_override
             )
-    return ReasoningNormalizedChatGoogleGenerativeAI(**model_kwargs)
+    return GeminiChatModel(**model_kwargs)

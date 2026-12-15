@@ -7,15 +7,15 @@ carries request-scoped services in checkpointed state.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
 from typing import Any
 
+from app.ai.tool_context import rich_response_capable_from_context
 from app.ai.utils import coerce_response_text
 from app.ai.workflow.inventory import RoutingInventory, build_routing_inventory
 from app.ai.workflow.routing import RoutingContextRequest
-
-logger = logging.getLogger(__name__)
+from app.ai.workflow.state import REPLY_ONLY, is_reply_only
+from app.core.config import settings
 
 __all__ = ["WorkflowRuntimeContext", "build_runtime_inventory"]
 
@@ -94,6 +94,12 @@ class WorkflowRuntimeContext:
                 active_canvas=active_canvas,
                 planning=planning,
                 attachment_count=len(attachments) if isinstance(attachments, list) else 0,
+                response_mode=REPLY_ONLY if is_reply_only(state) else "auto",
+                inline_answer_visuals=bool(
+                    settings.inline_rich_response_enabled
+                    and rich_response_capable_from_context(context_data)
+                    and context_data.get("answer_visuals_v1")
+                ),
                 locale=self.locale,
                 runtime_time=self.runtime_time,
             )

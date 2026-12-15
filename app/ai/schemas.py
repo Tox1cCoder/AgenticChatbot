@@ -1,12 +1,11 @@
 from enum import Enum
-from typing import Annotated, Any, NotRequired, TypedDict, cast
+from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast
 
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field
 
 from app.models.enums import PlanLifecycle
-from app.schemas.workflow import ResponseMode
 
 
 class AgentType(str, Enum):
@@ -128,7 +127,6 @@ class WorkflowExecutionRequest(BaseModel):
     attachments: list[Any] | None = None
     model_request: dict[str, Any] | None = None
     project_scoped: bool = False
-    response_mode: ResponseMode = "auto"
     planning: WorkflowPlanningContext = Field(default_factory=WorkflowPlanningContext)
     # Resolved per-conversation custom agents keyed by runtime id
     # ("custom_agent:<uuid>"). Empty preserves all existing behavior.
@@ -144,6 +142,8 @@ class WorkflowExecutionRequest(BaseModel):
     # boundary supplies both; direct runtime callers must pass them explicitly.
     request_id: str | None = None
     turn_id: str | None = None
+    # Mirrors the service schema's ``ResponseMode``; omitted means Automatic.
+    response_mode: Literal["auto", "answer_only"] = "auto"
 
 
 class ContinuationSignal(TypedDict, total=False):
@@ -244,6 +244,7 @@ class GraphState(TypedDict):
     user_message_id: NotRequired[str | None]
     assistant_message_id: NotRequired[str | None]
     carried_web_sources: NotRequired[list[dict[str, Any]] | None]
+    response_mode: NotRequired[Literal["auto", "answer_only"]]
 
 
 class GraphStateView:

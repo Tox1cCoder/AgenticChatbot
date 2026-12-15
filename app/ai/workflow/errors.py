@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "ALLOWED_ERROR_DETAIL_KEYS",
     "RETRIABLE_BY_DEFAULT",
+    "WORKFLOW_FAILURE_HTTP_STATUS",
     "sanitize_error_details",
     "workflow_error",
     "workflow_error_from_exception",
@@ -41,13 +42,26 @@ RETRIABLE_BY_DEFAULT: dict[WorkflowErrorCode, bool] = {
     "routing_provider_unavailable": True,
     "routing_invalid_output": True,
     "routing_target_unavailable": True,
-    "response_mode_conflict": False,
     "agent_execution_limit": False,
     "tool_execution_failed": False,
     "response_validation_failed": False,
     "finalization_failed": False,
     "response_persistence_failed": True,
     "conversation_turn_conflict": True,
+    # The same request asks for an answer the server will not give without
+    # tools; only switching the turn to Automatic helps.
+    "response_mode_conflict": False,
+    "web_evidence_unavailable": True,
+}
+
+# These workflow failures terminate the request without an assistant message.
+WORKFLOW_FAILURE_HTTP_STATUS: dict[WorkflowErrorCode, int] = {
+    "routing_timeout": 504,
+    "routing_provider_unavailable": 503,
+    "routing_invalid_output": 502,
+    "routing_target_unavailable": 503,
+    "response_mode_conflict": 409,
+    "web_evidence_unavailable": 503,
 }
 
 # Bounded diagnostics that are safe to return to a caller. Anything else —
