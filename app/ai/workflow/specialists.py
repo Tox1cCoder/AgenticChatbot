@@ -20,6 +20,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
+from uuid import UUID
 
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
@@ -612,11 +613,15 @@ class SpecialistFactory:
             get_routing_metrics_recorder().agent_execution_limit(
                 agent_id=task.agent_id, limit_kind=type(exc).__name__
             )
-            return _partial_worker(task, tool_execution)
+            return await self._with_effect_state(
+                _partial_worker(task, tool_execution), request, tool_execution
+            )
         except TimeoutError:
             if web_research_session is not None:
                 await web_research_session.abort()
-            return _failed_worker(task, "worker_timeout")
+            return await self._with_effect_state(
+                _failed_worker(task, "worker_timeout"), request, tool_execution
+            )
         except UnavailableSpecialist:
             if web_research_session is not None:
                 await web_research_session.abort()
@@ -625,7 +630,9 @@ class SpecialistFactory:
             if web_research_session is not None:
                 await web_research_session.abort()
             logger.warning("Worker %s failed for task %s: %s", request.agent_id, task.task_id, exc)
-            return _failed_worker(task, "tool_execution_failed")
+            return await self._with_effect_state(
+                _failed_worker(task, "tool_execution_failed"), request, tool_execution
+            )
 
         produced = self._produced_messages(request, result)
         grounded_images = tuple(
@@ -644,16 +651,68 @@ class SpecialistFactory:
                 source.model_dump(mode="json")
                 for source in web_research_session.published_sources(resolution.source_ids)
             )
-        return WorkerResult(
-            dispatch_id=task.dispatch_id,
-            task_id=task.task_id,
-            position=task.position,
-            agent_id=request.agent_id,
-            status="completed",
-            content=_final_text(produced) or ("Here is your image." if grounded_images else ""),
-            artifacts=tuple(tool_execution.artifacts),
-            evidence=grounded_sources,
-            images=grounded_images,
+        # Through the receipts as well: a run resumed after an approval pause
+        # has a fresh middleware that never saw an earlier call lose its
+        # response, so its own flag cannot be the only witness.
+        return await self._with_effect_state(
+            WorkerResult(
+                dispatch_id=task.dispatch_id,
+                task_id=task.task_id,
+                position=task.position,
+                agent_id=request.agent_id,
+                status="completed",
+                content=_final_text(produced) or ("Here is your image." if grounded_images else ""),
+                artifacts=tuple(tool_execution.artifacts),
+                evidence=grounded_sources,
+                images=grounded_images,
+            ),
+            request,
+            tool_execution,
+        )
+
+    async def _with_effect_state(
+        self,
+        result: WorkerResult,
+        request: SpecialistRequest,
+        tool_execution: ToolExecutionMiddleware | None,
+    ) -> WorkerResult:
+        """Mark a worker with any effect it left undecided.
+
+        The middleware knows about the calls it saw finish in this run. A
+        worker that timed out mid-call, or a run resumed after an approval
+        pause, never saw those calls finish, so the receipt store, which
+        recorded each reservation before the call was sent, is the authority.
+        """
+        unknown = bool(getattr(tool_execution, "mutation_outcome_unknown", False))
+        if not unknown:
+            unknown = await self._receipts_left_undecided(request)
+        if not unknown:
+            return result
+        return result.model_copy(update={"mutation_outcome_unknown": True})
+
+    async def _receipts_left_undecided(self, request: SpecialistRequest) -> bool:
+        """Whether this worker's own receipts hold an undecided mutation.
+
+        Keyed exactly as ``_build`` keys the worker's receipts. Without a
+        receipt store or a complete owner there were no receipts to leave.
+        """
+        check = getattr(self._receipt_service, "task_has_unresolved_mutation", None)
+        thread_id = _extra_str(request, "thread_id")
+        if check is None or not thread_id:
+            return False
+        try:
+            user_id = UUID(str(request.user_id))
+            conversation_id = UUID(str(request.conversation_id))
+        except ValueError:
+            return False
+        return bool(
+            await check(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                thread_id=thread_id,
+                dispatch_id=_extra_str(request, "dispatch_id") or TOP_LEVEL_DISPATCH_ID,
+                task_id=_extra_str(request, "task_id") or request.agent_id,
+            )
         )
 
     # -- construction ----------------------------------------------------

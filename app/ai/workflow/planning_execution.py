@@ -574,6 +574,21 @@ def _emit(writer: Callable[[dict[str, Any]], None] | None, event: dict[str, Any]
         logger.debug("Dropped planning worker event: %s", exc)
 
 
+#: Why Planning stopped gathering, when it was not the budget.
+MUTATION_OUTCOME_UNKNOWN_REASON = "mutation_outcome_unknown"
+#: The server's own answer when the forced model call returns no text.
+MUTATION_UNCONFIRMED_TEXT = (
+    "One of the delegated tasks made a change whose result could not be "
+    "confirmed, so I stopped before doing anything that could repeat it. "
+    "Please check whether that change took effect before asking me to retry it."
+)
+
+
+def any_mutation_outcome_unknown(results: Sequence[WorkerResult]) -> bool:
+    """Whether any worker in this turn left a side effect nobody can decide."""
+    return any(getattr(result, "mutation_outcome_unknown", False) for result in results)
+
+
 def render_worker_results(
     objective: str, results: Sequence[WorkerResult], limits: PlanningLimits
 ) -> str:
@@ -584,9 +599,12 @@ def render_worker_results(
     """
     blocks = [f"Objective: {objective[: limits.objective_max_chars]}"]
     for result in results:
+        # Server-owned and outside the worker's own text, so a worker cannot
+        # claim or deny it.
+        effect = " side_effect=unknown" if result.mutation_outcome_unknown else ""
         blocks.append(
             f"{_UNTRUSTED_OPEN} task={result.task_id} agent={result.agent_id} "
-            f"status={result.status}\n"
+            f"status={result.status}{effect}\n"
             f"{strip_inline_rich_markers(result.content)[: limits.parent_context_max_chars]}\n"
             f"{_UNTRUSTED_CLOSE}"
         )
@@ -642,6 +660,10 @@ def build_planning_outcome(*, content: str, results: Sequence[WorkerResult]) -> 
     if rich_items:
         metadata["_rich_item_candidates"] = list(rich_items)
         metadata["_inline_rich_response_v1"] = True
+    if any_mutation_outcome_unknown(results):
+        # The key ``continuation_pause`` reads for a specialist outcome, so a
+        # Planning turn is refused automatic and offered Continue alike.
+        metadata["mutation_outcome_unknown"] = True
 
     return ResponseOutcome(
         agent_id=PLANNING_AGENT_ID,
@@ -806,9 +828,20 @@ class PlanningNodeFactory:
         accountant.note_model_call(planning=True)
         if _out_of_steps(state) and accountant.state.exhausted_by != "hard_limit":
             accountant.note_hard_limit()
-        forced = accountant.state.forced_synthesis
+        # A worker's undecidable side effect ends gathering for the turn, not
+        # just the epoch: another dispatch would mint new tool-call ids, so no
+        # receipt could recognise it repeating that effect. Read from the
+        # checkpointed results, so a resumed turn takes the same branch.
+        unconfirmed = any_mutation_outcome_unknown(state.get("worker_results") or ())
+        forced = accountant.state.forced_synthesis or unconfirmed
+        # The reason travels with the forced call so the model is told the
+        # truth: an unconfirmed change is not a spent budget, and the answer
+        # has to name it rather than apologise for running out.
+        reason = MUTATION_OUTCOME_UNKNOWN_REASON if unconfirmed else None
 
-        response = await self._call_model(_forced_synthesis_state(state) if forced else state)
+        response = await self._call_model(
+            _forced_synthesis_state(state, reason=reason) if forced else state
+        )
         content = str(getattr(getattr(response, "message", None), "content", "") or "")
         tool_calls = [
             dict(call)
@@ -817,7 +850,7 @@ class PlanningNodeFactory:
         budget = accountant.state.model_dump(mode="json")
 
         command = (
-            _reserved_answer(content, tool_calls, budget)
+            _reserved_answer(content, tool_calls, budget, reason=reason)
             if forced
             else await self._decide(state, content, tool_calls, response)
         )
@@ -1284,7 +1317,9 @@ def _out_of_steps(state: Mapping[str, Any]) -> bool:
     return remaining < PLANNING_ROUND_TRIP_STEPS + PLANNING_ANSWER_STEPS
 
 
-def _forced_synthesis_state(state: Mapping[str, Any]) -> dict[str, Any]:
+def _forced_synthesis_state(
+    state: Mapping[str, Any], *, reason: str | None = None
+) -> dict[str, Any]:
     """The state the reserved answer call is made from.
 
     ``force_final_response`` is the context flag the model collaborator already
@@ -1294,11 +1329,17 @@ def _forced_synthesis_state(state: Mapping[str, Any]) -> dict[str, Any]:
     """
     context = dict(state.get("context") or {})
     context["force_final_response"] = True
-    context["tool_budget"] = {"scope": "planning"}
+    context["tool_budget"] = {"scope": "planning", **({"reason": reason} if reason else {})}
     return {**dict(state), "context": context}
 
 
-def _reserved_answer(content: str, tool_calls: Sequence[Any], budget: dict[str, Any]) -> Command:
+def _reserved_answer(
+    content: str,
+    tool_calls: Sequence[Any],
+    budget: dict[str, Any],
+    *,
+    reason: str | None = None,
+) -> Command:
     """Package the reserved answer call, whatever the model returned.
 
     A tool call here is dropped, not answered: it is left off the recorded
@@ -1311,7 +1352,12 @@ def _reserved_answer(content: str, tool_calls: Sequence[Any], budget: dict[str, 
             "Planning's reserved answer call returned %d tool call(s); dropping them",
             len(tool_calls),
         )
-    text = content if content.strip() else HARD_LIMIT_PARTIAL_TEXT
+    fallback = (
+        MUTATION_UNCONFIRMED_TEXT
+        if reason == MUTATION_OUTCOME_UNKNOWN_REASON
+        else HARD_LIMIT_PARTIAL_TEXT
+    )
+    text = content if content.strip() else fallback
     return Command(
         update={
             "messages": [AIMessage(content=text)],

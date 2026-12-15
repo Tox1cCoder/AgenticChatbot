@@ -177,6 +177,39 @@ class ToolExecutionReceiptService:
 
         return await self._invoke_and_record(scope, invoke, key)
 
+    async def task_has_unresolved_mutation(
+        self,
+        *,
+        user_id: UUID,
+        conversation_id: UUID,
+        thread_id: str,
+        dispatch_id: str,
+        task_id: str,
+    ) -> bool:
+        """Whether a task that stopped before reporting left an undecided effect.
+
+        Fails closed: when the store cannot answer, the effect is treated as
+        undecided, because the cost of a wrong "decided" is a repeated
+        side effect and the cost of a wrong "undecided" is a stopped turn.
+        """
+        try:
+            return bool(
+                await self.repository.ahas_unresolved_task(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    thread_id=thread_id,
+                    dispatch_id=dispatch_id,
+                    task_id=task_id,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed, see docstring
+            logger.warning(
+                "Could not read receipts for task %s; treating its effects as undecided: %s",
+                task_id,
+                type(exc).__name__,
+            )
+            return True
+
     def _replay(
         self, record: ReceiptRecord, scope: MutationExecutionScope, key: str
     ) -> NormalizedToolResult | None:

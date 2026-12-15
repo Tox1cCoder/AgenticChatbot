@@ -133,6 +133,45 @@ def carry_messages(produced: list[Any] | tuple[Any, ...]) -> list[BaseMessage]:
     return carried
 
 
+#: Carried rounds kept verbatim. Older ones keep their pairing and the head of
+#: their result, so a turn of many epochs neither loses a round nor grows its
+#: checkpoint by every result's full text.
+MAX_CARRIED_FULL_ROUNDS = 24
+
+
+def merge_carried_messages(
+    previous: list[Any] | tuple[Any, ...] | None,
+    produced: list[BaseMessage] | tuple[BaseMessage, ...],
+) -> list[BaseMessage]:
+    """Earlier epochs' carried rounds followed by this epoch's new ones.
+
+    ``previous`` is read through :func:`carry_messages`, so a carry written by
+    an older checkpoint -- a plain list of pairs -- is accepted as it is. A
+    round whose calls were already carried is not carried twice.
+    """
+    from app.ai.request_budget import completed_tool_rounds, condense_tool_rounds
+
+    merged = carry_messages(list(previous or ()))
+    seen = _requested_ids(merged)
+    accepting = False
+    # ``carry_messages`` yields whole rounds: an assistant request followed by
+    # the results answering it. A round is taken or skipped as a unit.
+    for message in carry_messages(list(produced or ())):
+        if isinstance(message, AIMessage):
+            requested = _tool_call_ids(message)
+            accepting = not (requested & seen)
+            if accepting:
+                seen |= requested
+                merged.append(message)
+        elif accepting:
+            merged.append(message)
+
+    rounds = completed_tool_rounds(merged)
+    older = rounds[: max(0, len(rounds) - MAX_CARRIED_FULL_ROUNDS)]
+    condensed, _ = condense_tool_rounds(merged, older)
+    return condensed
+
+
 def pairs_are_intact(messages: list[BaseMessage] | tuple[BaseMessage, ...]) -> bool:
     """Whether every tool call in ``messages`` has its answer, and vice versa."""
     requested: set[str] = set()
@@ -290,8 +329,14 @@ def make_continuation_pause_node(
                 "execution_epoch": epoch + 1,
                 "execution_budget": _next_epoch_budget(payload.budget, epoch + 1),
                 "execution_phase": "executing",
-                "carried_messages": carry_messages(
-                    list(getattr(getattr(outcome, "provenance", None), "private_messages", ()))
+                # Added to what earlier epochs carried, not in place of it: the
+                # specialist reports only what this epoch produced, so replacing
+                # lost epoch 1's evidence by epoch 3.
+                "carried_messages": merge_carried_messages(
+                    state.get("carried_messages"),
+                    carry_messages(
+                        list(getattr(getattr(outcome, "provenance", None), "private_messages", ()))
+                    ),
                 ),
                 "carried_web_sources": list(
                     getattr(getattr(outcome, "provenance", None), "web_sources", ())

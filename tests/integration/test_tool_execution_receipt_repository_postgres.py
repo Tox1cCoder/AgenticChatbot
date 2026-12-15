@@ -422,3 +422,63 @@ async def test_provider_idempotency_does_not_change_which_row_a_call_maps_to(
     assert execution_key(scope) == execution_key(
         scope.model_copy(update={"provider_idempotency": True})
     )
+
+
+async def _unresolved(repository, owner_id, conversation_id, task_id="w1", **overrides) -> bool:
+    payload = {
+        "user_id": owner_id,
+        "conversation_id": conversation_id,
+        "thread_id": f"routing-v2:{conversation_id}:turn-1",
+        "dispatch_id": "d1",
+        "task_id": task_id,
+    }
+    payload.update(overrides)
+    return await repository.ahas_unresolved_task(**payload)
+
+
+async def test_a_task_with_a_reserved_or_unknown_receipt_is_unresolved(seeded: Seeded) -> None:
+    """A worker that stopped mid-call left its receipt reserved; that is undecided."""
+    repository, owner_id, conversation_id, _, _, _ = seeded
+    reserved = _scope(owner_id, conversation_id, task_id="w1")
+    unknown = _scope(owner_id, conversation_id, task_id="w2")
+    await repository.areserve(scope=reserved, key=execution_key(reserved))
+    await repository.areserve(scope=unknown, key=execution_key(unknown))
+    await repository.amark_outcome_unknown(key=execution_key(unknown), scope=unknown)
+
+    assert await _unresolved(repository, owner_id, conversation_id, "w1") is True
+    assert await _unresolved(repository, owner_id, conversation_id, "w2") is True
+
+
+async def test_a_task_whose_receipts_are_settled_is_resolved(seeded: Seeded) -> None:
+    repository, owner_id, conversation_id, _, _, _ = seeded
+    completed = _scope(owner_id, conversation_id, task_id="w1")
+    failed = _scope(owner_id, conversation_id, task_id="w1")
+    for scope in (completed, failed):
+        await repository.areserve(scope=scope, key=execution_key(scope))
+    await repository.acomplete(
+        key=execution_key(completed),
+        scope=completed,
+        result={"content": "ok"},
+        provider_receipt_id=None,
+    )
+    await repository.afail(key=execution_key(failed), scope=failed, error_code="rejected")
+
+    assert await _unresolved(repository, owner_id, conversation_id, "w1") is False
+    assert await _unresolved(repository, owner_id, conversation_id, "w-none") is False
+
+
+async def test_unresolved_receipts_are_scoped_to_owner_thread_and_dispatch(
+    seeded: Seeded,
+) -> None:
+    repository, owner_id, conversation_id, other_user, other_conversation, _ = seeded
+    scope = _scope(owner_id, conversation_id, task_id="w1")
+    await repository.areserve(scope=scope, key=execution_key(scope))
+
+    assert await _unresolved(repository, other_user, other_conversation, "w1") is False
+    assert await _unresolved(repository, owner_id, conversation_id, "w1", dispatch_id="d2") is False
+    assert (
+        await _unresolved(
+            repository, owner_id, conversation_id, "w1", thread_id="routing-v2:x:turn-2"
+        )
+        is False
+    )

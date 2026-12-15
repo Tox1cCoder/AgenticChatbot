@@ -1077,7 +1077,16 @@ class MultiAgentWorkflow(
         budget = context.get("tool_budget")
         count = budget.get("count") if isinstance(budget, dict) else None
         limit = budget.get("limit") if isinstance(budget, dict) else None
-        if isinstance(count, int) and isinstance(limit, int):
+        reason = budget.get("reason") if isinstance(budget, dict) else None
+        if reason == "mutation_outcome_unknown":
+            notice = (
+                "A delegated task made a change that may or may not have taken "
+                "effect, and nobody can confirm which. Do not delegate or call "
+                "tools again: a repeat could perform it twice. Answer from the "
+                "results already present, and tell the user plainly which "
+                "change is unconfirmed so they can check it."
+            )
+        elif isinstance(count, int) and isinstance(limit, int):
             notice = (
                 f"Tool-use budget reached after {count}/{limit} tool iteration(s). "
                 "Use the tool results already present in this conversation and produce "

@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
@@ -91,10 +92,18 @@ class _ExhaustingSpecialist:
     ask a human even when the turn rolls its own epochs.
     """
 
-    def __init__(self, limits: ExecutionBudgetLimits, *, hard_limit_on: tuple[int, ...] = ()):
+    def __init__(
+        self,
+        limits: ExecutionBudgetLimits,
+        *,
+        hard_limit_on: tuple[int, ...] = (),
+        produces_evidence: bool = False,
+    ):
         self._limits = limits
         self._hard_limit_on = hard_limit_on
+        self._produces_evidence = produces_evidence
         self.runs: list[dict[str, Any]] = []
+        self.invoked_tool_calls: list[str] = []
 
     async def __call__(self, state: dict[str, Any]) -> Command:
         carried = state.get("execution_budget")
@@ -107,13 +116,31 @@ class _ExhaustingSpecialist:
         run = len(self.runs) + 1
         if run in self._hard_limit_on:
             accountant.note_hard_limit()
+        carried = list(state.get("carried_messages") or [])
         self.runs.append(
             {
                 "epoch": state.get("execution_epoch"),
                 "epochs_used": accountant.state.epochs_used,
                 "turn_tool_calls": accountant.state.turn_tool_calls,
+                "carried_results": [
+                    str(message.content) for message in carried if isinstance(message, ToolMessage)
+                ],
             }
         )
+        private_messages: tuple[Any, ...] = ()
+        if self._produces_evidence:
+            # Evidence already carried is used, never fetched again; only this
+            # run's own question costs a tool call.
+            call_id = f"lookup-{run}"
+            self.invoked_tool_calls.append(call_id)
+            private_messages = (
+                AIMessage(
+                    content="",
+                    tool_calls=[{"name": "lookup", "args": {"run": run}, "id": call_id}],
+                ),
+                ToolMessage(content=f"evidence from run {run}", tool_call_id=call_id),
+                AIMessage(content=f"partial {run}"),
+            )
         outcome = ResponseOutcome(
             agent_id="chat_agent",
             response=AgentResponse(
@@ -122,7 +149,9 @@ class _ExhaustingSpecialist:
                 message=AgentMessage(role=MessageRole.ASSISTANT, content=f"partial {run}"),
                 metadata={},
             ),
-            provenance=OutcomeProvenance(output_policy_ids=("public_content",)),
+            provenance=OutcomeProvenance(
+                output_policy_ids=("public_content",), private_messages=private_messages
+            ),
         )
         return Command(
             update={
@@ -135,11 +164,17 @@ class _ExhaustingSpecialist:
 
 
 def _turn_graph(
-    *, auto_continue: bool, total_epochs: int = 5, hard_limit_on: tuple[int, ...] = ()
+    *,
+    auto_continue: bool,
+    total_epochs: int = 5,
+    hard_limit_on: tuple[int, ...] = (),
+    produces_evidence: bool = False,
 ):
     settings = _settings(total_epochs)
     specialist = _ExhaustingSpecialist(
-        ExecutionBudgetLimits.from_settings(settings), hard_limit_on=hard_limit_on
+        ExecutionBudgetLimits.from_settings(settings),
+        hard_limit_on=hard_limit_on,
+        produces_evidence=produces_evidence,
     )
 
     async def route(state: dict[str, Any]) -> Command:
@@ -270,6 +305,65 @@ async def test_the_rolled_budget_is_a_fresh_epoch_not_an_empty_quota():
 
     assert budget["execution_epoch"] == 1
     assert budget["epochs_used"] == 2
+
+
+async def test_the_third_epoch_still_has_the_first_epochs_evidence():
+    """Each epoch's carry adds to the last one instead of replacing it."""
+    graph, specialist = _turn_graph(auto_continue=True, total_epochs=3, produces_evidence=True)
+
+    await graph.ainvoke(_turn_input(), _config())
+
+    assert [run["carried_results"] for run in specialist.runs] == [
+        [],
+        ["evidence from run 1"],
+        ["evidence from run 1", "evidence from run 2"],
+    ]
+    assert specialist.invoked_tool_calls == ["lookup-1", "lookup-2", "lookup-3"]
+
+
+def test_an_older_checkpoint_carry_merges_with_new_evidence():
+    """A carry written before merging existed is a plain list of pairs."""
+    from app.ai.workflow.continuation import merge_carried_messages, pairs_are_intact
+
+    def pair(call_id: str, text: str) -> list:
+        return [
+            AIMessage(content="", tool_calls=[{"name": "lookup", "args": {}, "id": call_id}]),
+            ToolMessage(content=text, tool_call_id=call_id),
+        ]
+
+    legacy = pair("legacy-0", "older checkpoint")
+    merged = merge_carried_messages(
+        legacy, [*pair("legacy-0", "older checkpoint"), *pair("new-1", "new")]
+    )
+
+    assert [m.content for m in merged if isinstance(m, ToolMessage)] == ["older checkpoint", "new"]
+    assert pairs_are_intact(merged)
+    assert merge_carried_messages(None, pair("a", "x")) == pair("a", "x")
+
+
+def test_a_long_carry_condenses_its_oldest_results():
+    """The checkpoint stays bounded per round without dropping a round."""
+    from app.ai.workflow.continuation import (
+        MAX_CARRIED_FULL_ROUNDS,
+        merge_carried_messages,
+        pairs_are_intact,
+    )
+
+    rounds = []
+    for index in range(MAX_CARRIED_FULL_ROUNDS + 3):
+        rounds.append(
+            AIMessage(content="", tool_calls=[{"name": "lookup", "args": {}, "id": f"c{index}"}])
+        )
+        rounds.append(ToolMessage(content=f"fact {index} " + "x" * 2_000, tool_call_id=f"c{index}"))
+
+    merged = merge_carried_messages([], rounds)
+    results = [m for m in merged if isinstance(m, ToolMessage)]
+
+    assert pairs_are_intact(merged)
+    assert len(results) == MAX_CARRIED_FULL_ROUNDS + 3
+    assert all(len(m.content) < 1_000 for m in results[:3])
+    assert all(m.content == rounds[2 * i + 1].content for i, m in enumerate(results) if i >= 3)
+    assert all(f"fact {i} " in m.content for i, m in enumerate(results))
 
 
 # ----------------------------------------------------------------------
