@@ -388,14 +388,18 @@ class AIService:
                 display_error = str(error_msg).strip() or UNKNOWN_ERROR
                 if not display_error.lower().startswith("error:"):
                     display_error = f"Error: {display_error}"
-                yield make_event(
-                    "error",
-                    sequence=_next_sequence(),
-                    data={
-                        "error": str(error_msg),
-                        "response": self._build_error_response(display_error),
-                    },
-                )
+                error_data = {
+                    "error": str(error_msg),
+                    "response": self._build_error_response(display_error),
+                }
+                # Only typed metadata passes; anything else on the workflow
+                # event could carry provider detail.
+                status_code = event.data.get("status_code")
+                error_code = event.data.get("error_code")
+                if isinstance(status_code, int) and isinstance(error_code, str):
+                    error_data["status_code"] = status_code
+                    error_data["error_code"] = error_code
+                yield make_event("error", sequence=_next_sequence(), data=error_data)
 
             elif etype == "interrupt":
                 interrupt_payload = event.data.get("interrupt")

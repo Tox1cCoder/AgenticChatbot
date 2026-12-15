@@ -48,6 +48,7 @@ data: [DONE]
 | `stream_incomplete` | Stream ended with no outcome (server dropped, or the turn was stopped). Read generation status and history. |
 | `stream_malformed` | The sidecar received a frame it could not parse. Show the error; refetch history. |
 | `stream_event_too_large` | One event exceeded 8 MiB and was not sent (`statusCode` 413). Show the error; refetch history. |
+| `provider_stream_interrupted` | The model provider failed after answer text had started (`statusCode` 503). The server does not restart the answer, because that would repeat text you already showed. Keep the partial text visible until history refetches, show the error, and offer Retry, which sends the question again as a new turn. The persisted message is the error, not the partial text. |
 | `response_mode_conflict` | Reply only was unavailable for this turn (`statusCode` 409). Let the user resend in Automatic. |
 | other | Domain error (for example the HITL codes in the main contract). |
 
@@ -71,6 +72,22 @@ the original turn's mode.
 
 Handle `data-answer-reconcile` in both modes. If the saved answer differs from text already sent,
 replace the visible answer with `data.content`. On failure, an empty `content` clears the draft.
+
+Before any answer text, the server retries transient provider failures and may switch to a
+configured fallback provider. A failure that ends the turn before text arrives uses the generic
+failure codes.
+
+Each scheduled retry is announced with a transient part, so a wait does not look like a hang:
+
+```text
+data: {"type":"data-provider-retry","data":{"attempt":2,"maxAttempts":3,"delaySeconds":1.5},"transient":true}
+```
+
+`attempt` is the attempt about to start, `maxAttempts` counts the first attempt, and
+`delaySeconds` is the wait before it. Show it as a status line ("Retrying in 1.5s, attempt 2 of
+3") and replace it with the next one; it is never answer text. A fallback provider's retries
+count from 1 again. The internal SSE stream carries the same notice as
+`{"type":"provider_retry","attempt","max_attempts","delay_seconds"}`.
 
 ## 3. Progressive web answers (optional)
 

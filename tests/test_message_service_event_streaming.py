@@ -187,6 +187,115 @@ async def test_a_failed_turn_does_not_send_the_exception_text_to_the_client():
     assert all(secret not in str(kwargs) for kwargs in created)
 
 
+_INTERRUPTED = {
+    "error": "The provider connection was interrupted. Retry the answer.",
+    "status_code": 503,
+    "error_code": "provider_stream_interrupted",
+}
+
+
+@pytest.mark.asyncio
+async def test_ai_service_keeps_only_allowlisted_error_metadata():
+    from app.services.ai_service import AIService
+
+    service = object.__new__(AIService)
+
+    async def _stream():
+        yield make_event("error", sequence=0, data={**_INTERRUPTED, "provider_url": "secret"})
+
+    events = [event async for event in service._map_workflow_stream(_stream())]
+    error = next(event for event in events if event.type == "error")
+
+    assert error.data["status_code"] == 503
+    assert error.data["error_code"] == "provider_stream_interrupted"
+    assert "provider_url" not in error.data
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_answer_settles_the_turn_as_failed():
+    conversation_id = uuid4()
+    user_id = uuid4()
+    created: list[dict] = []
+    failed: list[str] = []
+
+    service = MessageService.__new__(MessageService)
+
+    def _create(entity):
+        return _message_row(
+            conversation_id=conversation_id,
+            sender=MessageRole.user.value,
+            content=entity["content"],
+        )
+
+    def _get_by_id(_conversation_id):
+        return SimpleNamespace(title="Existing chat")
+
+    def _bot_message(**kwargs):
+        created.append(kwargs)
+        return SimpleNamespace(model_dump=lambda **_kwargs: dict(kwargs))
+
+    async def _mark_failed(_generation, *, user_id, terminal_reason="x"):
+        failed.append(terminal_reason)
+
+    service.repository = SimpleNamespace(create=_create, acreate=async_double(_create))
+    service.conversation_validation_utils = SimpleNamespace(
+        validate_conversation_access=lambda *_args: None,
+        avalidate_conversation_access=async_double(lambda *_args: None),
+        conversation_repository=SimpleNamespace(
+            get_by_id=_get_by_id, aget_by_id=async_double(_get_by_id)
+        ),
+    )
+    workflow_request = WorkflowExecutionRequest(
+        message="hello",
+        conversation_id=str(conversation_id),
+        user_id=str(user_id),
+        planning=WorkflowPlanningContext(),
+    )
+    service._build_user_message_workflow_request = AsyncMock(
+        return_value=(user_id, None, workflow_request)
+    )
+
+    async def source(_request):
+        yield make_event("message_delta", sequence=1, data={"text": "Hel"})
+        yield make_event(
+            "error",
+            sequence=2,
+            data={
+                **_INTERRUPTED,
+                "response": WorkflowResponse(
+                    message=WorkflowResponseMessage(content="Error: interrupted"), metadata={}
+                ),
+            },
+        )
+
+    service.ai_service = SimpleNamespace(
+        invalidate_history_cache=lambda *_args: None,
+        execute_request_stream=source,
+    )
+    service._create_bot_response_message = _bot_message
+    service._acreate_bot_response_message = async_double(_bot_message)
+    service._persist_completed_workflow_response = AsyncMock()
+    service._amark_generation_failed = _mark_failed
+
+    events = [
+        event
+        async for event in service.create_message_stream(
+            MessageCreate(conversation_id=conversation_id, content="hello"),
+            user_id,
+        )
+    ]
+
+    assert [event.data["text"] for event in events if event.type == "message_delta"] == ["Hel"]
+    assert events[-1].type == "error"
+    assert events[-1].data["error"] == _INTERRUPTED["error"]
+    assert events[-1].data["status_code"] == 503
+    assert events[-1].data["error_code"] == "provider_stream_interrupted"
+    assert not any(event.type == "complete" for event in events)
+    service._persist_completed_workflow_response.assert_not_awaited()
+    assert failed == ["stream_exception"]
+    assert created[-1]["metadata"] == {"error": _INTERRUPTED["error"]}
+
+
 @pytest.mark.asyncio
 async def test_resume_stream_accepts_v3_events_and_persists_once():
     conversation_id = uuid4()
@@ -325,6 +434,37 @@ async def test_claimed_resume_stream_error_marks_interrupt_failed_before_termina
         ("failed", interrupt_id, "stream_error"),
         ("event", "error"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_resumed_answer_keeps_its_status_and_code():
+    lifecycle_events = []
+
+    async def source(**_kwargs):
+        yield make_event("message_delta", sequence=1, data={"text": "Hel"})
+        yield make_event("error", sequence=2, data=dict(_INTERRUPTED))
+
+    service, conversation_id, user_id, interrupt_id = _claimed_resume_service(
+        source=source,
+        lifecycle_events=lifecycle_events,
+    )
+
+    events = [
+        event
+        async for event in service.resume_message_creation_stream(
+            thread_id=str(conversation_id),
+            conversation_id=conversation_id,
+            user_id=user_id,
+            decisions=[],
+            interrupt_id=interrupt_id,
+        )
+    ]
+
+    assert events[-1].type == "error"
+    assert events[-1].data["error"] == _INTERRUPTED["error"]
+    assert events[-1].data["status_code"] == 503
+    assert events[-1].data["error_code"] == "provider_stream_interrupted"
+    assert ("failed", interrupt_id, "stream_error") in lifecycle_events
 
 
 @pytest.mark.asyncio

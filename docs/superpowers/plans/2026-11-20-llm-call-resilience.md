@@ -14,6 +14,10 @@ Use one shared retry loop from `RoutingService.route()`, `RuntimeModelMiddleware
 
 Python 3.11+, Pydantic, LangChain, LangGraph, HTTPX, the OpenAI and Gemini adapters, and pytest. The review reproduced behavior in the local Python 3.13 environment with LangChain Core 1.6.3, OpenAI 2.54.0, and Google Gen AI 2.23.0. The project’s dependency declarations govern supported installs.
 
+## Follow-up (2026-12-15)
+
+The example environment now matches the shared retry policy and router defaults on this branch. The settings contract, provider resilience, and routing deadline suites passed all 81 selected tests. Integration with the active branch remains open.
+
 ## Status (2026-11-27)
 
 Branch `feat/llm-call-resilience` in `.worktrees/llm-call-resilience`, base `80d9bc9b`. Not merged or pushed.

@@ -1414,6 +1414,48 @@ def test_invoke_agentic_rag_model_retries_a_context_overflow_once(
     assert len(fake_metrics.stage_calls) == 1
 
 
+def test_the_compacted_rag_attempt_gets_its_own_transient_retries(monkeypatch):
+    """The first overflow must not mark the compacted attempt's 503 as an overflow."""
+    import httpx
+    import openai
+
+    from app.ai import provider_resilience
+
+    async def _skip(_delay):
+        return None
+
+    monkeypatch.setattr(provider_resilience, "_sleep", _skip)
+    monkeypatch.setattr(rag_agent_module.settings, "context_overflow_retry_enabled", True)
+    response_503 = httpx.Response(503, request=httpx.Request("POST", "https://x.test"))
+    outcomes = [
+        RuntimeError("maximum context length exceeded"),
+        openai.InternalServerError("overloaded", response=response_503, body=None),
+        SimpleNamespace(content="answered after the retry", tool_calls=None),
+    ]
+
+    class _ScriptedLLM:
+        __name__ = "fakellm"
+        calls = 0
+
+        async def ainvoke(self, messages, config=None):
+            outcome = outcomes[type(self).calls]
+            type(self).calls += 1
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+    agent = _build_agentic_invocation_agent()
+    agent.recorder = None
+    agent._create_langchain_model_from_runtime = lambda *_args, **_kwargs: (_ScriptedLLM(), False)
+
+    response = _run_agentic_invocation(
+        agent, _FakeGenerationMetrics(), _agentic_runtime("gemini", "primary")
+    )
+
+    assert response.message.content == "answered after the retry"
+    assert _ScriptedLLM.calls == 3
+
+
 def test_invoke_agentic_rag_model_budget_reserves_the_tool_result_envelopes():
     """The reported budget already counts the assistant/tool wrapper messages the
     tool results will travel in, so evidence packing cannot overrun it."""

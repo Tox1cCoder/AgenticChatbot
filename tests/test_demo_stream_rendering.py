@@ -406,3 +406,32 @@ def test_group_segment_renders_group_html():
     rich_segments = [s for s in view.segments if s.kind == "rich"]
     assert len(rich_segments) == 1
     assert rich_segments[0].item["type"] == "image_group"
+
+
+def test_a_provider_retry_reads_as_a_status_with_delay_and_attempt(monkeypatch):
+    demo, _ = _import_demo_with_ui_stubs(monkeypatch)
+
+    label = demo._provider_retry_status_label(
+        {"type": "provider_retry", "attempt": 2, "max_attempts": 3, "delay_seconds": 1.5}
+    )
+
+    assert label == "Model provider busy. Retrying in 1.5s (attempt 2 of 3)..."
+
+
+def test_a_continued_epoch_shows_a_provider_retry_in_its_status(monkeypatch):
+    demo, _ = _import_demo_with_ui_stubs(monkeypatch)
+    updates: list[dict] = []
+    status = SimpleNamespace(update=lambda **kwargs: updates.append(kwargs))
+
+    demo.consume_continue_stream(
+        iter(
+            [
+                {"type": "provider_retry", "attempt": 2, "max_attempts": 3, "delay_seconds": 2},
+                {"type": "token", "content": "more"},
+            ]
+        ),
+        status=status,
+    )
+
+    assert updates[0]["label"] == "Model provider busy. Retrying in 2s (attempt 2 of 3)..."
+    assert updates[0]["state"] == "running"

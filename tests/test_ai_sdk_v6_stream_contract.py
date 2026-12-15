@@ -1243,3 +1243,58 @@ async def test_an_approval_pause_reconciles_to_its_saved_message():
 
     assert _reconciles(payloads) == ["Waiting for approval."]
     assert state.outcome == "interrupt"
+
+
+@pytest.mark.asyncio
+async def test_interrupted_answer_keeps_partial_text_and_finishes_with_error():
+    async def source():
+        yield make_event("message_delta", sequence=1, data={"text": "Hel"})
+        yield make_event(
+            "error",
+            sequence=2,
+            data={
+                "error": "The provider connection was interrupted. Retry the answer.",
+                "status_code": 503,
+                "error_code": "provider_stream_interrupted",
+            },
+        )
+
+    payloads = await _collect_payloads(source)
+    wire = [p for p in payloads if p != "[DONE]"]
+    order = [p["type"] for p in wire]
+
+    assert [p["delta"] for p in wire if p["type"] == "text-delta"] == ["Hel"]
+    assert _stream_errors(payloads) == [
+        {
+            "type": "data-stream-error",
+            "data": {"statusCode": 503, "errorCode": "provider_stream_interrupted"},
+            "transient": True,
+        }
+    ]
+    assert _errors(payloads) == [
+        {"type": "error", "errorText": "The provider connection was interrupted. Retry the answer."}
+    ]
+    assert order.index("text-delta") < order.index("data-stream-error") < order.index("error")
+    assert _finish(payloads) == {"type": "finish", "finishReason": "error"}
+
+
+@pytest.mark.asyncio
+async def test_provider_retry_is_a_transient_data_part():
+    async def source():
+        yield make_event(
+            "provider_retry",
+            sequence=1,
+            data={"attempt": 2, "max_attempts": 3, "delay_seconds": 1.5},
+        )
+        yield make_event("message_delta", sequence=2, data={"text": "Hello"})
+
+    payloads = await _collect_payloads(source)
+    retries = [p for p in payloads if p != "[DONE]" and p["type"] == "data-provider-retry"]
+
+    assert retries == [
+        {
+            "type": "data-provider-retry",
+            "data": {"attempt": 2, "maxAttempts": 3, "delaySeconds": 1.5},
+            "transient": True,
+        }
+    ]

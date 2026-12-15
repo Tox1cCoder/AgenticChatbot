@@ -359,6 +359,12 @@ class GraphPublicStreamProjector:
             yield make_event("image_preview", sequence=0, data=dict(data))
             return
 
+        if etype == "provider_retry":
+            # A status notice, already allowlisted by the translator. It is
+            # published whatever the token suppression, because it is not text.
+            yield make_event("provider_retry", sequence=0, data=dict(data))
+            return
+
         if etype in (
             "subagent_start",
             "subagent_end",

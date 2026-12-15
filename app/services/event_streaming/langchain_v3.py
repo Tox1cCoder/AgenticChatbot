@@ -224,7 +224,34 @@ class V3ProtocolTranslator:
                     namespace=namespace,
                     data={"operation": "replace", "text": draft},
                 )
+        elif event_type == "provider_retry":
+            yield from self._translate_provider_retry(data, namespace)
         # Any other producer on this shared channel is not ours to publish.
+
+    def _translate_provider_retry(
+        self, data: dict, namespace: list[str]
+    ) -> Iterable[V3StreamEvent]:
+        """Publish a scheduled-retry notice: counts and delay only, typed or dropped."""
+        attempt = data.get("attempt")
+        max_attempts = data.get("max_attempts")
+        delay_seconds = data.get("delay_seconds")
+        counts_ok = all(
+            isinstance(value, int) and not isinstance(value, bool)
+            for value in (attempt, max_attempts)
+        )
+        delay_ok = isinstance(delay_seconds, (int, float)) and not isinstance(delay_seconds, bool)
+        if not (counts_ok and delay_ok):
+            return
+        yield make_event(
+            "provider_retry",
+            sequence=self._next(),
+            namespace=namespace,
+            data={
+                "attempt": attempt,
+                "max_attempts": max_attempts,
+                "delay_seconds": float(delay_seconds),
+            },
+        )
 
     def _translate_image_preview(self, data: dict, namespace: list[str]) -> Iterable[V3StreamEvent]:
         """Republish an early image preview emitted from inside the graph.

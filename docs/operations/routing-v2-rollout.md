@@ -18,7 +18,7 @@ acceptance gate has not been run**. See [Known gaps](#known-gaps).
 | Before | After |
 |---|---|
 | `selected_agent` carried routing, stickiness, preselection, and handoff state | `routing_decision` (immutable), `active_agent_id`, and append-only `agent_history` |
-| Router called Gemini directly, defaulted to `chat_agent` on any failure | `RoutingService` resolves the configured provider strictly and returns a typed error |
+| Router called Gemini directly, defaulted to `chat_agent` on any failure | `RoutingService` resolves the configured provider strictly and returns a typed error. The route node then sends the turn to `chat_agent` only when Chat is routable (present, enabled, attached), records the transition as `router_degraded`, keeps an explicit web request, and logs the original error code. Without an eligible Chat, or when routing is not wired, the typed error ends the turn. |
 | Canvas continuity and custom-agent stickiness bypassed routing | Both are router *context*; neither preselects |
 | One checkpoint thread per conversation | One per turn: `routing-v2:{conversation_id}:{turn_id}` |
 | Agents could reach `END` directly | Only `finalize` reaches `END` |
@@ -126,14 +126,35 @@ routing_timeout_seconds                # default 8.0, the whole turn's ceiling
 routing_attempt_timeout_seconds        # default 6.0, one attempt, under the above
 router_thinking_level                  # default low
 routing_max_attempts                   # 1 or 2
+llm_max_retries                        # default 2, shared application retry limit
 conversation_turn_lock_timeout_seconds # default 30.0
 ```
+
+`ROUTING_TIMEOUT_SECONDS`, `ROUTING_ATTEMPT_TIMEOUT_SECONDS`, and
+`ROUTING_MAX_ATTEMPTS` still override these defaults. The router makes at most
+`min(routing_max_attempts, llm_max_retries + 1)` attempts, using the shared
+retry policy in `app/ai/provider_resilience.py`. Each attempt, including
+parsing and the live target check, is capped at `routing_attempt_timeout_seconds`
+or the remaining total budget, whichever is smaller.
+
+A retry waits for the provider's `Retry-After` header when present, otherwise for
+an exponential backoff of 0.5 seconds with jitter. A retry whose wait would reach
+the total budget is not scheduled; the current failure is reported instead.
+Authentication, permission, not-found, and invalid-request errors are not
+retried. The router's budget is separate from the model client's network
+timeouts (`llm_request_timeout_seconds`, `llm_connect_timeout_seconds`).
 
 `routing_attempt_timeout_seconds` exists because one deadline covering both
 attempts meant a first attempt slower than the whole budget left the retry
 nothing: the router reported two attempts having made one provider call and
-failed `routing_timeout`. Raise `routing_timeout_seconds` if two full attempts
-should fit; at the defaults the retry gets whatever the first attempt left.
+failed `routing_timeout`. At the defaults, a first attempt that reaches its
+six-second cap leaves the retry about nine seconds.
+
+Failure codes: `routing_timeout` (the budget expired), `routing_invalid_output`
+(structured output was invalid on the last attempt), `routing_target_unavailable`
+(the chosen target is unknown, disabled, detached, or raced), and
+`routing_provider_unavailable` (the provider failed terminally or retries ran
+out).
 
 `router_thinking_level` applies when the request does not specify a reasoning
 effort. Leave it blank to use the selected model's own default.
@@ -194,7 +215,7 @@ provider or model id containing a dot cannot break a scrape.
 
 | Signal | Metric | What a spike means |
 |---|---|---|
-| Router failures | `routing.failed.*` by code | `routing_provider_unavailable` = credentials or adapter; `routing_invalid_output` = the model stopped honouring the schema; `routing_timeout` = provider latency past 8s |
+| Router failures | `routing.failed.*` by code | `routing_provider_unavailable` = credentials or adapter; `routing_invalid_output` = the model stopped honouring the schema; `routing_timeout` = the router used its whole `routing_timeout_seconds` budget (default 15 s, each attempt capped at 6 s); with an eligible Chat the turn degrades to Chat instead of failing |
 | Router latency | `latencies_ms` p95 (a list on the recorder's `export()`, not a counter) | Routing is on the pre-first-token path; regression here is felt as a slow start |
 | Schema retries | `routing.attempts.2` share | Rising = the model needs a second call routinely; the bound is 2, so the next step is failure |
 | Schema rejects | `routing.schema.invalid` vs `routing.schema.ok` | The structured-output contract is being violated outright |

@@ -163,6 +163,7 @@ def create_langchain_model(
         "model": model_name,
         "google_api_key": api_key,
         "temperature": temperature,
+        "timeout": settings.llm_request_timeout_seconds,
         # Application owns retries; disable SDK-internal retries.
         "max_retries": 0,
     }

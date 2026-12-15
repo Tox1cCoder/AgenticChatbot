@@ -280,6 +280,8 @@ async def test_grounded_draft_follows_a_completed_tool_capable_model_round():
     assert [(event.type, event.data["text"]) for event in visible] == [
         ("answer_preview", "The record says four [[source:S1]].")
     ]
+
+
 @pytest.mark.parametrize("capable", [True, False])
 async def test_a_tool_free_specialist_can_author_a_static_visual_without_web(capable):
     declaration = (

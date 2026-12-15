@@ -12,6 +12,8 @@ never interpolated into the router's ``SystemMessage``.
 
 from __future__ import annotations
 
+from app.ai.web_research.policy import enforce_web_requirement
+
 import asyncio
 import json
 import logging
@@ -24,6 +26,7 @@ from uuid import UUID
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.ai.provider_resilience import call_with_retry, is_retryable
 from app.ai.reasoning_controls import validate_reasoning_effort
 from app.ai.workflow.contracts import (
     RoutingDecision,
@@ -623,17 +626,21 @@ class RoutingTargetUnavailable(RuntimeError):
         self.agent_id = agent_id
 
 
-# Provider/transport failures that justify the single bounded retry. The retry
-# reuses the same model object, provider, model, schema, inventory, and deadline.
+# Router-specific failures that justify a retry inside the routing budget.
+# Provider and transport failures are classified by the shared policy in
+# ``app.ai.provider_resilience``. Every retry reuses the same model object,
+# provider, model, schema, inventory, and total deadline.
 RETRIABLE_ROUTING_EXCEPTIONS: tuple[type[BaseException], ...] = (
     TimeoutError,
-    ConnectionError,
-    OSError,
     ValidationError,
     RoutingTargetUnavailable,
     RoutingInvalidOutput,
     RoutingProviderError,
 )
+
+
+def _is_retryable_routing_failure(exc: BaseException) -> bool:
+    return isinstance(exc, RETRIABLE_ROUTING_EXCEPTIONS) or is_retryable(exc)
 
 
 class RoutingDecisionValidator:
@@ -684,7 +691,9 @@ class RoutingService:
     The graph makes at most one logical ``route(...)`` call per new turn. It may make at
     most ``routing_max_attempts`` attempts against the *same* resolved model,
     provider, model ID, schema, inventory, context, and total deadline. It never
-    changes provider, never parses free text, and never selects a default agent.
+    changes provider, never parses free text, and never selects a default agent;
+    a failure is a typed error. The route node, not this service, decides
+    whether that error degrades the turn to the Chat agent.
     """
 
     ROUTER_AGENT_KEY = "router"
@@ -708,11 +717,14 @@ class RoutingService:
         self._context_builder = context_builder
         self._metrics = metrics
         self._usage_recorder = usage_recorder
-        self._timeout_seconds = float(getattr(settings, "routing_timeout_seconds", 8.0))
+        self._timeout_seconds = float(getattr(settings, "routing_timeout_seconds", 15.0))
         self._attempt_timeout_seconds = float(
             getattr(settings, "routing_attempt_timeout_seconds", 0.0) or 0.0
         ) or self._timeout_seconds
         self._max_attempts = int(getattr(settings, "routing_max_attempts", 2))
+        self._max_retries = max(
+            0, min(self._max_attempts - 1, int(getattr(settings, "llm_max_retries", 2)))
+        )
 
     @property
     def context_builder(self) -> RoutingContextBuilder | None:
@@ -780,64 +792,73 @@ class RoutingService:
 
         structured = model.with_structured_output(RoutingDecision, include_raw=True)
         messages = self._build_messages(context)
-        deadline = time.monotonic() + self._timeout_seconds
-
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._timeout_seconds
         attempts = 0
-        last_failure: BaseException | None = None
-        while attempts < self._max_attempts:
+
+        async def _attempt() -> RoutingDecision:
+            nonlocal attempts
             attempts += 1
+            remaining_seconds = deadline - loop.time()
+            if remaining_seconds <= 0:
+                raise TimeoutError("routing deadline exhausted")
             try:
-                remaining_seconds = deadline - time.monotonic()
-                if remaining_seconds <= 0:
-                    raise TimeoutError("routing deadline exhausted")
-                # Each attempt gets its own, smaller deadline under the turn's.
-                # One shared deadline let a single slow attempt consume the
-                # whole budget, so the configured retry never reached the
-                # provider at all -- inert in precisely the case it exists for.
-                attempt_timeout = min(self._attempt_timeout_seconds, remaining_seconds)
-                result = await asyncio.wait_for(
-                    self._invoke_recorded(
+                # Each attempt -- provider call, parsing, live target check --
+                # gets its own cap under the turn's deadline. One shared
+                # deadline let a slow attempt leave the retry nothing to call.
+                async with asyncio.timeout(min(self._attempt_timeout_seconds, remaining_seconds)):
+                    result = await self._invoke_recorded(
                         structured,
                         messages,
                         run_config=run_config,
                         provider=provider,
                         model=model_id,
-                    ),
-                    timeout=attempt_timeout,
-                )
-                decision = self._parse(result)
-                self._validator.validate(decision, inventory)
-                await self._validator.validate_live(decision, inventory, user_id=user_id)
-            except RETRIABLE_ROUTING_EXCEPTIONS as exc:
-                last_failure = exc
-                if isinstance(exc, RoutingTargetUnavailable) and exc.cause == "target_race":
+                    )
+                    decision = self._parse(result)
+                    self._validator.validate(decision, inventory)
+                    await self._validator.validate_live(decision, inventory, user_id=user_id)
+            except (ValidationError, RoutingInvalidOutput):
+                self._record_schema_invalid()
+                raise
+            except RoutingTargetUnavailable as exc:
+                if exc.cause == "target_race":
                     self._record_target_race()
-                if isinstance(exc, (ValidationError, RoutingInvalidOutput)):
-                    self._record_schema_invalid()
-                continue
-            except Exception as exc:
-                # Provider adapters expose HTTP status as either status_code or code.
-                status = getattr(exc, "status_code", None) or getattr(exc, "code", None)
-                if not isinstance(status, int) or not 400 <= status <= 599:
-                    raise
-                last_failure = exc
-                if status in {408, 429, 500, 502, 503, 504}:
-                    continue
-                break
-
-            latency_ms = (time.monotonic() - started) * 1000.0
-            self._record_success(
-                decision=decision,
-                provider=provider,
-                model=model_id,
-                inventory_version=inventory.version,
-                attempts=attempts,
-                latency_ms=latency_ms,
-            )
+                raise
             return decision
 
-        code = self._failure_code(last_failure)
-        details = self._failure_details(last_failure)
+        try:
+            async with asyncio.timeout_at(deadline):
+                decision = await call_with_retry(
+                    _attempt,
+                    max_retries=self._max_retries,
+                    retry_on=_is_retryable_routing_failure,
+                    deadline=deadline,
+                )
+        except Exception as exc:  # Stop (CancelledError) is a BaseException and propagates.
+            raise self._terminal_error(exc, request_id, provider, model_id, attempts) from exc
+
+        decision = enforce_web_requirement(decision, context.message)
+        latency_ms = (time.monotonic() - started) * 1000.0
+        self._record_success(
+            decision=decision,
+            provider=provider,
+            model=model_id,
+            inventory_version=inventory.version,
+            attempts=attempts,
+            latency_ms=latency_ms,
+        )
+        return decision
+
+    def _terminal_error(
+        self,
+        failure: BaseException,
+        request_id: str,
+        provider: str,
+        model_id: str,
+        attempts: int,
+    ) -> WorkflowRoutingException:
+        code = self._failure_code(failure)
+        details = self._failure_details(failure)
         if code == "routing_timeout":
             # ``details={}`` gave whoever read the failure nothing to act on --
             # not how long was waited, nor whether the retry ran.
@@ -847,8 +868,15 @@ class RoutingService:
                 "attempt_timeout_seconds": self._attempt_timeout_seconds,
                 "timeout_seconds": self._timeout_seconds,
             }
+        elif code == "routing_provider_unavailable":
+            logger.warning(
+                "Router provider failed after %d attempt(s): %s",
+                attempts,
+                type(failure).__name__,
+                exc_info=failure,
+            )
         self._record_failure(code, provider, model_id, attempts)
-        raise self._error(code, request_id, details)
+        return self._error(code, request_id, details)
 
     async def _invoke_recorded(
         self,

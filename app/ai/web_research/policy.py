@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 
 from .contracts import ResearchMode, VisualIntent, image_capacity, source_capacity
 
 _EXPLICIT_WEB_REQUEST = re.compile(
     r"\b(?:browse (?:the web|online)|search (?:the )?web|web search|look (?:it |this )?up|"
-    r"check online|find (?:the )?latest|what(?:'s| is) the latest)\b",
+    r"check online|find (?:the )?latest|what(?:'s| is) the latest|tra cứu trực tuyến)\b",
     re.IGNORECASE,
 )
 _FRESH_FACT = (
@@ -51,13 +52,16 @@ def is_vietnamese_web_request(message: str) -> bool:
 def enforce_web_requirement(decision: object, message: str):
     """Prevent an explicit web request from being downgraded by a router."""
 
+    # Vietnamese text arrives composed or decomposed depending on the input
+    # method; the patterns are written composed.
+    text = unicodedata.normalize("NFC", message or "")
     requires_web = bool(
-        _EXPLICIT_WEB_REQUEST.search(message or "")
-        or _CURRENT_FACT_REQUEST.search(message or "")
-        or _LIVE_LOOKUP.search(message or "")
-        or _THAI_WEB_REQUEST.search(message or "")
-        or is_vietnamese_web_request(message or "")
-        or _PUBLIC_URL.search(message or "")
+        _EXPLICIT_WEB_REQUEST.search(text)
+        or _CURRENT_FACT_REQUEST.search(text)
+        or _LIVE_LOOKUP.search(text)
+        or _THAI_WEB_REQUEST.search(text)
+        or is_vietnamese_web_request(text)
+        or _PUBLIC_URL.search(text)
     )
     if bool(getattr(decision, "requires_web", False)) or not requires_web:
         return decision

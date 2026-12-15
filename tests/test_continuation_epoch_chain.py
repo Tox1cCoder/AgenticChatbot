@@ -674,3 +674,56 @@ async def test_the_rag_request_carries_the_epoch_budget():
         await workflow._invoke_rag_specialist(request, state)
 
     assert captured["request"].execution_budget == _rolled_budget()
+
+
+# ----------------------------------------------------------------------
+# a typed provider failure during a Continue reaches the client typed
+# ----------------------------------------------------------------------
+
+_INTERRUPTED = "The provider connection was interrupted. Retry the answer."
+
+
+class _FailingResumer:
+    """Resumes into an answer whose provider stream breaks after its first text."""
+
+    def __init__(self, *, raise_instead: bool) -> None:
+        self._raise_instead = raise_instead
+
+    async def resume_generation_control_stream(self, **_kwargs):
+        yield make_event("message_delta", sequence=1, data={"text": "Hel"})
+        if self._raise_instead:
+            from app.core.exceptions.http import CustomHTTPException
+
+            raise CustomHTTPException(503, _INTERRUPTED, "provider_stream_interrupted")
+        # The AI service's projection of the graph's terminal failure event.
+        yield make_event(
+            "error",
+            sequence=2,
+            data={
+                "error": _INTERRUPTED,
+                "status_code": 503,
+                "error_code": "provider_stream_interrupted",
+            },
+        )
+
+
+@pytest.mark.parametrize("raise_instead", [False, True], ids=["error_event", "exception"])
+async def test_an_interrupted_continue_keeps_its_status_and_code(raise_instead: bool):
+    graph, _specialist = _turn_graph(auto_continue=False)
+    control = build_control_service()
+    service = _service(control)
+    service.ai_service = _GraphResumer(graph)
+    await _first_pause_persisted(graph, service, control)
+
+    service.ai_service = _FailingResumer(raise_instead=raise_instead)
+    events = await _human_continue(service, control)
+
+    assert [event.data["text"] for event in events if event.type == "message_delta"] == ["Hel"]
+    assert events[-1].type == "error"
+    assert events[-1].data["error"] == _INTERRUPTED
+    assert events[-1].data["status_code"] == 503
+    assert events[-1].data["error_code"] == "provider_stream_interrupted"
+    row = await control.find_by_logical_turn(
+        logical_turn_id=TURN_ID, user_id=USER_ID, conversation_id=CONVERSATION_ID
+    )
+    assert str(row.status.value if hasattr(row.status, "value") else row.status) == "failed"

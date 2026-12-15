@@ -71,3 +71,36 @@ def test_stable_explanations_do_not_force_web_research(message):
     direct = RoutingDecision(agent_id="chat_agent", confidence=1.0, reason="explanation")
 
     assert enforce_web_requirement(direct, message).requires_web is False
+
+
+def _no_web_decision():
+    from app.ai.workflow.contracts import RoutingDecision
+
+    return RoutingDecision(agent_id="chat_agent", confidence=0.0, reason="degraded")
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Search the web for the latest review",
+        "Tìm trên web các đánh giá mới nhất",
+        "Tìm trên web các đánh giá",
+        "TÌM TRÊN WEB các đánh giá",
+        "Bạn tìm trên mạng giúp tôi giá vé",
+        "Tra cứu trực tuyến lịch thi đấu",
+    ],
+)
+def test_explicit_web_requests_require_quick_research(message: str) -> None:
+    enforced = enforce_web_requirement(_no_web_decision(), message)
+    assert enforced.requires_web is True
+    assert enforced.research_mode == "quick"
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["I am building a web app in Flask", "Tôi đang học lập trình web"],
+)
+def test_a_sentence_that_only_mentions_the_web_is_not_a_web_request(message: str) -> None:
+    enforced = enforce_web_requirement(_no_web_decision(), message)
+    assert enforced.requires_web is False
+    assert enforced.research_mode == "none"

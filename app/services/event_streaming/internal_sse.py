@@ -107,6 +107,13 @@ def legacy_event_from_v3(event: V3StreamEvent) -> dict[str, Any] | None:
         payload = dict(apply_inline_preview_wire_budget(event.data, budget=budget))
         payload["type"] = "image_preview"
         return payload
+    if event.type == "provider_retry":
+        return {
+            "type": "provider_retry",
+            "attempt": event.data.get("attempt"),
+            "max_attempts": event.data.get("max_attempts"),
+            "delay_seconds": event.data.get("delay_seconds"),
+        }
     if event.type == "agent_selected":
         payload = {
             "type": "agent_selected",

@@ -410,21 +410,33 @@ class Settings(BaseSettings):
             "unless provider keys are already stored; set, it always wins."
         ),
     )
-    openai_request_timeout_seconds: int = Field(
-        default=60,
-        description="Timeout for OpenAI API requests in seconds",
+    llm_request_timeout_seconds: float = Field(
+        default=600.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Model client read/write/pool timeout in seconds. A read timeout bounds the gap "
+            "between bytes, so long generations that keep streaming are not cut off."
+        ),
     )
     openai_use_responses_api: bool = Field(
         default=True,
         description="Use Responses for OpenAI chat. Disable for a Chat Completions-only gateway.",
     )
-    provider_retry_attempts: int = Field(
-        default=3,
-        description="Number of retry attempts for provider API calls before fallback",
+    llm_connect_timeout_seconds: float = Field(
+        default=5.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Model client connect timeout in seconds (OpenAI-compatible clients).",
     )
-    provider_retry_delay_seconds: float = Field(
-        default=1.0,
-        description="Base delay in seconds between retry attempts (uses exponential backoff)",
+    llm_max_retries: int = Field(
+        default=2,
+        ge=0,
+        le=10,
+        description=(
+            "Application retries per provider for transient model failures (429, 5xx, "
+            "timeouts, dropped connections), before any provider fallback."
+        ),
     )
 
     # LangSmith Configuration
@@ -461,7 +473,7 @@ class Settings(BaseSettings):
         description="Model identifier used for request routing. Defaults by provider.",
     )
     routing_timeout_seconds: float = Field(
-        default=8.0,
+        default=15.0,
         gt=0.0,
         le=30.0,
         description="Total deadline covering every router attempt for one turn",
