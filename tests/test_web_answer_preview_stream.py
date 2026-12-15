@@ -44,11 +44,9 @@ async def test_inline_visual_in_a_chat_without_web_reconciles_into_the_live_answ
 ):
     from app.ai.web_research.grounding import GroundingParser
     from app.services.event_streaming.graph_public_projection import flush_answer_text
-    from tests.test_web_grounding import _session
-
     raw = ('Before.\n<!--rich:visual:{"variant":"steps","title":"Flow",'
            '"steps":[{"title":"First"},{"title":"Next"}]}-->\nAfter.')
-    resolution = GroundingParser(_session(), answer_visuals=True).resolve(raw)
+    resolution = GroundingParser(answer_visuals=True, turn_key="turn-1").resolve(raw)
     message = {
         "id": "m-1", "content": resolution.text,
         "messageMetadata": {"rich_items_version": 1, "rich_items": list(resolution.rich_items)},

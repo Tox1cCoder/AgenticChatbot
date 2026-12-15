@@ -898,6 +898,8 @@ the Celery worker's log.
 
 `PATCH /model-config` sets provider + model + temperature per agent (chat / rag / search / planning). Defaults fall back to environment-configured models. `GET /model-config/options` returns available combinations. `POST /model-config/reset` restores defaults.
 
+Chat inference supports Gemini and OpenAI. OpenAI uses the Responses API for all configured chat model IDs and lets the provider choose the sampling defaults. Set `OPENAI_USE_RESPONSES_API=false` for a gateway that only supports Chat Completions. Reasoning presets describe documented options. A new model ID can use provider defaults before it has a preset.
+
 ---
 
 ## MCP Integration

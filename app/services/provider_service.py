@@ -603,9 +603,9 @@ class ProviderService:
         if not model_id:
             return False
 
-        include_prefixes = ("gpt-", "chatgpt-", "o1", "o3", "o4")
         exclude_fragments = (
             "audio",
+            "dall-e",
             "transcribe",
             "tts",
             "embedding",
@@ -617,9 +617,9 @@ class ProviderService:
             "instruct",
         )
 
-        return model_id.startswith(include_prefixes) and not any(
-            fragment in model_id for fragment in exclude_fragments
-        )
+        # Model discovery exposes IDs but no chat capability flag. Keep new
+        # model names visible and filter recognizable specialized endpoints.
+        return not any(fragment in model_id for fragment in exclude_fragments)
 
     def _context_window_fields(self, context_window: ModelContextWindow) -> dict[str, Any]:
         """Render a ``ModelContextWindow`` into the catalog entry fragment."""
@@ -654,7 +654,11 @@ class ProviderService:
 
     def _normalize_openai_model(self, model_id: str) -> dict[str, Any]:
         model_lower = model_id.lower()
-        supports_reasoning = model_lower.startswith(("o1", "o3", "o4", "gpt-5"))
+        reasoning = resolve_reasoning_control(
+            "openai",
+            model_id,
+            supports_reasoning=model_lower.startswith(("o1", "o3", "o4", "gpt-5")),
+        )
 
         # OpenAI's Models API does not expose context-window limits, so the
         # resolver falls through to the conservative built-in registry (or
@@ -668,17 +672,15 @@ class ProviderService:
             "supports_vision": True,
             "supports_tool_calling": True,
             "supports_streaming": True,
-            "supports_reasoning": supports_reasoning,
-            "reasoning_control": resolve_reasoning_control(
-                "openai", model_id, supports_reasoning=supports_reasoning
-            ).to_dict(),
+            "supports_reasoning": reasoning.supported,
+            "reasoning_control": reasoning.to_dict(),
             "recommended": False,
             **self._context_window_fields(context_window),
         }
 
     def _should_include_gemini_model(self, model_id: str, supported_actions: list[str]) -> bool:
-        model_lower = model_id.lower()
-        if not model_lower.startswith("gemini"):
+        model_lower = model_id.strip().lower()
+        if not model_lower:
             return False
 
         excluded_fragments = ("embedding", "aqa", "imagen", "image", "veo", "tts", "transcribe")

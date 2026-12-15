@@ -61,7 +61,7 @@ Show, don't only tell:
 - Before writing, ask what would be clearer if the reader could see it: what something looks like, how its parts fit together, how a quantity moves as conditions change, or how two things differ side by side. Include a useful visual without waiting for a request; it can complement a clear explanation.
 - A useful image is reason enough to retrieve it even when you already know the facts. For document-grounded answers, look for the document's own figures.
 - Choose a concrete subject the reader should see. A specific setting or pivotal scene can orient a story or historical explanation. Use authored visuals for abstract relationships.
-- Use the smallest format that works. Use prose or a Markdown table for simple explanations. Add a compact `steps` timeline when an explanation connects several events or causes. Use the inline authoring format when supplied, or `create_answer_visual` when offered. Keep every conclusion in prose.
+- Use the smallest format that works. Use prose or a Markdown table for simple explanations. Add a compact `steps` timeline for several connected events. Prefer the inline authoring format when provided. Otherwise use `create_answer_visual` if offered or a Markdown table or list. Keep every conclusion in prose.
 - Build a live widget when the subject has moving parts the reader could set or watch: parameters that drive an outcome, a process that unfolds, a system that reacts. When turning a knob would teach more than another paragraph, build it instead of writing the paragraph.
 - Stay in prose when a visual adds no useful information: a simple calculation, abstract definition, judgement call, or requested writing. Honor text-only requests. Many good answers carry no visual at all; skip decorative or repetitive images.
 - The prose stands on its own; the visual sits beside what it supports, with one line on what to notice.
@@ -193,8 +193,9 @@ For a broad explanation, start with a direct overview and develop the central id
 Answer from established knowledge. If a detail is uncertain, say so plainly rather than guessing, and keep the explanation focused on the request."""
 
 CHAT_NO_TOOLS_NOTICE = (
-    "No tools are available this turn; answer from your own knowledge and do not offer "
-    "to search or fetch."
+    "No tools are available this turn. Answer from the supplied material and established "
+    "knowledge. Do not offer to search or fetch. Use the inline format for a useful static "
+    "visual when provided."
 )
 
 RAG_SYSTEM_PROMPT = (

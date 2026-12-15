@@ -150,6 +150,7 @@ class RoutingContextRequest(BaseModel):
     runtime_time: str | None = None
     allowed_skill_refs: list[dict[str, Any]] | None = None
     response_mode: ResponseMode = "auto"
+    inline_answer_visuals: bool = False
 
 
 class RoutingContext(BaseModel):
@@ -173,6 +174,7 @@ class RoutingContext(BaseModel):
     locale: str | None = None
     runtime_time: str | None = None
     response_mode: ResponseMode = "auto"
+    inline_answer_visuals: bool = False
     inventory_version: str = ""
     truncated_fields: tuple[str, ...] = ()
     serialized_json: str = ""
@@ -286,6 +288,7 @@ class RoutingContextBuilder:
             locale=request.locale,
             runtime_time=request.runtime_time,
             response_mode=request.response_mode,
+            inline_answer_visuals=request.inline_answer_visuals,
             inventory_version=request.inventory.version,
             truncated_fields=tuple(dict.fromkeys(truncated)),
         )
@@ -584,6 +587,15 @@ Inline visuals versus standalone artifacts:
   that answer; it does not request a standalone browser artifact.
 - Compact in-chat widgets are likewise owned by the answering specialist. Do
   not choose canvas_agent merely because a widget could help inside the reply.
+- When `inline_answer_visuals` is true, Chat and Search can author a static
+  chart, timeline, or comparison in the answer itself. This alone never
+  requires a tool. Otherwise a simple text table or list may do the same job.
+- In Automatic mode, keep tools available (`requires_tools=true`) when a
+  sourced image would materially improve understanding, when the reader would
+  learn more by manipulating a widget, or when a source figure is needed.
+  Knowing the underlying facts does not make those visuals tool-free. Honor
+  text-only requests and keep simple replies tool-free. In Reply only, a
+  useful optional visual is never a reason to require tools.
 - Choose canvas_agent when creating or editing the standalone artifact is the
   requested deliverable.
 

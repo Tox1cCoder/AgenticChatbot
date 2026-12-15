@@ -20,7 +20,7 @@ from uuid import UUID
 
 from app.ai.agent_config import AGENT_CONFIG
 from app.ai.model_context import resolve_model_context_window
-from app.ai.reasoning_controls import validate_reasoning_effort
+from app.ai.reasoning_controls import resolve_reasoning_control, validate_reasoning_effort
 from app.core.runtime_modeling import (
     ResolvedRuntimeModelConfig,
     RuntimeFallbackConfig,
@@ -526,11 +526,16 @@ class ModelConfigService(IRuntimeModelResolver):
 
         model_lower = model_id.lower()
         if provider == "openai":
+            reasoning = resolve_reasoning_control(
+                provider,
+                model_id,
+                supports_reasoning=model_lower.startswith(("o1", "o3", "o4", "gpt-5")),
+            )
             return {
                 "supports_vision": True,
                 "supports_tool_calling": True,
                 "supports_streaming": True,
-                "supports_reasoning": model_lower.startswith(("o1", "o3", "o4", "gpt-5")),
+                "supports_reasoning": reasoning.supported,
                 "supports_structured_output": structured_output,
             }
 

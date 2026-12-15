@@ -140,8 +140,7 @@ async def widget_create(
     library's global is defined — so a CDN that fails to answer leaves a readable
     message rather than an empty box.
 
-    Place the widget's `<!--rich:widget:<id>-->` marker near the paragraph it
-    supports so it reads like an inline figure in an article.
+    Copy the returned `marker` onto its own line near the paragraph it supports.
 
     Pass `initial_state` as one native object. Do not wrap it in Markdown or
     additional prose.
@@ -174,7 +173,7 @@ async def widget_create(
         title: Optional short human-readable title for the widget.
 
     Returns:
-        JSON object describing the created widget (widget_id, version, etc.).
+        JSON object with the placement marker and the created widget's record.
     """
     store = get_widget_store()
     # Coerced again here (idempotent for a dict) because direct in-process
@@ -186,7 +185,9 @@ async def widget_create(
         initial_state=state,
         title=title or None,
     )
-    return json.dumps(record.to_dict(), default=str)
+    return json.dumps(
+        {"marker": f"<!--rich:widget:{record.widget_id}-->", **record.to_dict()}, default=str
+    )
 
 
 @mcp.tool()

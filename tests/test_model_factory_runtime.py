@@ -52,7 +52,21 @@ def test_default_gpt_56_reasoning_uses_responses_api(captured_openai):
     assert captured_openai["reasoning"] == {"summary": "auto"}
 
 
-async def test_gpt_61_sol_default_reasoning_and_tools_use_responses_on_the_wire(monkeypatch):
+@pytest.mark.parametrize(
+    ("model_name", "effort", "expected_reasoning"),
+    [
+        ("gpt-6.1-sol", None, {"summary": "auto"}),
+        ("gpt-6.2-sol", None, {"summary": "auto"}),
+        ("gpt-6.2-sol", "high", {"summary": "auto", "effort": "high"}),
+        ("gpt-6.2-astra", None, {"summary": "auto"}),
+        ("gpt-4o", None, None),
+        ("provider-new-model-123", None, None),
+        ("gpt-5.6-luna", "none", {"effort": "none"}),
+    ],
+)
+async def test_openai_tools_use_responses_on_the_wire(
+    monkeypatch, model_name, effort, expected_reasoning
+):
     """The real LangChain/OpenAI clients must not send tools to Chat Completions."""
     monkeypatch.setenv("LANGSMITH_TRACING", "false")
     monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
@@ -72,23 +86,36 @@ async def test_gpt_61_sol_default_reasoning_and_tools_use_responses_on_the_wire(
                     }
                 },
             )
+        output = [
+            {
+                "id": "msg_test",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Ready.", "annotations": []}],
+            }
+        ]
+        if len(requests) == 1:
+            output = [
+                {"type": "reasoning", "id": "rs_test", "summary": []},
+                {
+                    "type": "function_call",
+                    "id": "fc_test",
+                    "call_id": "call_lookup",
+                    "name": "lookup",
+                    "arguments": '{"query":"test"}',
+                    "status": "completed",
+                },
+            ]
         return httpx.Response(
             200,
             json={
                 "id": "resp_test",
                 "object": "response",
                 "created_at": 1,
-                "model": "gpt-6.1-sol",
+                "model": model_name,
                 "status": "completed",
-                "output": [
-                    {
-                        "id": "msg_test",
-                        "type": "message",
-                        "role": "assistant",
-                        "status": "completed",
-                        "content": [{"type": "output_text", "text": "Ready.", "annotations": []}],
-                    }
-                ],
+                "output": output,
                 "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
             },
         )
@@ -100,18 +127,39 @@ async def test_gpt_61_sol_default_reasoning_and_tools_use_responses_on_the_wire(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         model = ModelFactory.create_model_from_runtime(
-            _runtime(model="gpt-6.1-sol"),
+            _runtime(model=model_name, reasoning_effort=effort),
             http_async_client=client,
         )
-        response = await model.bind_tools([lookup]).ainvoke([HumanMessage(content="Hello")])
+        bound = model.bind_tools([lookup])
+        message = HumanMessage(content="Hello")
+        tool_request = await bound.ainvoke([message])
+        [call] = tool_request.tool_calls
+        tool_result = await lookup.ainvoke(call)
+        response = await bound.ainvoke([message, tool_request, tool_result])
 
-    assert len(requests) == 1
-    assert requests[0].url.path == "/v1/responses"
+    assert [request.url.path for request in requests] == ["/v1/responses", "/v1/responses"]
     payload = json.loads(requests[0].content)
     assert payload["tools"][0]["type"] == "function"
     assert payload["tools"][0]["name"] == "lookup"
-    assert payload["reasoning"] == {"summary": "auto"}
+    assert payload.get("reasoning") == expected_reasoning
+    assert "temperature" not in payload
+    followup = json.loads(requests[1].content)["input"]
+    assert any(item.get("id") == "rs_test" for item in followup)
+    assert {
+        "type": "function_call_output", "call_id": "call_lookup", "output": "test"
+    } in followup
     assert "Ready." in str(response.content)
+
+
+def test_gpt_62_rejects_a_stale_none_effort_before_inference():
+    from app.core.runtime_modeling import StrictRuntimeResolutionError
+
+    with pytest.raises(StrictRuntimeResolutionError) as error:
+        ModelFactory.create_model_from_runtime(
+            _runtime(model="gpt-6.2-sol", reasoning_effort="none")
+        )
+
+    assert error.value.reason == "unsupported_reasoning_effort"
 
 
 def test_explicit_openai_reasoning_uses_responses_api_and_preserves_effort(captured_openai):
@@ -121,23 +169,106 @@ def test_explicit_openai_reasoning_uses_responses_api_and_preserves_effort(captu
     assert captured_openai["reasoning"] == {"effort": "high", "summary": "auto"}
 
 
-def test_explicit_none_keeps_tool_compatible_chat_completions(captured_openai):
-    ModelFactory.create_model_from_runtime(_runtime(reasoning_effort="none"))
+async def test_openai_gateway_can_select_chat_completions(monkeypatch):
+    from app.core.config import settings
 
-    assert captured_openai.get("use_responses_api") is not True
-    assert captured_openai["reasoning_effort"] == "none"
+    monkeypatch.setattr(settings, "openai_use_responses_api", False)
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl_test",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gateway-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Ready."},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        model = ModelFactory.create_model_from_runtime(
+            _runtime(model="gateway-model", reasoning_effort="high"), http_async_client=client
+        )
+        response = await model.ainvoke([HumanMessage(content="Hello")])
+
+    [request] = requests
+    assert request.url.path == "/v1/chat/completions"
+    payload = json.loads(request.content)
+    assert payload["reasoning_effort"] == "high"
+    assert payload["temperature"] == 0.7
+    assert "reasoning" not in payload
+    assert response.content == "Ready."
 
 
-def test_non_reasoning_openai_model_does_not_force_responses_api(captured_openai):
+def test_non_reasoning_openai_model_uses_the_same_transport(captured_openai):
     ModelFactory.create_model_from_runtime(_runtime(model="gpt-4o"))
 
-    assert captured_openai.get("use_responses_api") is not True
+    assert captured_openai["use_responses_api"] is True
+    assert "reasoning" not in captured_openai
 
 
-def test_provider_default_none_does_not_force_responses_api(captured_openai):
+def test_provider_default_none_keeps_reasoning_parameters_unset(captured_openai):
     ModelFactory.create_model_from_runtime(_runtime(model="gpt-5.4"))
 
-    assert captured_openai.get("use_responses_api") is not True
+    assert captured_openai["use_responses_api"] is True
+    assert "reasoning" not in captured_openai
+
+
+async def test_unregistered_openai_model_can_return_a_structured_route():
+    from app.ai.workflow.contracts import RoutingDecision
+
+    decision = RoutingDecision(agent_id="chat_agent", confidence=1, reason="Direct answer")
+
+    def handle(request):
+        assert request.url.path == "/v1/responses"
+        payload = json.loads(request.content)
+        assert payload["text"]["format"]["type"] == "json_schema"
+        assert "reasoning" not in payload
+        return httpx.Response(
+            200,
+            json={
+                "id": "resp_route",
+                "object": "response",
+                "created_at": 1,
+                "model": "provider-new-model-123",
+                "status": "completed",
+                "text": payload["text"],
+                "output": [
+                    {
+                        "id": "msg_route",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": decision.model_dump_json(),
+                                "annotations": [],
+                            }
+                        ],
+                    }
+                ],
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        model = ModelFactory.create_model_from_runtime(
+            _runtime(model="provider-new-model-123"), http_async_client=client
+        )
+        router = model.with_structured_output(RoutingDecision, include_raw=True)
+        result = await router.ainvoke([HumanMessage(content="Hello")])
+
+    assert result["parsed"] == decision
+    assert result["parsing_error"] is None
 
 
 def test_gemini_runtime_reasoning_reaches_provider_constructor(monkeypatch):

@@ -8,9 +8,11 @@ from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
+from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.ai.graph import create_workflow
+from app.ai.mcp_servers.widgets_server import widget_create
 from app.ai.model_factory import ModelFactory
 from app.ai.schemas import WorkflowExecutionRequest
 from app.ai.web_research.service import WebResearchService
@@ -18,7 +20,10 @@ from app.ai.web_tools import create_web_search_tool
 from app.ai.workflow.inventory import build_routing_inventory
 from app.ai.workflow.routing import RoutingContextBuilder, RoutingContextRequest, RoutingService
 from app.core.config import settings
+from app.core.response_constants import build_bot_metadata
+from app.core.rich_placement import finalize_article_content
 from app.core.runtime_modeling import ResolvedRuntimeModelConfig
+from app.services import widget_runtime
 
 pytestmark = [pytest.mark.live_provider, pytest.mark.asyncio]
 
@@ -147,6 +152,92 @@ async def test_gemini_routes_uses_web_evidence_and_cites_it(gemini_resolver, mon
     assert any(event.tool_name == "web_search" for event in events)
     assert source_url in terminal.message.content
     assert "web_evidence" in terminal.metadata["validation"]["policy_ids"]
+
+
+async def test_gemini_authors_an_inline_timeline_without_tools_or_web(gemini_resolver, monkeypatch):
+    monkeypatch.setattr(settings, "web_research_enabled", False)
+    monkeypatch.setattr(settings, "inline_rich_response_enabled", True)
+    workflow = create_workflow(
+        qdrant_client=MagicMock(),
+        embedding_service=MagicMock(),
+        checkpointer=InMemorySaver(),
+        runtime_model_resolver=gemini_resolver,
+    )
+    request = WorkflowExecutionRequest(
+        message="Explain to a beginner how glass is recycled from a used bottle into a new one.",
+        response_mode="answer_only",
+        conversation_id=str(uuid4()),
+        assistant_message_id=str(uuid4()),
+        turn_id=str(uuid4()),
+        inline_rich_response_v1=True,
+        answer_visuals_v1=True,
+    )
+    try:
+        events = [event async for event in workflow.execute_request_stream(request)]
+    finally:
+        await workflow.cleanup()
+
+    terminal = next(event.data["response"] for event in events if event.type == "complete")
+    assert terminal.error is None
+    assert not any(event.type == "tool_call_available" for event in events)
+    assert not any(
+        "<!--rich:visual:{" in event.data["text"]
+        for event in events
+        if event.type == "message_delta"
+    )
+    visuals = [
+        item for item in build_bot_metadata(terminal).get("rich_items", [])
+        if item["type"] == "answer_visual"
+    ]
+    assert visuals, terminal.message.content
+    [visual] = visuals
+    assert visual["payload"]["variant"] == "steps"
+    assert f"<!--rich:{visual['id']}-->" in terminal.message.content
+
+
+async def test_gemini_creates_an_interactive_visual_in_chat(gemini_resolver, monkeypatch):
+    store = widget_runtime.InMemoryWidgetStore()
+    monkeypatch.setattr(widget_runtime, "_widget_store", store)
+    monkeypatch.setattr(settings, "enable_human_in_the_loop", False)
+    monkeypatch.setattr(settings, "inline_rich_response_enabled", True)
+    workflow = create_workflow(
+        qdrant_client=MagicMock(),
+        embedding_service=MagicMock(),
+        checkpointer=InMemorySaver(),
+        runtime_model_resolver=gemini_resolver,
+    )
+    tool = StructuredTool.from_function(coroutine=widget_create)
+    monkeypatch.setattr(workflow.chat_agent, "_get_tools_for_binding", lambda **_: [tool])
+    monkeypatch.setattr(workflow.chat_agent, "_init_tools", AsyncMock())
+    monkeypatch.setattr(
+        workflow.routing_context_builder,
+        "_tool_summary_provider",
+        lambda **_: [{"name": tool.name, "description": "Create an interactive inline widget"}],
+    )
+    request = WorkflowExecutionRequest(
+        message="Giải thích lãi kép và thêm một thanh trượt lãi suất trong câu trả lời để tôi thử.",
+        conversation_id=str(uuid4()),
+        assistant_message_id=str(uuid4()),
+        turn_id=str(uuid4()),
+        inline_rich_response_v1=True,
+    )
+    try:
+        events = [event async for event in workflow.execute_request_stream(request)]
+    finally:
+        await workflow.cleanup()
+
+    terminal = next(event.data["response"] for event in events if event.type == "complete")
+    assert terminal.error is None
+    assert terminal.agent_id == "chat_agent"
+    assert any(event.tool_name == "widget_create" for event in events)
+    [widget] = await store.list_by_session(request.conversation_id)
+    finalize_article_content(terminal, terminal.message.content)
+    [mount] = [
+        item for item in build_bot_metadata(terminal).get("rich_items", [])
+        if item["type"] == "live_widget"
+    ]
+    assert mount["payload"]["widget_id"] == widget.widget_id
+    assert mount["display_policy"] == "inline_or_append"
 
 
 @pytest.mark.parametrize(

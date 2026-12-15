@@ -40,9 +40,15 @@ class GroundingParser:
     """One parser for terminal text and arbitrarily split streamed chunks."""
 
     def __init__(
-        self, session: Any, *, max_warnings: int = 20, answer_visuals: bool = False
+        self,
+        session: Any = None,
+        *,
+        max_warnings: int = 20,
+        answer_visuals: bool = False,
+        turn_key: str = "",
     ) -> None:
         self._session = session
+        self._turn_key = turn_key
         self._answer_visuals = answer_visuals
         self._max_warnings = max(1, int(max_warnings))
         self._chunks: list[str] = []
@@ -61,12 +67,13 @@ class GroundingParser:
         image_ids: list[str] = []
         rich_items: list[dict[str, Any]] = []
         warnings: list[dict[str, str]] = []
+        sources = self._session.source_registry if self._session is not None else None
         evidence = (
             {
                 source.source_id: ResolvedEvidence(title=source.title, url=str(source.url))
-                for source in self._session.source_registry.records
+                for source in sources.records
             }
-            if self._answer_visuals
+            if self._answer_visuals and sources is not None
             else {}
         )
 
@@ -89,7 +96,11 @@ class GroundingParser:
                     item = build_answer_visual(
                         json.loads(declaration),
                         resolve_evidence=lambda ref: evidence.get(ref.id),
-                        turn_key=self._session.scope.logical_turn_id,
+                        turn_key=(
+                            self._session.scope.logical_turn_id
+                            if self._session is not None
+                            else self._turn_key
+                        ),
                     )
                 except ValueError:
                     warn("invalid_inline_visual", "")
@@ -102,7 +113,7 @@ class GroundingParser:
                         source_ids.append(source_id)
                 return f"<!--rich:{item['id']}-->"
             token = match.group("token")
-            if token is None:
+            if token is None or sources is None:
                 return match.group(0)
             kind = str(match.group("kind") or "")
             identifier = str(match.group("identifier") or "").strip()
@@ -114,7 +125,7 @@ class GroundingParser:
                 return ""
 
             if kind == "source":
-                source = self._session.source_registry.resolve(identifier)
+                source = sources.resolve(identifier)
                 if source is None:
                     warn("unknown_source_id", identifier)
                     return ""
@@ -137,11 +148,12 @@ class GroundingParser:
             return f"<!--rich:{prepared.rich_item['id']}-->"
 
         resolved = _SEGMENT.sub(replace, str(text or ""))
-        for url in _MARKDOWN_LINK.findall(resolved):
-            source = self._session.source_registry.resolve(url)
-            source_id = str(getattr(source, "source_id", "") or "")
-            if source_id and source_id not in source_ids:
-                source_ids.append(source_id)
+        if sources is not None:
+            for url in _MARKDOWN_LINK.findall(resolved):
+                source = sources.resolve(url)
+                source_id = str(getattr(source, "source_id", "") or "")
+                if source_id and source_id not in source_ids:
+                    source_ids.append(source_id)
         return GroundingResolution(
             text=resolved,
             source_ids=tuple(source_ids),

@@ -705,3 +705,16 @@ def test_get_cached_provider_status_backfills_context_window(
     assert entry["context_window_source"] == "registry"
     assert entry["context_window_tokens"] == 1_048_576
     assert entry["max_output_tokens"] == 65536
+
+
+def test_openai_catalog_accepts_unfamiliar_and_fine_tuned_chat_models(service):
+    assert service._should_include_openai_model("provider-new-model-123")
+    assert service._should_include_openai_model("ft:gpt-4o:project:model")
+    assert not service._should_include_openai_model("text-embedding-3-large")
+    assert not service._should_include_openai_model("dall-e-3")
+
+
+def test_gemini_catalog_accepts_unfamiliar_text_models_by_supported_action(service):
+    assert service._should_include_gemini_model("provider-new-model-123", ["generateContent"])
+    assert not service._should_include_gemini_model("provider-new-model-123", ["embedContent"])
+    assert not service._should_include_gemini_model("gemini-image-output", ["generateContent"])

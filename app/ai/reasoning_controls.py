@@ -56,7 +56,8 @@ _GEMINI_RULES = (
 )
 
 _OPENAI_RULES = (
-    # Tool calls require Responses; default reasoning must select that transport.
+    # https://developers.openai.com/api/docs/guides/deployment-checklist
+    (("gpt-6.2-sol", "gpt-6.2-astra"), ("low", "medium", "high", "xhigh", "max"), "medium"),
     # https://developers.openai.com/api/docs/models/gpt-6.1-sol
     (("gpt-6.1-sol",), ("low", "medium", "high", "xhigh", "max"), "medium"),
     (("o1-pro",), ("high",), "high"),

@@ -374,6 +374,7 @@ class SpecialistBuild:
     tool_execution: ToolExecutionMiddleware
     accountant: ExecutionBudgetAccountant
     web_research_session: Any = None
+    grounding_parser: GroundingParser | None = None
 
 
 #: Builds the definition one custom-agent invocation runs from that request's
@@ -462,6 +463,7 @@ class SpecialistFactory:
         """Run a specialist for a public turn and return a server-owned outcome."""
         definition = self.definition_for(request)
         build = await self._build(definition, request)
+        web_research_session = build.web_research_session
 
         try:
             invocation_messages = self._invocation_messages(request)
@@ -473,24 +475,17 @@ class SpecialistFactory:
             _reject_swallowed_interrupt(result, request.agent_id)
             produced = self._produced_messages(request, result)
             grounding = None
-            if build.web_research_session is not None:
-                context = request.state.get("context") or {}
-                parser = GroundingParser(
-                    build.web_research_session,
-                    answer_visuals=bool(
-                        getattr(self._settings, "inline_rich_response_enabled", False)
-                        and rich_response_capable_from_context(context)
-                        and context.get("answer_visuals_v1")
-                        and definition.model_config_key in _ANSWER_VISUAL_AGENT_KEYS
-                    ),
-                )
+            parser = build.grounding_parser
+            if parser is not None:
                 grounding = parser.resolve(_final_text(produced))
-                cites_a_source = bool(grounding.source_ids) or bool(
-                    placed_descriptor_citations(
+                if (
+                    web_research_session is not None
+                    and web_research_session.answer_sources
+                    and not grounding.source_ids
+                    and not placed_descriptor_citations(
                         _turn_artifacts(build.tool_execution, produced), grounding.text
                     )
-                )
-                if build.web_research_session.answer_sources and not cites_a_source:
+                ):
                     correction = HumanMessage(
                         content=(
                             "Your previous draft cannot be published because it did not cite an "
@@ -526,32 +521,34 @@ class SpecialistFactory:
                     )
                     produced = [*produced, correction, *repaired_produced]
                     grounding = parser.resolve(_final_text(repaired_produced))
-                produced = _replace_final_text(produced, grounding.text)
+                if grounding.text != _final_text(produced):
+                    produced = _replace_final_text(produced, grounding.text)
+            if web_research_session is not None and grounding is not None:
                 placed_figures = [
                     item_id
                     for item_id in parse_inline_rich_references(grounding.text)
-                    if item_id in build.web_research_session.figure_ids
+                    if item_id in web_research_session.figure_ids
                 ]
-                await build.web_research_session.finish(
+                await web_research_session.finish(
                     grounding.selected_image_ids, selected_figure_ids=placed_figures
                 )
         except GraphInterrupt:
             # An approval pause: the resumed run may still place a figure
             # composed before it, so that figure's media are kept.
-            if build.web_research_session is not None:
-                await build.web_research_session.suspend()
+            if web_research_session is not None:
+                await web_research_session.suspend()
             raise
         except GraphBubbleUp:
-            if build.web_research_session is not None:
-                await build.web_research_session.abort()
+            if web_research_session is not None:
+                await web_research_session.abort()
             raise
         except (ModelCallLimitExceededError, ToolCallLimitExceededError):
-            if build.web_research_session is not None:
-                await build.web_research_session.abort()
+            if web_research_session is not None:
+                await web_research_session.abort()
             raise
         except BaseException:
-            if build.web_research_session is not None:
-                await build.web_research_session.abort()
+            if web_research_session is not None:
+                await web_research_session.abort()
             raise
         outcome = self._to_outcome(
             definition,
@@ -560,7 +557,7 @@ class SpecialistFactory:
             build.tool_execution,
             build.accountant,
             grounding=grounding,
-            web_research_session=build.web_research_session,
+            web_research_session=web_research_session,
         )
         if not outcome.response.message.content.strip() and not outcome.provenance.images:
             # Why the model returned no text is not established, and a recovery
@@ -760,21 +757,33 @@ class SpecialistFactory:
                     "claims they support and omit any claims that remain unverified."
                 )
 
-        if web_research_session is not None and any(
-            getattr(tool, "name", None) == CREATE_ANSWER_VISUAL_TOOL_NAME for tool in tools
-        ):
+        authoring_context = _answer_authoring_context(definition, request)
+        inline_visuals = bool(authoring_context and authoring_context.get("answer_visuals_v1"))
+        if inline_visuals:
             system_prompt += (
                 "\n\nAuthor compact static visuals directly in the final answer, beside the "
                 "passage they explain. Write a single-line declaration "
                 '<!--rich:visual:{"variant":"steps","title":"Short title","steps":'
                 '[{"title":"First event","note":"Short explanation"},{"title":"Next event"}]}-->'
-                ". The server validates it and creates the visual. Use the same content "
-                "fields as create_answer_visual for steps, bars, or comparison_table. "
-                "Evidence is optional for established explanatory content. Cite factual "
-                'data with evidence [{"kind":"web","id":"S1"}] on the relevant '
-                "entry. Keep declarations on one line and keep important conclusions "
-                "in prose. Use this inline form for static visuals to finish in the same "
-                "model call as the answer. Use tool calls for source-figure composition."
+                ". Use steps for sequences, bars for quantities, and comparison_table for "
+                'side-by-side comparisons. For bars include unit and bars with label and value. '
+                'Use basis "measured" with admitted evidence on each bar, or "calculated" or '
+                '"illustrative" with assumptions. For comparison_table use column labels '
+                'and rows shaped as {"label":"Option","cells":[{"text":"Value"}]}. '
+                "Write labels in the user's language and cite only admitted evidence. "
+                "Keep the declaration on one line and the conclusions in prose. A static "
+                "visual uses this form even during a tool-free answer. A source figure or "
+                "interactive widget uses its tool when available."
+            )
+        grounding_parser = None
+        if (
+            web_research_session is not None
+            or definition.model_config_key in _ANSWER_VISUAL_AGENT_KEYS
+        ):
+            grounding_parser = GroundingParser(
+                web_research_session,
+                answer_visuals=inline_visuals,
+                turn_key=_extra_str(request, "turn_id") or request.conversation_id or "",
             )
 
         scope = SpecialistToolScope(
@@ -865,6 +874,7 @@ class SpecialistFactory:
             tool_execution=tool_execution,
             accountant=accountant,
             web_research_session=web_research_session,
+            grounding_parser=grounding_parser,
         )
 
     def _runtime_context(self, request: SpecialistRequest) -> SpecialistRuntimeContext:
@@ -1284,20 +1294,12 @@ def with_answer_authoring_tools(tools: list[Any], definition: Any, request: Any)
     are released at its boundary. A live stream can only show what its client
     renders, so a client that cannot is never offered the tool.
     """
-    if definition.model_config_key not in _ANSWER_VISUAL_AGENT_KEYS:
-        return tools
-    if request.extras.get("worker"):
+    context = _answer_authoring_context(definition, request)
+    if not context:
         return tools
     if request.extras.get("disable_tools"):
         # No tools means none: a forced final response and Reply only both
         # depend on the model being unable to call anything at all.
-        return tools
-    context = request.state.get("context")
-    if not (
-        getattr(app_settings, "inline_rich_response_enabled", False)
-        and rich_response_capable_from_context(context)
-        and isinstance(context, dict)
-    ):
         return tools
     bound = {getattr(tool, "name", None) for tool in tools}
     added = [
@@ -1306,6 +1308,19 @@ def with_answer_authoring_tools(tools: list[Any], definition: Any, request: Any)
         if context.get(capability) and name not in bound
     ]
     return [*tools, *added] if added else tools
+
+
+def _answer_authoring_context(definition: Any, request: Any) -> dict[str, Any] | None:
+    context = request.state.get("context")
+    if (
+        definition.model_config_key in _ANSWER_VISUAL_AGENT_KEYS
+        and not request.extras.get("worker")
+        and app_settings.inline_rich_response_enabled
+        and isinstance(context, dict)
+        and rich_response_capable_from_context(context)
+    ):
+        return context
+    return None
 
 
 _DESCRIPTOR_TOOL_NAMES = frozenset(

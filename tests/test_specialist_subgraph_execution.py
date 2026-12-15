@@ -147,6 +147,34 @@ async def test_specialist_answers_through_a_real_create_agent_subgraph():
     assert outcome.provenance.output_policy_ids == ("public_content",)
 
 
+@pytest.mark.parametrize("capable", [True, False])
+async def test_a_tool_free_specialist_can_author_a_static_visual_without_web(capable):
+    declaration = (
+        '<!--rich:visual:{"variant":"steps","title":"Cycle","steps":'
+        '[{"title":"Gather"},{"title":"Review"}]}-->'
+    )
+    model = scripted_model([AIMessage(content=f"Gather, then review.\n\n{declaration}")])
+    factory = _factory(model)
+    request = _request(
+        state={"context": {"inline_rich_response_v1": True, "answer_visuals_v1": capable}},
+        extras={"disable_tools": True, "turn_id": "turn-1"},
+    )
+
+    outcome = await factory.invoke(request)
+
+    system_prompt = model.model_inputs[0][0].content
+    assert ("<!--rich:visual:" in system_prompt) is capable
+    assert model.call_count == 1
+    assert model.bound_tools == []
+    assert "<!--rich:visual:{" not in outcome.response.message.content
+    if capable:
+        [visual] = outcome.provenance.rich_items
+        assert visual["type"] == "answer_visual"
+        assert f"<!--rich:{visual['id']}-->" in outcome.response.message.content
+    else:
+        assert outcome.provenance.rich_items == ()
+
+
 async def test_worker_parent_context_reaches_real_model_as_untrusted_human_input():
     task = WorkerTask(
         dispatch_id="dispatch-1", task_id="task-1", position=0,

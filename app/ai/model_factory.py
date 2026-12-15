@@ -85,13 +85,27 @@ class ModelFactory:
             "temperature": temperature,
             "timeout": timeout or settings.openai_request_timeout_seconds,
             "max_retries": 0,
+            "use_responses_api": settings.openai_use_responses_api,
         }
         model_kwargs.update(kwargs)
+        reasoning = dict(model_kwargs.pop("reasoning", None) or {})
+        if model_kwargs["use_responses_api"]:
+            effort = model_kwargs.pop("reasoning_effort", None)
+            if effort is not None:
+                reasoning["effort"] = effort
+            if reasoning:
+                model_kwargs["reasoning"] = reasoning
+            # Sampling parameters are model-specific. Let the provider choose
+            # defaults on Responses, including for models absent from our catalog.
+            for unsupported in ("temperature", "top_p", "top_logprobs", "logprobs"):
+                model_kwargs.pop(unsupported, None)
+        elif "effort" in reasoning:
+            model_kwargs.setdefault("reasoning_effort", reasoning["effort"])
 
         logger.info(
             "Creating OpenAI model %s with temperature=%s, streaming=%s, reasoning=%s",
             model,
-            temperature,
+            model_kwargs.get("temperature"),
             model_kwargs.get("streaming", False),
             model_kwargs.get("reasoning"),
         )
@@ -145,19 +159,19 @@ class ModelFactory:
                 supports_reasoning=config.capabilities.get("supports_reasoning"),
             )
             effective_effort = effort if effort is not None else control.default_level
+            if effort is not None:
+                if control.levels and effort not in control.levels:
+                    raise StrictRuntimeResolutionError(
+                        "unsupported_reasoning_effort",
+                        f"{model_id} does not support reasoning effort {effort!r}",
+                    )
+                runtime_kwargs["reasoning_effort"] = effort
             if effort == "none":
                 runtime_kwargs.pop("reasoning", None)
-                runtime_kwargs["reasoning_effort"] = "none"
-                runtime_kwargs["use_responses_api"] = False
-            elif effective_effort not in {None, "none"} or runtime_kwargs.get("reasoning"):
-                runtime_kwargs["use_responses_api"] = True
+            elif effective_effort not in {None, "none"}:
                 reasoning = dict(runtime_kwargs.get("reasoning") or {})
-                if effort:
-                    reasoning["effort"] = effort
-                # The Responses API returns reasoning *summaries* only when they
-                # are asked for. With an effort but no summary the model reasons
-                # and emits nothing visible, which reads downstream as "the
-                # model never thought".
+                # Request a summary when there is an explicit or known active
+                # effort. An unfamiliar model can use its provider defaults.
                 reasoning.setdefault("summary", "auto")
                 runtime_kwargs["reasoning"] = reasoning
 

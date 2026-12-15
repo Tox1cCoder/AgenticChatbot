@@ -39,6 +39,11 @@ section 8. The server only lets the model create a visual or figure for a turn
 whose client advertised the flag along with `inlineRichResponseV1`, and only
 while the server's inline rich-response kill switch is on.
 
+Chat and Search can put a chart, comparison, or timeline into the same model
+response as the prose. This also works in Reply only and with web research
+disabled. Retrieving images, composing source figures, or building interactive
+widgets uses the answering agent's available tools in Automatic mode.
+
 ## 2. What each client receives
 
 Stored messages never change. Each response is projected for the flags of the
@@ -57,9 +62,9 @@ middle of a sentence, the text before and after it becomes separate paragraphs.
 
 | Moment | What you get | What to do |
 |---|---|---|
-| Model writes the marker | `<!--rich:visual:...-->` or `<!--rich:figure:...-->` inside `text-delta` | Reserve a neutral pending block at the marker |
+| Model writes a static visual declaration | The prose streams while the server holds and validates the declaration | Keep rendering the prose |
 | During the stream | Nothing else for these items. They are never sent as `data-rich-items`, because they become public only if the final answer places them. | Keep the pending block |
-| Completion | `data-assistant-message` with `data.message.metadata.rich_items` | Replace your registry with this list and render every marker from it. Drop anything not in it. |
+| Completion | The final content or `data-answer-reconcile` contains validated markers. `data-assistant-message` carries `data.message.metadata.rich_items`. | Replace your registry with this list and render the markers from the final content. |
 | Completion, client without `answerVisualsV1` | The stream never shows a visual marker in `text-delta`. If one was held back, a `data-answer-reconcile` frame arrives with the final text, fallback included. | Show `data.content` in place of the draft (the existing reconcile rule) |
 
 Use the same marker parser, registry and components for live streams and

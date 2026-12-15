@@ -1024,6 +1024,7 @@ class TestWidgetToolHtmlContract:
         assert "widget_type" not in payload
         assert payload["status"] == "active"
         assert "quality_guidance" not in payload
+        assert payload["marker"] == f"<!--rich:widget:{payload['widget_id']}-->"
 
     @pytest.mark.parametrize(
         "bad_state,match",

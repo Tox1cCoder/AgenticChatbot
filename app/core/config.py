@@ -409,6 +409,10 @@ class Settings(BaseSettings):
         default=60,
         description="Timeout for OpenAI API requests in seconds",
     )
+    openai_use_responses_api: bool = Field(
+        default=True,
+        description="Use Responses for OpenAI chat. Disable for a Chat Completions-only gateway.",
+    )
     provider_retry_attempts: int = Field(
         default=3,
         description="Number of retry attempts for provider API calls before fallback",
