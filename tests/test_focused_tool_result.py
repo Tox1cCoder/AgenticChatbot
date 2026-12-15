@@ -284,6 +284,45 @@ def test_two_dates_for_the_same_event_both_survive():
     assert len(result.excerpts) == 2
 
 
+def test_signed_numbers_with_opposite_meanings_both_survive():
+    payload = json.dumps(
+        {
+            "a": "The operating margin changed by 10 percent during the quarter.",
+            "b": "The operating margin changed by -10 percent during the quarter.",
+        }
+    )
+
+    result = _select(payload, "How did the operating margin change?")
+
+    assert len(result.excerpts) == 2
+
+
+def test_version_number_ordering_is_not_deduplicated():
+    payload = json.dumps(
+        {
+            "a": "The supported client version for this deployment is Aurora 4.2.",
+            "b": "The supported client version for this deployment is Aurora 2.4.",
+        }
+    )
+
+    result = _select(payload, "Which Aurora client version is supported?")
+
+    assert len(result.excerpts) == 2
+
+
+def test_dates_with_different_months_are_not_deduplicated():
+    payload = json.dumps(
+        {
+            "a": "The vendor release date for Aurora is 14 March 2026.",
+            "b": "The vendor release date for Aurora is 14 April 2026.",
+        }
+    )
+
+    result = _select(payload, "What is the Aurora vendor release date?")
+
+    assert len(result.excerpts) == 2
+
+
 def test_a_leaf_without_spaces_is_chunked_within_the_bound_and_keeps_every_character():
     """Unspaced text has no split point; it must still be bounded, not mangled."""
     body = "\u754c" * 5_000
@@ -303,6 +342,17 @@ def test_an_unbroken_machine_generated_token_keeps_its_final_character():
     assert omitted == 0
     assert "".join(text for _, text in chunks) == body
     assert chunks[-1][1].endswith("Z")
+
+
+def test_chunking_preserves_short_remainders_without_exceeding_the_bound():
+    for length in (1_201, 1_202, 2_401, 2_402):
+        body = "A" * length
+
+        chunks, omitted = _chunks("$.token", body)
+
+        assert omitted == 0
+        assert all(len(text) <= _CANDIDATE_MAX_CHARS for _, text in chunks)
+        assert "".join(text for _, text in chunks) == body
 
 
 def test_numeric_json_facts_are_readable_through_their_key():

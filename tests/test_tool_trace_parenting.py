@@ -195,22 +195,25 @@ async def test_ancestry_survives_the_synchronous_thread_hop():
     """
     provider = _TracedProvider(name="provider_tool")
 
-    class _SyncProduct:
-        name = "sync_product"
+    def _sync_product(query: str) -> str:
+        return provider.invoke({"query": query})
 
-        def invoke(self, args: dict[str, Any]) -> str:
-            return provider.invoke({"query": args["query"]})
+    product = StructuredTool.from_function(
+        func=_sync_product,
+        name="sync_product",
+        description="Synchronously calls one provider.",
+    )
 
     handler = _RecordingHandler()
 
     with tracing_context(enabled=False):
         await _in_a_traced_node(
             handler,
-            tool_map={"sync_product": _SyncProduct()},
+            tool_map={"sync_product": product},
             call=_call("sync_product", query="q"),
         )
 
-    assert handler.only("provider_tool").parent_run_id is not None
+    assert handler.only("provider_tool").parent_run_id == handler.only("sync_product").run_id
 
 
 async def test_every_retry_attempt_reaches_the_provider_beneath_its_own_run():
