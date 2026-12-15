@@ -52,6 +52,9 @@ class CustomAgent(BaseAgent):
         runtime_model_resolver: IRuntimeModelResolver | None = None,
         recorder: ModelUsageRecorder | None = None,
     ):
+        # The base initializer reads ``agent_id`` (from the spec) when default
+        # Gemini setup fails, so the spec must exist first.
+        self._spec = spec
         model_request = spec.model_request or {}
         super().__init__(
             model_name=model_request.get("model"),
@@ -59,7 +62,6 @@ class CustomAgent(BaseAgent):
             runtime_model_resolver=runtime_model_resolver,
             recorder=recorder,
         )
-        self._spec = spec
         # Deferred/loaded tool state is keyed by the runtime id so two custom
         # agents in the same conversation never share loaded tools.
         self.tool_state_key = spec.runtime_agent_id

@@ -7,6 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse, urlunparse
+from uuid import UUID
 
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -251,6 +252,14 @@ class Settings(BaseSettings):
         return str(value or "development").strip().lower() or "development"
 
     # Security
+    admin_user_ids: list[UUID] = Field(
+        default_factory=list,
+        description="Explicit user UUID allowlist for administrator operations; empty denies all",
+    )
+    mcp_allow_api_stdio: bool = Field(
+        default=False,
+        description="Allow administrators to configure or enable stdio MCP servers through the API",
+    )
     secret_key: str = Field(
         repr=False,
         default="",
@@ -1232,13 +1241,6 @@ class Settings(BaseSettings):
         default=30,
         description="Timeout for individual tool calls in seconds",
     )
-    tool_execution_consecutive_errors_limit: int = Field(
-        default=3,
-        description=(
-            "Maximum repeated same tool/error/argument outputs before forcing "
-            "final no-tools synthesis."
-        ),
-    )
 
     # Tool Execution Policy Configuration (origin-aware timeout/retry policy)
     tool_execution_policies: dict[str, ToolExecutionPolicyOverride] = Field(
@@ -1967,7 +1969,6 @@ class Settings(BaseSettings):
         "react_agent_recursion_limit",
         "planning_rubric_max_iterations",
         "agentic_max_iterations",
-        "tool_execution_consecutive_errors_limit",
         "celery_worker_concurrency",
         "celery_worker_prefetch_multiplier",
         "celery_worker_max_tasks_per_child",
