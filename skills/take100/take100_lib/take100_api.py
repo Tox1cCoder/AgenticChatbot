@@ -980,6 +980,11 @@ def _cmd_save(client: Take100Client, args: argparse.Namespace) -> dict:
                     "--skip-validation to file them as-is.",
                 }
             )
+    _refuse_on_punch_problems(
+        client,
+        [{"date": date, "time_in": args.time_in, "time_out": args.time_out,
+          "status": day_status}],
+    )
     _refuse_if_on_file(client, [date])
 
     post = client.save_timesheet if args.action == "save" else client.submit_timesheet
@@ -994,6 +999,24 @@ def _cmd_save(client: Take100Client, args: argparse.Namespace) -> dict:
     if day_status:
         result["applied"] = _applied_summary(day_status)
     return result
+
+
+def _punch_problems(client: Take100Client, days: list[dict]) -> dict[str, list[str]]:
+    # Imported here: punch_check builds on this module.
+    from take100_lib import punch_check
+
+    return punch_check.punch_problems(days, punch_check.live_fetcher(client))
+
+
+def _refuse_on_punch_problems(client: Take100Client, days: list[dict]) -> None:
+    problems = _punch_problems(client, days)
+    if problems:
+        raise CommandRefused(
+            {
+                "error": "The punches do not support this timesheet yet. Nothing was sent.",
+                "problems": problems,
+            }
+        )
 
 
 def _parse_days(raw: str | None) -> list[dict]:
@@ -1042,6 +1065,13 @@ def _cmd_save_many(client: Take100Client, args: argparse.Namespace) -> dict:
     """
     days = _parse_days(args.days)
     plan, problems = _plan_days(client.fetch_periods(), days)
+    checks = [
+        {"date": day["date"], "time_in": day.get("time_in"), "time_out": day.get("time_out"),
+         "status": status}
+        for day, _, _, status in plan
+    ]
+    for date, found in _punch_problems(client, checks).items():
+        problems.setdefault(date, []).extend(found)
     for date, existing in _timesheets_on_file(client, [day["date"] for day in days]).items():
         problems.setdefault(date, []).append(
             f"A timesheet is already on file: {', '.join(item['no'] for item in existing)}."

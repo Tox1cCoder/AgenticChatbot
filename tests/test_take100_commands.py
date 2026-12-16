@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from take100_lib import take100_api
+from take100_lib import attendance_api, take100_api
 from take100_lib.take100_api import CommandRefused
 
 PERIOD = {"from": "2026-09-21", "to": "2026-10-20", "month": "this_month"}
@@ -93,6 +93,28 @@ class StubClient:
         return {"id": len(self.saved)}
 
     submit_timesheet = save_timesheet
+
+
+def _punch(day: str, check_in="07:55:10", check_out: str | None = "17:00:30") -> dict:
+    return {"attendanceDate": day, "checkIn": check_in, "checkOut": check_out}
+
+
+@pytest.fixture(autouse=True)
+def punches(monkeypatch):
+    """The attendance panel: an on-time day for every date unless a test overrides it."""
+    overrides: dict = {}
+    requested: list = []
+
+    def fake_fetch(dates, employee):
+        requested.append((tuple(dates), employee))
+        found = {day: overrides.get(day, _punch(day)) for day in dates}
+        return {day: record for day, record in found.items() if record is not None}
+
+    monkeypatch.setattr(attendance_api, "fetch_punches", fake_fetch)
+    monkeypatch.setattr(StubClient, "get_employee_code", lambda self: "VT0001", raising=False)
+    fake_fetch.overrides = overrides
+    fake_fetch.requested = requested
+    return fake_fetch
 
 
 def _args(**overrides) -> argparse.Namespace:
@@ -264,6 +286,98 @@ def test_save_many_with_submit_posts_for_approval():
 
     assert result["submitted"] is True
     assert client.calls == ["submit 2026-09-29"]
+    assert client.saved == []
+
+
+# --- punch check before filing ------------------------------------------------------
+
+
+def _ot_app(day: str, until: str) -> dict:
+    return {"application_type_name": "over time", "reason_id": 6, "from_date": day,
+            "to_date": day, "from_time": "17:00", "to_time": until, "status": 1,
+            "created_at": "2026-10-13"}
+
+
+def _save_many(client, days, **overrides):
+    return take100_api._cmd_save_many(
+        client, _args(action="save-many", days=json.dumps(days), **overrides)
+    )
+
+
+def test_a_day_without_a_check_out_is_not_filed_as_a_standard_day(punches):
+    # Seen live 2026-12-14: the panel had the check-in only, and the agent filed 08:00-17:00.
+    punches.overrides["2026-10-12"] = _punch("2026-10-12", "07:51:35", None)
+    punches.overrides["2026-10-13"] = None  # no punches at all yet
+    client = StubClient()
+    days = [{"date": "2026-10-12", "entries": _entries()},
+            {"date": "2026-10-13", "entries": _entries()},
+            {"date": "2026-10-09", "entries": _entries()}]
+
+    with pytest.raises(CommandRefused) as refused:
+        _save_many(client, days)
+
+    problems = refused.value.payload["problems"]
+    assert sorted(problems) == ["2026-10-12", "2026-10-13"]
+    assert "no check-out" in problems["2026-10-12"][0]
+    assert "no punches" in problems["2026-10-13"][0]
+    assert client.saved == []
+
+
+def test_unfiled_overtime_must_be_filed_before_the_timesheet(punches):
+    punches.overrides["2026-10-12"] = _punch("2026-10-12", "07:51:35", "20:30:10")
+    client = StubClient()
+
+    with pytest.raises(CommandRefused) as refused:
+        _save_many(client, [{"date": "2026-10-12", "entries": _entries()}])
+
+    assert "OT 17:00-20:30" in refused.value.payload["problems"]["2026-10-12"][0]
+    assert client.saved == []
+
+
+def test_filed_overtime_lets_the_day_through_even_before_the_punches_sync(punches):
+    punches.overrides["2026-10-12"] = _punch("2026-10-12", "07:51:35", None)
+    client = StubClient(applications=[_ot_app("2026-10-12", "20:30")])
+
+    result = _save_many(client, [{"date": "2026-10-12", "entries": _entries(time_out="20:30")}])
+
+    assert result["success"] is True
+    assert client.saved[0][2] == "20:30"
+
+
+def test_unfiled_late_arrival_must_be_filed_before_the_timesheet(punches):
+    punches.overrides["2026-10-12"] = _punch("2026-10-12", "08:20:00", "17:00:10")
+    client = StubClient()
+
+    with pytest.raises(CommandRefused) as refused:
+        take100_api._cmd_save(client, _args(date="2026-10-12", entries=json.dumps(_entries())))
+
+    assert "hour-leave 08:00-08:20" in refused.value.payload["problems"]["2026-10-12"][0]
+    assert client.saved == []
+
+
+def test_times_the_user_states_are_not_second_guessed(punches):
+    punches.overrides["2026-10-13"] = None
+    client = StubClient()
+    days = [{"date": "2026-10-13", "time_in": "08:00", "time_out": "17:00",
+             "entries": _entries()}]
+
+    result = _save_many(client, days)
+
+    assert result["success"] is True
+    assert punches.requested == []  # nothing left to check, so the panel is not asked
+
+
+def test_an_unreachable_panel_refuses_instead_of_assuming(monkeypatch):
+    def unreachable(dates, employee):
+        raise attendance_api.AttendanceUnavailableError("192.168.2.50:3333 timed out")
+
+    monkeypatch.setattr(attendance_api, "fetch_punches", unreachable)
+    client = StubClient()
+
+    with pytest.raises(CommandRefused) as refused:
+        _save_many(client, [{"date": "2026-10-12", "entries": _entries()}])
+
+    assert "could not be checked" in refused.value.payload["problems"]["2026-10-12"][0]
     assert client.saved == []
 
 

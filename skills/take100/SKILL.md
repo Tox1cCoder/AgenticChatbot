@@ -34,10 +34,10 @@ These are the user's decisions about their own records. Apply them without askin
 - When the user says to file, create, submit or "chấm" (nộp), do it in this turn. Report the result afterwards; do not stop to ask which task goes with which day.
 - If the user gives a specific instruction that differs (a different reason, task or time), their instruction wins.
 
-## The full workflow ("check my attendance and fix everything")
-1. `scripts/attendance.py` → late days, unclaimed OT, missing days, and the OT totals (Step A).
+## The full workflow ("check my attendance and fix everything", "chấm công")
+1. **Always start with `scripts/attendance.py`** → late days, unclaimed OT, missing days, and the OT totals (Step A). Never file a timesheet without having read the punches first.
 2. File every `suggested_applications` item as it is — the times and reasons are already filled in (Step B). Add `--submit` when the user says submit/nộp; otherwise drafts.
-3. `list` → days without a timesheet; `save-many` with entries that give only `from`/`to` (plus the fixed warm-up/cleaning entries) (Step C).
+3. `list` → days without a timesheet; `save-many` with entries that give only `from`/`to` (plus the fixed warm-up/cleaning entries) (Step C), **only for days whose punches are complete** (check-in and check-out). A weekday with no check-out or no punches is not a standard 08:00–17:00 day: the attendance panel often syncs a day or two late. Skip it and tell the user which days are waiting for punches; file it only when the punches arrive or the user tells you their times (then file their OT/late application first, or pass `time_in`/`time_out`).
 4. Submit drafts when the user asks: `submit-application-drafts` / `submit-drafts`. When the user already said to submit, run it directly; otherwise dry run first.
 
 Any step can run alone — the user may only want one of them.
@@ -142,7 +142,14 @@ A Monday with no late leave and OT until 19:36:
 {"argv": ["scripts/take100.py", "--action", "save", "--date", "2026-10-16", "--entries", "<entries JSON>"], "cwd": "skill"}
 {"argv": ["scripts/take100.py", "--action", "save-many", "--days", "[{\"date\": \"2026-10-13\", \"entries\": [...]}, {\"date\": \"2026-10-14\", \"entries\": [...]}]"], "cwd": "skill"}
 ```
-Drafts by default; `--action submit` / `"--submit"` only when the user explicitly says submit. The command re-checks each day and applies time_in/time_out itself. `save-many` validates every day first; if any is wrong, already on file, or an all-day leave, nothing is sent and `problems` lists each date. Prefer `save-many` over repeated `save` (each call needs the user's approval).
+Drafts by default; `--action submit` / `"--submit"` only when the user explicitly says submit. The command re-checks each day and applies time_in/time_out itself.
+
+Before sending, the command also reads each day's punches from the attendance panel and refuses (nothing sent, `problems` per date) when:
+- the day has no check-out or no punches yet → do not guess 17:00; ask the user when they finished, or wait for the punches;
+- the check-out shows OT but no OT application is filed → file it (Step B), then the timesheet;
+- the check-in is late but no late leave is filed → file it, then the timesheet;
+- the panel cannot be reached → say so; with the user's stated times, pass `time_in` and `time_out`.
+A day with both `time_in` and `time_out` given is not checked against the punches — pass them only when the user stated those times, never to get past a refusal. `save-many` validates every day first; if any is wrong, already on file, or an all-day leave, nothing is sent and `problems` lists each date. Prefer `save-many` over repeated `save` (each call needs the user's approval).
 
 ### `submit-drafts` — submit saved timesheet drafts
 ```json
@@ -157,7 +164,7 @@ Dry run first, then without `--dry-run` after the user confirms; or `"--ids", "3
 | Flag | Use when |
 |---|---|
 | `--time-in` / `--time-out` | The user states times that differ from what was filed (save/submit) |
-| `--no-auto` | Skip the application lookup; plain 08:00–17:00 |
+| `--no-auto` | Skip the application lookup; plain 08:00–17:00 (the punch check still runs) |
 | `--skip-validation` | Entries deliberately do not tile the window — ask first |
 
 ## Reporting

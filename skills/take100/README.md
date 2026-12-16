@@ -26,7 +26,7 @@ do; on Linux the take100 commands may fail with `CERTIFICATE_VERIFY_FAILED`.
 | Variable | Used for |
 |---|---|
 | `TAKE100_EMAIL`, `TAKE100_PASSWORD` | take100dot.com — every command |
-| `ATTENDANCE_USERNAME`, `ATTENDANCE_PASSWORD` | the attendance panel — `scripts/attendance.py` only |
+| `ATTENDANCE_USERNAME`, `ATTENDANCE_PASSWORD` | the attendance panel — `scripts/attendance.py`, and the punch check `save`/`save-many` run before filing a timesheet |
 
 For Claude Code, set them as user environment variables and open a new terminal:
 

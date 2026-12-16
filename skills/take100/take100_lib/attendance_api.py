@@ -78,6 +78,39 @@ def read_cached_base_url(session_cache_path: str | os.PathLike[str]) -> str | No
     return None
 
 
+def session_cache_path_from_env() -> str:
+    return os.getenv("ATTENDANCE_SESSION_CACHE_PATH") or DEFAULT_SESSION_CACHE_PATH
+
+
+def resolve_base_url(explicit: str | None, session_cache_path: str) -> str | None:
+    """--base-url, then ATTENDANCE_BASE_URL, then the last URL that authenticated."""
+    # The address may be a local server or tunnel; keep it configurable.
+    return explicit or os.getenv("ATTENDANCE_BASE_URL") or read_cached_base_url(session_cache_path)
+
+
+def fetch_punches(dates: list[str], employee_code: str) -> dict[str, dict]:
+    """
+    The employee's punch rows for the given dates, keyed by date; a date with no row
+    is absent. Raises AttendanceUnavailableError when the panel cannot be asked.
+    """
+    username, password = os.getenv("ATTENDANCE_USERNAME"), os.getenv("ATTENDANCE_PASSWORD")
+    if not username or not password:
+        raise AttendanceUnavailableError("ATTENDANCE_USERNAME/ATTENDANCE_PASSWORD are not set")
+    cache_path = session_cache_path_from_env()
+    base_url = resolve_base_url(None, cache_path)
+    if not base_url:
+        raise AttendanceUnavailableError("the attendance panel URL is unknown; run "
+                                         "attendance.py with --base-url once")
+    client = AttendanceClient(base_url, username, password, cache_path)
+    try:
+        rows = client.fetch_attendance(
+            date.fromisoformat(min(dates)), date.fromisoformat(max(dates)), employee_code
+        )
+    except (requests.RequestException, AttendanceLoginError) as exc:
+        raise AttendanceUnavailableError(f"{base_url} could not be read: {exc}") from exc
+    return {row["attendanceDate"]: row for row in rows}
+
+
 class AttendanceClient:
     """HTTP client for the attendance panel with a persisted NextAuth session."""
 
@@ -477,13 +510,8 @@ def main():
         _fail("Missing credentials. Set ATTENDANCE_USERNAME/ATTENDANCE_PASSWORD in the "
               "take100 skill's secret settings or as environment variables.")
 
-    session_cache_path = os.getenv("ATTENDANCE_SESSION_CACHE_PATH") or DEFAULT_SESSION_CACHE_PATH
-    # The address may be a local server or tunnel; keep it configurable.
-    base_url = (
-        args.base_url
-        or os.getenv("ATTENDANCE_BASE_URL")
-        or read_cached_base_url(session_cache_path)
-    )
+    session_cache_path = session_cache_path_from_env()
+    base_url = resolve_base_url(args.base_url, session_cache_path)
     if not base_url:
         _fail("The attendance panel URL is unknown. Ask the user for the current "
               "attendance panel URL and pass it with --base-url.")
