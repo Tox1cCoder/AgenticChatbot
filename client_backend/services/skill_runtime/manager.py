@@ -33,6 +33,7 @@ COMMAND_INPUT_SCHEMA = {
     "additionalProperties": False,
 }
 
+
 @dataclass
 class SkillReadiness:
     """Whether a bundle can currently service its fixed command tool."""
