@@ -3,12 +3,14 @@ punch_check.py — compare a timesheet about to be filed with the day's real pun
 
 The timesheet window comes from the filed applications, so a day whose overtime or late
 leave was never filed — or whose punches have not reached the attendance panel yet —
-would silently be filed as 08:00-17:00. These checks refuse such a day before anything
-is sent. A day whose times the caller states (time_in/time_out, i.e. the user said
-them) is not second-guessed on that side.
+would silently be filed as 08:00-17:00. These checks refuse such a past day before
+anything is sent. Today is the exception for the end of the day: the user may file it
+before leaving, so a missing check-out today means 17:00 (or the filed OT). A time the
+caller states (time_in/time_out, i.e. the user said it) is not second-guessed.
 """
 
 from collections.abc import Callable
+from datetime import date
 
 import requests
 
@@ -18,8 +20,12 @@ from take100_lib.take100_api import DEFAULT_TIME_OUT, to_minutes
 PunchFetcher = Callable[[list[str]], dict[str, dict]]
 
 
-def _end_problem(day: str, record: dict | None, status: dict | None) -> str | None:
+def _end_problem(day: str, record: dict | None, status: dict | None, today: str) -> str | None:
     if status and status.get("is_overtime"):
+        return None
+    if day == today and (record is None or not record.get("checkOut")):
+        # The user may file today before leaving; the day then ends at 17:00 (or the
+        # filed OT), and a later departure is theirs to report.
         return None
     if record is None or not record.get("checkOut"):
         missing = "no punches" if record is None else "a check-in but no check-out"
@@ -50,12 +56,15 @@ def _start_problem(day: str, record: dict | None, status: dict | None) -> str | 
     return None
 
 
-def punch_problems(days: list[dict], fetch: PunchFetcher) -> dict[str, list[str]]:
+def punch_problems(
+    days: list[dict], fetch: PunchFetcher, today: str | None = None
+) -> dict[str, list[str]]:
     """
     Problems per date for ``days`` = [{"date", "time_in", "time_out", "status"}], where
     time_in/time_out are the caller's explicit times (None when derived) and status is
-    take100's day summary (None when not looked up).
+    take100's day summary (None when not looked up). ``today`` defaults to the system date.
     """
+    today = today or date.today().isoformat()
     to_check = [day for day in days if not (day["time_in"] and day["time_out"])]
     if not to_check:
         return {}
@@ -73,7 +82,7 @@ def punch_problems(days: list[dict], fetch: PunchFetcher) -> dict[str, list[str]
         record = punches.get(day["date"])
         found = []
         if not day["time_out"]:
-            found.append(_end_problem(day["date"], record, day["status"]))
+            found.append(_end_problem(day["date"], record, day["status"], today))
         if not day["time_in"]:
             found.append(_start_problem(day["date"], record, day["status"]))
         found = [problem for problem in found if problem]

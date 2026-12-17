@@ -80,10 +80,10 @@ HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 # The user's filing rules (2026-12-14):
 # - OT runs 17:00 to the exact check-out minute (18:48:30 -> 18:48), never past 21:00.
-#   A check-out less than 5 minutes after 17:00 (17:01, 17:02) is not overtime.
+#   A check-out a few minutes after 17:00 (17:01 ... 17:05) counts as 17:00: no overtime.
 # - A late leave runs 08:00 to the check-in minute (08:51:03 -> 08:51).
 OT_LATEST_END = "21:00"
-OT_MIN_MINUTES = 5
+OT_MIN_MINUTES = 6
 DEFAULT_LATE_REASON = "Lý do sức khỏe"
 
 

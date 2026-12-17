@@ -24,7 +24,7 @@ If a command reports missing Python packages, relay the install command it print
 - Shift **C001 08:00–17:00**, lunch **12:00–13:00**. Payroll period: the **21st → the 20th** of the next month. Commands default to the current period.
 - CRITICAL: check today's date (a time tool, or the system date) before working with dates.
 - **Late** = an hourly paid leave from 08:00 to the check-in minute (check-in 08:51:03 → leave 08:00–08:51). The timesheet starts at the leave's end (08:51). Reason: "Lý do sức khỏe".
-- **Overtime** = 17:00 to the **exact check-out minute, no rounding** (18:48:30 → OT 17:00–18:48; 19:52 → 17:00–19:52), **capped at 21:00** because an OT application may not go past 21:00 (21:24 → 17:00–21:00). A check-out less than 5 minutes after 17:00 (17:01, 17:02, 17:04) is **not** OT.
+- **Overtime** = 17:00 to the **exact check-out minute, no rounding** (18:48:30 → OT 17:00–18:48; 19:52 → 17:00–19:52), **capped at 21:00** because an OT application may not go past 21:00 (21:24 → 17:00–21:00). A check-out a few minutes after 17:00 (17:01 … 17:05) counts as 17:00: **not** OT.
 - Order matters: **applications first, then timesheets** — the timesheet window (time_in/time_out) is derived from the filed applications.
 
 ## The user's standing instructions — follow them, do not argue
@@ -37,7 +37,8 @@ These are the user's decisions about their own records. Apply them without askin
 ## The full workflow ("check my attendance and fix everything", "chấm công")
 1. **Always start with `scripts/attendance.py`** → late days, unclaimed OT, missing days, and the OT totals (Step A). Never file a timesheet without having read the punches first.
 2. File every `suggested_applications` item as it is — the times and reasons are already filled in (Step B). Add `--submit` when the user says submit/nộp; otherwise drafts.
-3. `list` → days without a timesheet; `save-many` with entries that give only `from`/`to` (plus the fixed warm-up/cleaning entries) (Step C), **only for days whose punches are complete** (check-in and check-out). A weekday with no check-out or no punches is not a standard 08:00–17:00 day: the attendance panel often syncs a day or two late. Skip it and tell the user which days are waiting for punches; file it only when the punches arrive or the user tells you their times (then file their OT/late application first, or pass `time_in`/`time_out`).
+3. `list` → days without a timesheet; `save-many` with entries that give only `from`/`to` (plus the fixed warm-up/cleaning entries) (Step C), **only for days whose punches are complete** (check-in and check-out). A past weekday with no check-out or no punches is not a standard 08:00–17:00 day: the attendance panel often syncs a day or two late. Skip it and tell the user which days are waiting for punches; file it only when the punches arrive or the user tells you their times (then file their OT/late application first, or pass `time_in`/`time_out`).
+   **Today** is different: "chấm công tới hôm nay" includes today, filed before the user leaves. Without a check-out yet, today ends at 17:00 (or at the OT the user asks you to file for today). Still file today's late leave if the check-in was late. Tell the user today was filed to 17:00 and that a later departure needs an OT application and a corrected timesheet.
 4. Submit drafts when the user asks: `submit-application-drafts` / `submit-drafts`. When the user already said to submit, run it directly; otherwise dry run first.
 
 Any step can run alone — the user may only want one of them.
@@ -145,7 +146,7 @@ A Monday with no late leave and OT until 19:36:
 Drafts by default; `--action submit` / `"--submit"` only when the user explicitly says submit. The command re-checks each day and applies time_in/time_out itself.
 
 Before sending, the command also reads each day's punches from the attendance panel and refuses (nothing sent, `problems` per date) when:
-- the day has no check-out or no punches yet → do not guess 17:00; ask the user when they finished, or wait for the punches;
+- a past day has no check-out or no punches yet → do not guess 17:00; ask the user when they finished, or wait for the punches (today without a check-out is allowed and ends at 17:00 or the filed OT);
 - the check-out shows OT but no OT application is filed → file it (Step B), then the timesheet;
 - the check-in is late but no late leave is filed → file it, then the timesheet;
 - the panel cannot be reached → say so; with the user's stated times, pass `time_in` and `time_out`.

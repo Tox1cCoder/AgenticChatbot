@@ -367,6 +367,33 @@ def test_times_the_user_states_are_not_second_guessed(punches):
     assert punches.requested == []  # nothing left to check, so the panel is not asked
 
 
+def test_today_can_be_filed_before_the_check_out_exists():
+    from take100_lib import punch_check
+
+    def fetch(dates):
+        return {"2026-12-17": _punch("2026-12-17", "07:55:00", None)}
+
+    day = {"date": "2026-12-17", "time_in": None, "time_out": None, "status": None}
+    past_day = {**day, "date": "2026-12-16"}
+
+    problems = punch_check.punch_problems([day, past_day], fetch, today="2026-12-17")
+
+    assert list(problems) == ["2026-12-16"]  # only the past day without punches
+
+
+def test_today_still_needs_its_late_leave():
+    from take100_lib import punch_check
+
+    def fetch(dates):
+        return {"2026-12-17": _punch("2026-12-17", "08:48:31", None)}
+
+    day = {"date": "2026-12-17", "time_in": None, "time_out": None, "status": None}
+
+    problems = punch_check.punch_problems([day], fetch, today="2026-12-17")
+
+    assert "hour-leave 08:00-08:48" in problems["2026-12-17"][0]
+
+
 def test_an_unreachable_panel_refuses_instead_of_assuming(monkeypatch):
     def unreachable(dates, employee):
         raise attendance_api.AttendanceUnavailableError("192.168.2.50:3333 timed out")
