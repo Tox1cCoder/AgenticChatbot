@@ -508,7 +508,6 @@ async def test_the_stream_loop_finishes_normally_when_nothing_stopped_it():
     assert "complete" in seen
 
 
-
 async def _durably_stopped_turn(monkeypatch, partial: str):
     """A turn another worker stops mid-answer: an event source and a row reader."""
     from app.schemas.generation import CreateGeneration
