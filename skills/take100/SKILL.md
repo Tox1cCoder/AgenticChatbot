@@ -24,7 +24,7 @@ If a command reports missing Python packages, relay the install command it print
 - Shift **C001 08:00–17:00**, lunch **12:00–13:00**. Payroll period: the **21st → the 20th** of the next month. Commands default to the current period.
 - CRITICAL: check today's date (a time tool, or the system date) before working with dates.
 - **Late** = an hourly paid leave from 08:00 to the check-in minute (check-in 08:51:03 → leave 08:00–08:51). The timesheet starts at the leave's end (08:51). Reason: "Lý do sức khỏe".
-- **Overtime** = 17:00 to the **exact check-out minute, no rounding** (18:48:30 → OT 17:00–18:48; 19:52 → 17:00–19:52), **capped at 21:00** because an OT application may not go past 21:00 (21:24 → 17:00–21:00). A check-out a few minutes after 17:00 (17:01 … 17:05) counts as 17:00: **not** OT.
+- **Overtime** = 17:00 to the **exact check-out minute** (18:48:30 → OT 17:00–18:48; 19:52 → 17:00–19:52), except that a check-out at **:57, :58 or :59 rounds up to the next full hour** (17:57 → 17:00–18:00; 20:58 → 17:00–21:00); no other rounding. **Capped at 21:00** because an OT application may not go past 21:00 (21:24 → 17:00–21:00). A check-out a few minutes after 17:00 (17:01 … 17:05) counts as 17:00: **not** OT.
 - Order matters: **applications first, then timesheets** — the timesheet window (time_in/time_out) is derived from the filed applications.
 
 ## The user's standing instructions — follow them, do not argue
@@ -60,7 +60,7 @@ Output: `days`, `missing_workdays`, `suggested_applications`, `totals`, `warning
 |---|---|
 | `check_in` / `check_out` | Real punches; `check_out` null = missing or still at work |
 | `late_minutes` / `unexcused_late_minutes` | After 08:00 / not covered by a filed late leave |
-| `overtime_minutes` / `unclaimed_overtime_minutes` | OT under the rules: 17:00 to the check-out minute, cut at 21:00, under 5 min = 0 / of that, beyond the filed OT end |
+| `overtime_minutes` / `unclaimed_overtime_minutes` | OT under the rules: 17:00 to the check-out minute (:57–:59 round up to the hour), cut at 21:00, under 5 min = 0 / of that, beyond the filed OT end |
 | `filed` | take100's `late_until`, `early_from`, `ot_from`, `ot_to`, `all_day_leave` |
 | `notes` | Missing check-out, weekend, filed late/OT that stops short of the punches |
 

@@ -78,18 +78,23 @@ STATUS_LABELS = {
 WEEKEND_DAYS = (5, 6)
 HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
-# The user's filing rules (2026-12-14):
+# The user's filing rules (2026-12-14, rounding added 2026-12-18):
 # - OT runs 17:00 to the exact check-out minute (18:48:30 -> 18:48), never past 21:00.
+#   A check-out at :57-:59 rounds up to the next full hour (20:58 -> 21:00, 17:57 -> 18:00).
 #   A check-out a few minutes after 17:00 (17:01 ... 17:05) counts as 17:00: no overtime.
 # - A late leave runs 08:00 to the check-in minute (08:51:03 -> 08:51).
 OT_LATEST_END = "21:00"
 OT_MIN_MINUTES = 6
+OT_ROUND_UP_FROM_MINUTE = 57
 DEFAULT_LATE_REASON = "Lý do sức khỏe"
 
 
 def overtime_end(check_out: str) -> str | None:
-    """The OT end a check-out allows ('19:36:38' -> '19:36'), or None for no OT."""
-    end = min(to_minutes(check_out), to_minutes(OT_LATEST_END))
+    """The OT end a check-out allows ('19:36:38' -> '19:36', '20:58' -> '21:00'), or None."""
+    out = to_minutes(check_out)
+    if out % 60 >= OT_ROUND_UP_FROM_MINUTE:
+        out += 60 - out % 60
+    end = min(out, to_minutes(OT_LATEST_END))
     if end - to_minutes(DEFAULT_TIME_OUT) < OT_MIN_MINUTES:
         return None
     return from_minutes(end)

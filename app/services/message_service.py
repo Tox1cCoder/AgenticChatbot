@@ -798,6 +798,36 @@ class MessageService(IMessageService):
             data=self._generation_status_data(offered),
         )
 
+    def _stopped_status_event(
+        self,
+        snapshot: Any,
+        *,
+        sequence: int,
+        conversation_id: Any,
+        message_id: Any,
+    ) -> V3StreamEvent | None:
+        """The committed Stop, for a stream that can still carry it.
+
+        Without it a stopped stream just ends, and a transport that never saw
+        an outcome reports the truncation it would report for a crash, while
+        the row says ``stopped``. Only a committed stop is published: with no
+        snapshot the stream stays unexplained, which is the truth.
+        """
+        from app.models.generation import GenerationStatus
+
+        if snapshot is None or snapshot.status not in (
+            GenerationStatus.STOPPED,
+            GenerationStatus.COMPLETED_PARTIAL,
+        ):
+            return None
+        return make_event(
+            "generation_status",
+            sequence=sequence,
+            conversation_id=str(conversation_id),
+            message_id=str(message_id),
+            data=self._generation_status_data(snapshot),
+        )
+
     async def _aworker_transition(
         self,
         generation: Any,
@@ -2291,7 +2321,15 @@ class MessageService(IMessageService):
 
         # ---- Handle cancellation after the loop exits ----
         if turn.inflight.is_cancelled:
-            await self._astop_user_turn(turn)
+            stopped = await self._astop_user_turn(turn)
+            status_event = self._stopped_status_event(
+                stopped,
+                sequence=turn.next_sequence(),
+                conversation_id=turn.conversation_id,
+                message_id=turn.bot_message_id,
+            )
+            if status_event is not None:
+                yield status_event
             return
 
         if turn.terminal_error is not None:
@@ -2498,8 +2536,11 @@ class MessageService(IMessageService):
         turn.registry.mark_paused(turn.registry_key)
         return paused
 
-    async def _astop_user_turn(self, turn: _UserTurn) -> None:
-        """A cooperative Stop: keep the partial, then confirm the stop on the row."""
+    async def _astop_user_turn(self, turn: _UserTurn) -> Any:
+        """A cooperative Stop: keep the partial, then confirm the stop on the row.
+
+        Returns the committed snapshot, or None when the stop was not recorded.
+        """
         turn.cancel_title_task()
         partial = turn.inflight.partial_text.strip()
         assistant_message_id = None
@@ -2517,13 +2558,14 @@ class MessageService(IMessageService):
         # The worker confirming it let go. Only this side can make the
         # transition, which is what turns a client's `stop_requested` into an
         # authoritative `stopped`.
-        await self._amark_generation_stopped(
+        stopped = await self._amark_generation_stopped(
             turn.generation,
             user_id=turn.owner_id,
             assistant_message_id=assistant_message_id,
             terminal_reason="user_requested",
         )
         turn.registry.remove(turn.registry_key)
+        return stopped
 
     def _stopped_partial_metadata(self, turn: _UserTurn, stop_reason: str) -> dict[str, Any]:
         metadata = {
@@ -2650,6 +2692,10 @@ class MessageService(IMessageService):
             # A terminal path saved the answer, or is settling the row itself;
             # saving the partial too would collide with the answer's id.
             return
+        # A Stop on this worker cancels the task too; the flag is what tells it
+        # from a client that simply went away. The partial and the row must
+        # give the same reason.
+        reason = "user_requested" if turn.inflight.is_cancelled else "disconnect"
         partial = turn.inflight.partial_text.strip()
         assistant_message_id = None
         try:
@@ -2657,7 +2703,7 @@ class MessageService(IMessageService):
                 bot_msg = self._create_bot_response_message(
                     conversation_id=turn.conversation_id,
                     content=fix_markdown_code_blocks(partial),
-                    metadata=self._stopped_partial_metadata(turn, "disconnect"),
+                    metadata=self._stopped_partial_metadata(turn, reason),
                     message_id=turn.bot_message_id,
                 )
                 turn.inflight.resolve(bot_msg.model_dump(mode="json"))
@@ -2677,9 +2723,7 @@ class MessageService(IMessageService):
                 turn.generation,
                 user_id=turn.owner_id,
                 assistant_message_id=assistant_message_id,
-                # A Stop on this worker cancels the task too; the flag is
-                # what tells it from a client that simply went away.
-                terminal_reason=("user_requested" if turn.inflight.is_cancelled else "disconnect"),
+                terminal_reason=reason,
             )
 
     async def _afail_user_turn(self, turn: _UserTurn, exc: Exception) -> V3StreamEvent:
@@ -3985,7 +4029,9 @@ class MessageService(IMessageService):
         )
 
     async def _astop_continuation(self, lease, *, inflight, user_id, bot_message_id, reason):
+        """Keep the partial and record the stop; return the committed snapshot or None."""
         assistant_message_id = None
+        stopped = None
         try:
             if inflight.partial_text.strip() and not inflight.done.done():
                 message = await self._acreate_bot_response_message(
@@ -4001,13 +4047,14 @@ class MessageService(IMessageService):
                 assistant_message_id = message.id
                 inflight.resolve(message.model_dump(mode="json"))
         finally:
-            await self._amark_generation_stopped(
+            stopped = await self._amark_generation_stopped(
                 lease.snapshot,
                 user_id=user_id,
                 assistant_message_id=assistant_message_id,
                 terminal_reason=reason,
             )
             inflight.resolve()
+        return stopped
 
     async def _astream_continuation(
         self,
@@ -4065,13 +4112,21 @@ class MessageService(IMessageService):
                     return
 
         if inflight.is_cancelled:
-            await self._astop_continuation(
+            stopped = await self._astop_continuation(
                 lease,
                 inflight=inflight,
                 user_id=user_id,
                 bot_message_id=bot_message_id,
                 reason="user_requested",
             )
+            status_event = self._stopped_status_event(
+                stopped,
+                sequence=next_sequence(),
+                conversation_id=conversation_id,
+                message_id=bot_message_id,
+            )
+            if status_event is not None:
+                yield status_event
             return
         await self._asettle_unanswered_epoch(lease, inflight=inflight, user_id=user_id)
 

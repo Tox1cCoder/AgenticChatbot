@@ -245,6 +245,14 @@ def fill_entry_defaults(date: str, entries: list) -> list:
         entry = {**entry}
         entry.setdefault("project_id", DEFAULT_PROJECT_ID)
         entry.setdefault("work_item_id", DEFAULT_WORK_ITEM_ID)
+        if not entry["project_id"] or not entry["work_item_id"]:
+            raise CommandRefused({
+                "error": (
+                    f"An entry for {date} has no project_id/work_item_id and no default "
+                    "is set. Pass them in the entry, or set DEFAULT_PROJECT_ID and "
+                    "DEFAULT_WORK_ITEM_ID in take100_lib/take100_api.py to your project."
+                )
+            })
         if not str(entry.get("work_content") or "").strip():
             entry["work_content"] = task_list.pick_task(date, slot)
             slot += 1

@@ -506,3 +506,103 @@ async def test_the_stream_loop_finishes_normally_when_nothing_stopped_it():
     ]
 
     assert "complete" in seen
+
+
+
+async def _durably_stopped_turn(monkeypatch, partial: str):
+    """A turn another worker stops mid-answer: an event source and a row reader."""
+    from app.schemas.generation import CreateGeneration
+    from app.services.event_streaming.events import make_event
+    from tests.generation_control_support import build_control_service
+
+    # Check the row at every boundary, so the Stop is seen right after it lands.
+    monkeypatch.setattr(_DurableStopWatch, "_interval", property(lambda self: 0.0))
+    control = build_control_service()
+    started = await control.start_generation(
+        CreateGeneration(
+            conversation_id=CONVERSATION_ID,
+            user_id=USER_ID,
+            logical_turn_id=f"turn-{uuid4()}",
+            checkpoint_thread_id="wf2:conv:turn-3",
+            active_agent_id="chat_agent",
+        )
+    )
+    running = await control.mark_running(
+        generation_id=started.generation_id,
+        user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        expected_version=started.version,
+    )
+    events = [
+        make_event("agent_selected", sequence=1, agent="chat_agent", data={"agent": "chat_agent"}),
+        make_event("message_delta", sequence=2, data={"text": partial}),
+        make_event("tool_execution_end", sequence=3, tool_name="web_search", data={}),
+        make_event("complete", sequence=4, data={"response": None}),
+    ]
+    service, message_create = _streaming_service(control, events)
+    service._astart_generation = lambda **_kwargs: _already(running)
+
+    async def source():
+        stop_landed = False
+        async for event in service._create_message_stream_holding_turn(
+            message_create, USER_ID, uuid4()
+        ):
+            if event.type == "message_delta" and not stop_landed:
+                # Another worker's Stop: the row moves and its version advances.
+                control._test_repository.force(
+                    running.generation_id,
+                    status=GenerationStatus.STOP_REQUESTED,
+                    version=running.version + 1,
+                )
+                stop_landed = True
+            yield event
+
+    async def read_row():
+        return await control.aget_snapshot(
+            generation_id=running.generation_id,
+            user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+        )
+
+    return source, read_row, service
+
+
+async def test_a_stopped_turn_ends_with_the_committed_stop(monkeypatch):
+    """The stream says what the row says, so no transport reports a truncation."""
+    source, read_row, service = await _durably_stopped_turn(monkeypatch, "a partial answer")
+
+    seen = [event async for event in source()]
+    row = await read_row()
+
+    assert row.status is GenerationStatus.STOPPED
+    assert "complete" not in [event.type for event in seen]
+    assert seen[-1].type == "generation_status"
+    assert seen[-1].data["status"] == GenerationStatus.STOPPED.value
+    assert seen[-1].data["version"] == row.version
+    assert seen[-1].data["execution_epoch"] == row.execution_epoch
+    # The partial and the row give the same reason.
+    assert row.terminal_reason == "user_requested"
+    assert service.persisted[-1]["content"] == "a partial answer"
+
+
+async def test_the_ai_sdk_stream_closes_a_stopped_turn_without_an_error(monkeypatch):
+    import json
+
+    from app.services.event_streaming.ai_sdk_v6 import (
+        STREAM_INCOMPLETE_ERROR_CODE,
+        AISDKV6StreamAdapter,
+        AISDKV6StreamState,
+    )
+
+    source, _, _ = await _durably_stopped_turn(monkeypatch, "a partial answer")
+    adapter = AISDKV6StreamAdapter(source, AISDKV6StreamState("msg-1", "text-1", "reasoning-1"))
+
+    frames = [frame async for frame in adapter.iter_sse()]
+
+    assert not any(STREAM_INCOMPLETE_ERROR_CODE in frame for frame in frames)
+    statuses = [
+        json.loads(frame[len("data: ") :]) for frame in frames if '"data-generation"' in frame
+    ]
+    assert statuses[-1]["data"]["phase"] == "status"
+    assert statuses[-1]["data"]["status"] == GenerationStatus.STOPPED.value
+    assert frames[-1] == "data: [DONE]\n\n"

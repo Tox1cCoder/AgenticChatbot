@@ -2889,6 +2889,19 @@ def generation_block_reason(snapshot: dict | None) -> str | None:
     return str(reason) if reason else None
 
 
+#: Generation statuses that confirm a Stop: the worker let go and the row says so.
+#: ``stop_requested`` is absent on purpose; it is pending, not an outcome.
+CONFIRMED_STOP_STATUSES = frozenset({"stopped", "completed_partial"})
+
+
+def is_confirmed_stop_event(event: dict) -> bool:
+    """Whether a streamed lifecycle event is the server's committed Stop."""
+    return (
+        event.get("type") == "generation_status"
+        and str(event.get("status") or "") in CONFIRMED_STOP_STATUSES
+    )
+
+
 def _apply_generation_event(event: dict) -> None:
     """Record a lifecycle event as the current snapshot.
 
@@ -11827,6 +11840,7 @@ def render_chat_view():
                     # unchanged.
                     paused_message = None
                     paused = False
+                    stopped = False
                     interrupt_data = None
                     received_title_update = False
 
@@ -11872,6 +11886,9 @@ def render_chat_view():
                             if event_type == "continuation_available":
                                 paused = True
                                 _update_stream_status(status, label="Paused at the execution limit")
+                            elif is_confirmed_stop_event(event):
+                                stopped = True
+                                _update_stream_status(status, label="Generation stopped")
                             elif activity_label := _stream_activity_label(event):
                                 _update_stream_status(status, label=activity_label)
 
@@ -12063,6 +12080,17 @@ def render_chat_view():
                         load_messages_page(1)
                         if paused_message:
                             _merge_terminal_message_into_session(paused_message)
+                        st.rerun()
+                    elif stopped:
+                        # The server confirmed a Stop (one made elsewhere, or
+                        # noticed on the row). What was streamed is provisional;
+                        # the saved partial, if any, is what history shows.
+                        stream_renderer.discard()
+                        st.session_state.pending_image_attachments = []
+                        reset_conversation_state()
+                        st.session_state.show_attachment_uploader = False
+                        load_messages_page(1)
+                        _defer_toast("Generation stopped", icon=":material/stop_circle:")
                         st.rerun()
                     elif event_type != "error" and not interrupt_data:
                         # The stream ended with no outcome. Whatever was shown

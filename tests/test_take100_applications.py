@@ -121,6 +121,13 @@ class StubApi:
         ("16:30", None),
         ("21:00:40", "21:00"),
         ("21:24", "21:00"),  # capped at 21:00
+        ("17:57", "18:00"),  # :57-:59 round up to the next full hour
+        ("19:58:20", "20:00"),
+        ("20:57:00", "21:00"),
+        ("20:59:40", "21:00"),
+        ("17:56:59", "17:56"),  # :56 and earlier stay exact
+        ("20:56", "20:56"),
+        ("21:58", "21:00"),  # rounding never passes the 21:00 cap
     ],
 )
 def test_overtime_end_is_the_checkout_minute_capped_at_21(check_out, expected):

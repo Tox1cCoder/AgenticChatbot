@@ -255,6 +255,27 @@ def test_fill_entry_defaults_rejects_non_objects():
         take100_api.fill_entry_defaults("2026-12-07", {"from": "08:00"})
 
 
+@pytest.mark.parametrize(
+    ("project_id", "work_item_id"),
+    [("", 128), ("F131", 0)],
+)
+def test_entry_without_project_is_refused_when_no_default_is_set(
+    monkeypatch, project_id, work_item_id
+):
+    # A shared copy of the skill ships with the owner's project blanked out.
+    monkeypatch.setattr(take100_api, "DEFAULT_PROJECT_ID", project_id)
+    monkeypatch.setattr(take100_api, "DEFAULT_WORK_ITEM_ID", work_item_id)
+    monkeypatch.setattr(take100_api.task_list, "load_tasks", lambda: ["Task A"])
+
+    with pytest.raises(take100_api.CommandRefused) as refused:
+        take100_api.fill_entry_defaults("2026-12-07", [{"from": "08:00", "to": "12:00"}])
+
+    assert "DEFAULT_PROJECT_ID" in refused.value.payload["error"]
+
+    explicit = [{"from": "08:00", "to": "12:00", "project_id": "K202201", "work_item_id": 122}]
+    assert take100_api.fill_entry_defaults("2026-12-07", explicit)[0]["project_id"] == "K202201"
+
+
 def test_bundled_task_list_is_short_english_phrases():
     tasks = take100_api.task_list.load_tasks()
 
