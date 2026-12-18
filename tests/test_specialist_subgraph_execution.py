@@ -771,7 +771,6 @@ class _FailingChatModel(ScriptedChatModel):
 
 async def test_a_provider_error_falls_back_and_records_each_attempt(monkeypatch):
     from app.core.config import settings
-
     from app.core.runtime_modeling import RuntimeFallbackConfig
 
     monkeypatch.setattr(settings, "llm_max_retries", 2)
