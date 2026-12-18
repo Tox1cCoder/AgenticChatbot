@@ -310,6 +310,27 @@ async def test_a_tool_free_specialist_can_author_a_static_visual_without_web(cap
         assert outcome.provenance.rich_items == ()
 
 
+async def test_the_user_requested_form_outranks_optional_visuals():
+    """A one-sentence Vietnamese request got paragraphs and a visual.
+
+    Only a prompt can carry this rule, so the check is that the visual guidance
+    states the precedence before it teaches the declaration.
+    """
+    model = scripted_model([AIMessage(content="Mot cau.")])
+    request = _request(
+        state={"context": {"inline_rich_response_v1": True, "answer_visuals_v1": True}},
+        extras={"disable_tools": True, "turn_id": "turn-1"},
+    )
+
+    await _factory(model).invoke(request)
+
+    system_prompt = model.model_inputs[0][0].content
+    precedence = system_prompt.find("Visuals are optional.")
+    assert precedence != -1
+    assert "one sentence" in system_prompt[precedence:]
+    assert precedence < system_prompt.find("<!--rich:visual:")
+
+
 async def test_worker_parent_context_reaches_real_model_as_untrusted_human_input():
     task = WorkerTask(
         dispatch_id="dispatch-1", task_id="task-1", position=0,

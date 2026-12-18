@@ -834,7 +834,10 @@ class SpecialistFactory:
         inline_visuals = bool(authoring_context and authoring_context.get("answer_visuals_v1"))
         if inline_visuals:
             system_prompt += (
-                "\n\nAuthor compact static visuals directly in the final answer, beside the "
+                "\n\nVisuals are optional. A length, format or language the user asked for "
+                "comes first: when they ask for one sentence, a short answer or plain text, "
+                "answer in exactly that form, in their language, with no visual. Otherwise "
+                "author compact static visuals directly in the final answer, beside the "
                 "passage they explain. Write a single-line declaration "
                 '<!--rich:visual:{"variant":"steps","title":"Short title","steps":'
                 '[{"title":"First event","note":"Short explanation"},{"title":"Next event"}]}-->'
