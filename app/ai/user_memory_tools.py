@@ -13,17 +13,20 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from uuid import UUID
 
 from langchain_core.tools import StructuredTool
 
 logger = logging.getLogger(__name__)
 
-#: How much of a memory id the model sees and may pass back to forget_memory.
-#: A full UUID costs tokens in every listing and buys nothing - the prefix is
-#: matched against the user's own rows only.
-_MEMORY_ID_PREFIX_LENGTH = 8
-
 _MAX_LIST_LIMIT = 50
+
+# Returned when forget_memory gets anything but a full id. A shortened id used
+# to reach PostgreSQL, fail the UUID cast, and roll the delete back.
+_STALE_ID_MESSAGE = (
+    "Error: memory_id must be the full id exactly as list_memories shows it. "
+    "Call list_memories again for the current ids. Nothing was deleted."
+)
 
 
 def _row_field(row: Any, field: str) -> Any:
@@ -67,15 +70,18 @@ def create_user_memory_tools(
     if not user_id:
         return []
 
-    def _project_id() -> str | None:
+    def _resolve_project_id() -> str | None:
         resolve = getattr(repository, "resolve_project_id", None)
         if resolve is None or not conversation_id:
             return None
+        return resolve(user_id, conversation_id)
+
+    def _project_id() -> str | None:
         try:
-            return resolve(user_id, conversation_id)
+            return _resolve_project_id()
         except Exception as exc:
-            # Falling back to global is the safe direction: the memory is
-            # still saved, just not narrowed to the project.
+            # Falling back to global is the safe direction for a save or a
+            # read: the memory is still saved, just not narrowed to the project.
             logger.warning("Could not resolve project for memory scope: %s", exc)
             return None
 
@@ -96,8 +102,8 @@ def create_user_memory_tools(
             source=source,
             project_id=_project_id(),
         )
-        memory_id = str(_row_field(record, "id") or "")[:_MEMORY_ID_PREFIX_LENGTH]
-        return f"Memory saved ({memory_id})." if memory_id else "Memory saved."
+        memory_id = str(_row_field(record, "id") or "")
+        return f"Memory saved (id {memory_id})." if memory_id else "Memory saved."
 
     def list_memories(limit: int = 20) -> str:
         """List saved memories visible from this conversation, newest first.
@@ -111,35 +117,27 @@ def create_user_memory_tools(
             return "No saved memories."
         lines = []
         for row in rows:
-            memory_id = str(_row_field(row, "id") or "")[:_MEMORY_ID_PREFIX_LENGTH]
+            memory_id = str(_row_field(row, "id") or "")
             content = _row_field(row, "content")
             lines.append(f"- [{memory_id}] {content}")
         return "\n".join(lines)
 
-    def forget_memory(memory_id: str) -> str:
-        """Delete a saved memory by the id shown in list_memories."""
-        wanted = str(memory_id or "").strip()
-        if not wanted:
-            return "Error: memory id is required."
+    def forget_memory(memory_id: UUID) -> str:
+        """Delete one saved memory. Pass its full id exactly as list_memories shows it."""
+        try:
+            # A delete must not widen or narrow its scope by guessing: if the
+            # conversation's project cannot be read, nothing is deleted.
+            project_id = _resolve_project_id()
+        except Exception as exc:
+            logger.warning("Could not resolve project for memory deletion: %s", exc)
+            return "Error: this conversation's project could not be read. Nothing was deleted."
 
-        if repository.delete_for_user(wanted, user_id):
+        if repository.delete_for_user(memory_id, user_id, project_id=project_id):
             return "Memory removed."
-
-        # The model only ever sees the id prefix, so resolve it against the
-        # user's own rows before reporting a miss.
-        rows = repository.list_for_user(user_id, limit=_MAX_LIST_LIMIT, project_id=_project_id())
-        matches = [
-            row for row in rows if str(_row_field(row, "id") or "").startswith(wanted)
-        ]
-        if len(matches) == 1:
-            if repository.delete_for_user(str(_row_field(matches[0], "id")), user_id):
-                return "Memory removed."
-        elif len(matches) > 1:
-            return f"Error: '{wanted}' matches {len(matches)} memories; use a longer id."
-        return "Memory not found."
+        return "Memory not found. Call list_memories for the current ids."
 
     return [
         StructuredTool.from_function(remember_memory),
         StructuredTool.from_function(list_memories),
-        StructuredTool.from_function(forget_memory),
+        StructuredTool.from_function(forget_memory, handle_validation_error=_STALE_ID_MESSAGE),
     ]

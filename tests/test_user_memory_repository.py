@@ -78,6 +78,11 @@ def _contents(rows):
     return sorted(row.content for row in rows)
 
 
+def _deleted_at(session_factory, memory_id):
+    with session_factory() as s:
+        return s.get(UserMemory, memory_id).deleted_at
+
+
 class TestProjectScopedRecall:
     def test_a_project_sees_its_own_memories(self, repo_env):
         repo, _sf, owner_id, _other, project_a, _b, _c1, _c2 = repo_env
@@ -138,7 +143,9 @@ class TestProjectScopedRecall:
             user_id=str(owner_id), content="gone", source="test", project_id=str(project_a)
         )
 
-        assert repo.delete_for_user(str(record.id), str(owner_id)) is True
+        assert (
+            repo.delete_for_user(str(record.id), str(owner_id), project_id=str(project_a)) is True
+        )
         assert repo.list_for_user(str(owner_id), project_id=str(project_a)) == []
 
     def test_delete_refuses_another_users_memory(self, repo_env):
@@ -147,7 +154,48 @@ class TestProjectScopedRecall:
             user_id=str(other_id), content="not yours", source="test", project_id=str(project_a)
         )
 
-        assert repo.delete_for_user(str(record.id), str(owner_id)) is False
+        assert (
+            repo.delete_for_user(str(record.id), str(owner_id), project_id=str(project_a))
+            is False
+        )
+
+    def test_delete_succeeds_once_and_repeating_changes_nothing(self, repo_env):
+        repo, sf, owner_id, _other, project_a, _b, _c1, _c2 = repo_env
+        record = repo.create(
+            user_id=str(owner_id), content="once", source="test", project_id=str(project_a)
+        )
+
+        assert repo.delete_for_user(record.id, str(owner_id), project_id=str(project_a)) is True
+        first_deleted_at = _deleted_at(sf, record.id)
+        assert repo.delete_for_user(record.id, str(owner_id), project_id=str(project_a)) is False
+        assert _deleted_at(sf, record.id) == first_deleted_at
+
+    def test_delete_from_another_project_leaves_the_memory(self, repo_env):
+        repo, sf, owner_id, _other, project_a, project_b, _c1, _c2 = repo_env
+        record = repo.create(
+            user_id=str(owner_id), content="in A", source="test", project_id=str(project_a)
+        )
+
+        assert repo.delete_for_user(record.id, str(owner_id), project_id=str(project_b)) is False
+        assert repo.delete_for_user(record.id, str(owner_id), project_id=None) is False
+        assert _deleted_at(sf, record.id) is None
+
+    def test_a_global_memory_is_deletable_from_any_project(self, repo_env):
+        repo, sf, owner_id, _other, _a, project_b, _c1, _c2 = repo_env
+        record = repo.create(user_id=str(owner_id), content="global", source="test")
+
+        assert repo.delete_for_user(record.id, str(owner_id), project_id=str(project_b)) is True
+
+    def test_a_shortened_id_is_refused_before_any_sql(self, repo_env):
+        repo, sf, owner_id, _other, project_a, _b, _c1, _c2 = repo_env
+        record = repo.create(
+            user_id=str(owner_id), content="kept", source="test", project_id=str(project_a)
+        )
+
+        with pytest.raises(ValueError):
+            repo.delete_for_user(str(record.id)[:8], str(owner_id), project_id=str(project_a))
+        # The session was never poisoned: a well-formed delete still works.
+        assert repo.delete_for_user(record.id, str(owner_id), project_id=str(project_a)) is True
 
 
 class TestProjectResolution:

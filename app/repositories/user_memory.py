@@ -12,8 +12,9 @@ the first token, where a sync engine checkout would block the event loop.
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
-from sqlalchemy import desc, or_, select
+from sqlalchemy import desc, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models.conversation import Conversation
@@ -39,22 +40,25 @@ class UserMemoryRepository(RepositorySessionMixin):
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _visible_from(project_id: str | None) -> Any:
+        """Rows visible from ``project_id``: its own plus the global ones."""
+        if project_id is not None:
+            return or_(UserMemory.project_id == project_id, UserMemory.project_id.is_(None))
+        return UserMemory.project_id.is_(None)
+
+    @classmethod
     def _list_work(
+        cls,
         user_id: str,
         limit: int,
         project_id: str | None,
     ) -> Callable[[Session], list[UserMemory]]:
-        scope = (
-            or_(UserMemory.project_id == project_id, UserMemory.project_id.is_(None))
-            if project_id is not None
-            else UserMemory.project_id.is_(None)
-        )
         statement = (
             select(UserMemory)
             .where(
                 UserMemory.user_id == user_id,
                 UserMemory.deleted_at.is_(None),
-                scope,
+                cls._visible_from(project_id),
             )
             .order_by(desc(UserMemory.created_at))
             .limit(limit)
@@ -148,16 +152,32 @@ class UserMemoryRepository(RepositorySessionMixin):
             db.expunge(record)
             return record
 
-    def delete_for_user(self, memory_id: str, user_id: str) -> bool:
-        with self.session_factory() as db:
-            statement = select(UserMemory).where(
-                UserMemory.id == memory_id,
+    def delete_for_user(
+        self,
+        memory_id: UUID | str,
+        user_id: str,
+        project_id: str | None = None,
+    ) -> bool:
+        """Soft-delete one live memory the user owns and can see from ``project_id``.
+
+        One ``UPDATE ... RETURNING``: the row is matched and changed in the same
+        statement, so a repeated delete changes nothing and reports False. The
+        id is parsed before any SQL runs; a shortened id used to reach
+        PostgreSQL, fail the UUID cast and roll the whole transaction back.
+        """
+        memory_uuid = memory_id if isinstance(memory_id, UUID) else UUID(str(memory_id))
+        statement = (
+            update(UserMemory)
+            .where(
+                UserMemory.id == memory_uuid,
                 UserMemory.user_id == user_id,
                 UserMemory.deleted_at.is_(None),
+                self._visible_from(project_id),
             )
-            record = db.execute(statement).scalars().first()
-            if record is None:
-                return False
-            record.deleted_at = datetime.now(UTC)
+            .values(deleted_at=datetime.now(UTC))
+            .returning(UserMemory.id)
+        )
+        with self.session_factory() as db:
+            deleted = db.execute(statement).scalars().first()
             db.commit()
-            return True
+            return deleted is not None

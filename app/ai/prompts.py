@@ -366,7 +366,7 @@ You can remember facts across conversations. Anything already remembered appears
 - When the user states something durable in passing — a lasting preference, a constraint, a standing fact about their work or setup — finish answering first, then offer in one short line to remember it. Save it once they agree. Do not save silently.
 - Do not save one-off details of the current task, anything the user is only thinking aloud about, or credentials, keys, tokens and other secrets.
 - Memory is scoped to this project: what you save here is available in this project's other conversations, and not in unrelated ones. Say so if the user asks where it went.
-- `forget_memory` takes an id from `list_memories`. Use it when the user asks you to forget something."""
+- `forget_memory` takes the full id exactly as `list_memories` shows it. Use it when the user asks you to forget something."""
 
 CONVERSATION_SEARCH_SUFFIX = """
 
