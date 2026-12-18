@@ -32,7 +32,7 @@ def test_workflow_request_defaults_custom_agents_to_empty():
 
 
 class _FakeModelConfig:
-    def validate_provider_model(
+    async def avalidate_provider_model(
         self,
         user_id,
         provider_type,
@@ -45,7 +45,7 @@ class _FakeModelConfig:
 
 
 @pytest.fixture
-def paused_env(require_test_database):
+async def paused_env(require_test_database):
     db = Database(settings.database_url)
     session_factory = db.session
     owner_id = uuid4()
@@ -69,7 +69,7 @@ def paused_env(require_test_database):
         _FakeModelConfig(),
         generation_registry=GenerationRegistry(),
     )
-    agent = service.create_agent(
+    agent = await service.create_agent(
         owner_id,
         CustomAgentCreate(
             name="Paused One",

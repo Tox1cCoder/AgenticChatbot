@@ -21,15 +21,8 @@ from app.models.user import User
 from app.services.generation_registry import get_generation_registry
 
 
-class _FakeProviderService:
-    def get_cached_provider_models(self, user_id, provider_type):
-        return []
-
-
 class _FakeModelConfig:
-    provider_service = _FakeProviderService()
-
-    def validate_provider_model(
+    async def avalidate_provider_model(
         self,
         user_id,
         provider_type,
@@ -41,6 +34,9 @@ class _FakeModelConfig:
         if (provider_type, model) != ("openai", "gpt-4.1-mini"):
             raise ValueError(f"invalid {provider_type}/{model}")
         return reasoning_effort
+
+    async def get_model_config_options(self, user_id):
+        return {"providers": [{"provider_type": "openai", "models": [{"id": "gpt-4.1-mini"}]}]}
 
 
 def _build_app(user_id):

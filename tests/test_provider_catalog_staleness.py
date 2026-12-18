@@ -74,3 +74,134 @@ async def test_get_provider_status_skips_refresh_when_fresh():
 
     await svc.get_provider_status(user_id=uuid4(), provider_type="gemini", refresh_if_missing=True)
     svc.sync_provider_models.assert_not_awaited()
+
+
+# --------------------------------------------------------------------------- #
+# A listed model must save: validation reads the catalog the options displayed.
+# --------------------------------------------------------------------------- #
+
+_ENV_MODELS = [
+    {"id": "gemini-3-flash-preview", "provider_type": "gemini", "supports_reasoning": True},
+    {"id": "gemini-3.5-flash", "provider_type": "gemini", "supports_reasoning": True},
+]
+
+
+class _NoRows:
+    """Provider repository for an account that relies on the environment key."""
+
+    def get_by_user_and_type(self, user_id, provider_type):
+        return None
+
+
+def _env_key_provider_service(monkeypatch, *, fetch):
+    from app.services import provider_service as module
+
+    monkeypatch.setattr(module.settings, "gemini_api_key", "env-key")
+    svc = ProviderService.__new__(ProviderService)
+    svc.repository = _NoRows()
+    svc._fetch_gemini_models = fetch  # type: ignore[assignment]
+    return svc
+
+
+def _model_config(provider_service, existing_row=None):
+    from unittest.mock import MagicMock
+
+    from app.services.model_config_service import ModelConfigService
+
+    repository = MagicMock()
+    repository.get_by_user_and_agent_key.return_value = existing_row
+    repository.get_all_by_user.return_value = []
+    return ModelConfigService(repository, provider_service), repository
+
+
+async def test_env_key_catalog_is_listed_but_never_cached(monkeypatch):
+    """The precondition of the bug: options list models the cache cannot see."""
+    svc = _env_key_provider_service(monkeypatch, fetch=AsyncMock(return_value=_ENV_MODELS))
+
+    listed = await svc.get_provider_status(uuid4(), "gemini", refresh_if_missing=True)
+
+    assert [m["id"] for m in listed["models"]] == [m["id"] for m in _ENV_MODELS]
+    assert svc.get_cached_provider_status(uuid4(), "gemini")["models"] == []
+
+
+@pytest.mark.parametrize("model", ["gemini-3-flash-preview", "gemini-3.5-flash"])
+async def test_env_key_listed_model_validates_for_a_custom_agent(monkeypatch, model):
+    svc = _env_key_provider_service(monkeypatch, fetch=AsyncMock(return_value=_ENV_MODELS))
+    service, _ = _model_config(svc)
+
+    effort = await service.avalidate_provider_model(uuid4(), "gemini", model)
+
+    assert effort is None
+
+
+async def test_env_key_listed_model_saves_through_model_config_patch(monkeypatch):
+    svc = _env_key_provider_service(monkeypatch, fetch=AsyncMock(return_value=_ENV_MODELS))
+    service, repository = _model_config(svc)
+
+    patch = {"rag": {"provider": "gemini", "model": "gemini-3.5-flash"}}
+    await service.patch_configs(uuid4(), patch)
+
+    saved = repository.upsert.call_args.kwargs
+    assert (saved["provider_type"], saved["model"]) == ("gemini", "gemini-3.5-flash")
+
+
+async def test_failed_refresh_rejects_with_the_refresh_error(monkeypatch):
+    fetch = AsyncMock(side_effect=ValueError("Failed to fetch Gemini models: 503"))
+    svc = _env_key_provider_service(monkeypatch, fetch=fetch)
+    service, _ = _model_config(svc)
+
+    with pytest.raises(ValueError, match="catalog refresh failed: Failed to fetch Gemini"):
+        await service.avalidate_provider_model(uuid4(), "gemini", "gemini-3.5-flash")
+
+
+async def test_unlisted_model_is_still_rejected(monkeypatch):
+    svc = _env_key_provider_service(monkeypatch, fetch=AsyncMock(return_value=_ENV_MODELS))
+    service, _ = _model_config(svc)
+
+    with pytest.raises(ValueError, match="not present in the current gemini catalog"):
+        await service.avalidate_provider_model(uuid4(), "gemini", "gemini-9-ultra")
+
+
+async def test_stored_key_stale_catalog_refreshes_before_validation():
+    """A stored catalog that predates a new model refreshes instead of rejecting it."""
+    stale = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+    svc = _service_with_cached(
+        {
+            "provider_type": "openai",
+            "configured": True,
+            "models": [{"id": "gpt-5.6-sol"}],
+            "last_synced_at": stale,
+            "sync_status": "ready",
+        }
+    )
+    svc.sync_provider_models = AsyncMock(  # type: ignore[assignment]
+        return_value={
+            "provider_type": "openai",
+            "configured": True,
+            "models": [{"id": "gpt-5.6-sol"}, {"id": "gpt-6-luna"}],
+            "sync_status": "ready",
+        }
+    )
+    service, _ = _model_config(svc)
+
+    await service.avalidate_provider_model(uuid4(), "openai", "gpt-6-luna")
+
+    svc.sync_provider_models.assert_awaited_once()
+
+
+async def test_validation_reads_only_the_requesting_owners_catalog():
+    owner, other = uuid4(), uuid4()
+    catalogs = {
+        owner: {"provider_type": "openai", "configured": True, "models": []},
+        other: {"provider_type": "openai", "configured": True, "models": [{"id": "gpt-6-luna"}]},
+    }
+
+    class _PerOwner:
+        async def get_provider_status(self, user_id, provider_type, refresh_if_missing=False):
+            return dict(catalogs[user_id])
+
+    service, _ = _model_config(_PerOwner())
+
+    await service.avalidate_provider_model(other, "openai", "gpt-6-luna")
+    with pytest.raises(ValueError, match="not present"):
+        await service.avalidate_provider_model(owner, "openai", "gpt-6-luna")

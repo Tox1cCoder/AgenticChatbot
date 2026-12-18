@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import pytest
@@ -40,6 +40,9 @@ def _service(existing=None) -> tuple[ModelConfigService, MagicMock]:
     provider = MagicMock()
     provider.get_cached_provider_status.side_effect = lambda _uid, name: (
         _snapshot(name) if name in {"gemini", "openai"} else {"configured": False, "models": []}
+    )
+    provider.get_provider_status = AsyncMock(
+        side_effect=lambda **kwargs: _snapshot(kwargs["provider_type"])
     )
     provider.sync_provider_models.side_effect = lambda **kwargs: _snapshot(kwargs["provider_type"])
     provider.resolve_provider_credentials.return_value = {"api_key": "key", "key_source": "db"}

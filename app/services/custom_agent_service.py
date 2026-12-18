@@ -182,14 +182,19 @@ class CustomAgentService:
 
     # --------------------------------------------------------------- mutations
 
-    def create_agent(
+    async def create_agent(
         self,
         owner_id: UUID,
         data: CustomAgentCreate,
         *,
         device_id: str | None = None,
     ) -> CustomAgentRead:
-        fields = self._validated_fields(owner_id, data, device_id=device_id)
+        reasoning_effort = await self._validate_model(
+            owner_id, data.provider_type, data.model, data.reasoning_effort
+        )
+        fields = self._validated_fields(
+            owner_id, data, reasoning_effort=reasoning_effort, device_id=device_id
+        )
         slug = fields["slug"]
         if self.repository.find_live_by_slug(owner_id, slug) is not None:
             raise CustomAgentValidationError(
@@ -198,7 +203,7 @@ class CustomAgentService:
         agent = self.repository.create(owner_id, fields)
         return self._to_read(agent)
 
-    def update_agent(
+    async def update_agent(
         self,
         owner_id: UUID,
         custom_agent_id: UUID,
@@ -212,13 +217,15 @@ class CustomAgentService:
         provided = data.model_dump(exclude_unset=True)
         fields: dict[str, Any] = {}
 
+        # A partial update is validated as the merged definition: the owned
+        # agent's saved provider/model/effort fill whatever the patch omits.
         new_name = provided.get("name", existing.name)
         new_provider = provided.get("provider_type", existing.provider_type)
         new_model = provided.get("model", existing.model)
         new_reasoning_effort = provided.get("reasoning_effort", existing.reasoning_effort)
 
         if {"provider_type", "model", "reasoning_effort"} & provided.keys():
-            new_reasoning_effort = self._validate_model(
+            new_reasoning_effort = await self._validate_model(
                 owner_id, new_provider, new_model, new_reasoning_effort
             )
 
@@ -374,33 +381,16 @@ class CustomAgentService:
             logger.debug("Backend MCP tool catalog unavailable for custom-agent options: %s", exc)
 
     async def _list_providers(self, owner_id: UUID) -> list[dict[str, Any]]:
-        # Prefer the model-config snapshot (refreshes stale catalogs, identical
-        # to the Models tab). Fall back to the cached catalog when unavailable.
-        get_options = getattr(self.model_config_service, "get_model_config_options", None)
-        if get_options is not None:
-            try:
-                snapshot = await get_options(owner_id)
-                return [
-                    {
-                        "provider_type": entry.get("provider_type"),
-                        "models": entry.get("models") or [],
-                    }
-                    for entry in (snapshot.get("providers") or [])
-                ]
-            except Exception:  # pragma: no cover - defensive
-                pass
-
-        provider_service = getattr(self.model_config_service, "provider_service", None)
-        if provider_service is None:
-            return []
-        providers: list[dict[str, Any]] = []
-        for provider_type in ("gemini", "openai"):
-            try:
-                models = provider_service.get_cached_provider_models(owner_id, provider_type)
-            except Exception:  # pragma: no cover - defensive
-                models = []
-            providers.append({"provider_type": provider_type, "models": models})
-        return providers
+        # The same refreshing snapshot the Models tab shows and that saves
+        # validate against, so a listed model is a model that saves.
+        snapshot = await self.model_config_service.get_model_config_options(owner_id)
+        return [
+            {
+                "provider_type": entry.get("provider_type"),
+                "models": entry.get("models") or [],
+            }
+            for entry in (snapshot.get("providers") or [])
+        ]
 
     def build_runtime_state(
         self, owner_id: UUID, conversation_id: UUID
@@ -455,11 +445,13 @@ class CustomAgentService:
         return agent
 
     def _validated_fields(
-        self, owner_id: UUID, data: CustomAgentCreate, *, device_id: str | None
+        self,
+        owner_id: UUID,
+        data: CustomAgentCreate,
+        *,
+        reasoning_effort: str | None,
+        device_id: str | None,
     ) -> dict[str, Any]:
-        reasoning_effort = self._validate_model(
-            owner_id, data.provider_type, data.model, data.reasoning_effort
-        )
         tool_refs = self._dedupe_tool_refs([r.model_dump() for r in data.tool_refs])
         skill_refs = self._dedupe_skill_refs([r.model_dump() for r in data.skill_refs])
         self._validate_tool_refs(owner_id, tool_refs, device_id)
@@ -538,7 +530,7 @@ class CustomAgentService:
             deduped.append(ref)
         return deduped
 
-    def _validate_model(
+    async def _validate_model(
         self,
         owner_id: UUID,
         provider_type: str,
@@ -546,7 +538,7 @@ class CustomAgentService:
         reasoning_effort: str | None = None,
     ) -> str | None:
         try:
-            return self.model_config_service.validate_provider_model(
+            return await self.model_config_service.avalidate_provider_model(
                 owner_id,
                 provider_type,
                 model,

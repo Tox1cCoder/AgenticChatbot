@@ -19,9 +19,9 @@ from typing import Any
 from uuid import UUID
 
 from app.ai.agent_config import AGENT_CONFIG
-from app.core.config import DEFAULT_ROUTER_MODELS
 from app.ai.model_context import resolve_model_context_window
 from app.ai.reasoning_controls import resolve_reasoning_control, validate_reasoning_effort
+from app.core.config import DEFAULT_ROUTER_MODELS
 from app.core.runtime_modeling import (
     ResolvedRuntimeModelConfig,
     RuntimeFallbackConfig,
@@ -112,6 +112,14 @@ def _validate_temperature(value: Any, *, agent_key: str) -> float:
     return temperature
 
 
+def _catalog_miss_message(provider: str, model_id: str, snapshot: Mapping[str, Any]) -> str:
+    message = f"Model '{model_id}' is not present in the current {provider} catalog."
+    sync_error = snapshot.get("sync_error")
+    if sync_error:
+        message += f" The catalog refresh failed: {sync_error}"
+    return message
+
+
 def _default_agent_config(agent_key: str) -> dict[str, Any]:
     agent_cfg = AGENT_CONFIG.get(agent_key, {})
     return {
@@ -176,6 +184,44 @@ class ModelConfigService(IRuntimeModelResolver):
 
         return fallback_model
 
+    async def get_provider_snapshot(self, user_id: UUID, provider: str) -> dict[str, Any]:
+        """The catalog the Models tab and custom-agent options display.
+
+        Refreshed when missing or stale. Saves validate against this same
+        snapshot: an environment key has no provider row, so its synced models
+        are never cached and a cached reread would always be empty.
+        """
+        return await self.provider_service.get_provider_status(
+            user_id=user_id,
+            provider_type=provider,
+            refresh_if_missing=True,
+        )
+
+    async def avalidate_provider_model(
+        self,
+        user_id: UUID,
+        provider_type: str,
+        model: str,
+        *,
+        allow_custom_model: bool = False,
+        reasoning_effort: Any = None,
+    ) -> str | None:
+        """Validate a selection against the displayed (refreshed) catalog."""
+        provider = (provider_type or "").strip().lower()
+        snapshot = (
+            await self.get_provider_snapshot(user_id, provider)
+            if provider in SUPPORTED_PROVIDERS
+            else {}
+        )
+        return self.validate_provider_model(
+            user_id,
+            provider_type,
+            model,
+            allow_custom_model=allow_custom_model,
+            reasoning_effort=reasoning_effort,
+            provider_snapshot=snapshot,
+        )
+
     def validate_provider_model(
         self,
         user_id: UUID | None,
@@ -184,13 +230,16 @@ class ModelConfigService(IRuntimeModelResolver):
         *,
         allow_custom_model: bool = False,
         reasoning_effort: Any = None,
+        provider_snapshot: Mapping[str, Any] | None = None,
     ) -> str | None:
         """Validate a (provider_type, model) selection (e.g. for a custom agent).
 
         Applies the same provider-credential and catalog checks used for base
         agents. Raises ``ValueError`` when the provider is unsupported or not
-        configured, or when the model is absent from the synced catalog (unless
-        ``allow_custom_model`` is set).
+        configured, or when the model is absent from the catalog (unless
+        ``allow_custom_model`` is set). Pass ``provider_snapshot`` to validate
+        against the catalog the caller displayed; without it the cached catalog
+        is read.
         """
         provider = (provider_type or "").strip().lower()
         if provider not in SUPPORTED_PROVIDERS:
@@ -203,7 +252,11 @@ class ModelConfigService(IRuntimeModelResolver):
         if not model_id:
             raise ValueError("A model must be selected.")
 
-        snapshot = self.provider_service.get_cached_provider_status(user_id, provider)
+        snapshot = (
+            provider_snapshot
+            if provider_snapshot is not None
+            else self.provider_service.get_cached_provider_status(user_id, provider)
+        )
         if not snapshot.get("configured"):
             raise ValueError(
                 f"Provider '{provider}' is not configured. Configure it before saving this agent."
@@ -211,9 +264,7 @@ class ModelConfigService(IRuntimeModelResolver):
 
         metadata = self._get_model_metadata(snapshot, model_id)
         if metadata is None and not allow_custom_model:
-            raise ValueError(
-                f"Model '{model_id}' is not present in the current {provider} catalog."
-            )
+            raise ValueError(_catalog_miss_message(provider, model_id, snapshot))
         return validate_reasoning_effort(
             provider,
             model_id,
@@ -351,31 +402,6 @@ class ModelConfigService(IRuntimeModelResolver):
 
         return effective
 
-    async def _get_provider_snapshot_for_validation(
-        self, user_id: UUID, provider: str
-    ) -> dict[str, Any]:
-        """Get provider snapshot for validation, refreshing only if stale.
-
-        Uses cached catalog when sync_status is 'ready' to avoid hitting
-        provider API rate limits on every config save.
-        """
-        cached_status = self.provider_service.get_cached_provider_status(user_id, provider)
-
-        # If catalog is ready with models, use the cached version
-        if (
-            cached_status.get("sync_status") == "ready"
-            and cached_status.get("models")
-            and cached_status.get("configured")
-        ):
-            return cached_status
-
-        # Otherwise, force a refresh to get fresh data
-        return await self.provider_service.sync_provider_models(
-            user_id=user_id,
-            provider_type=provider,
-            force_refresh=True,
-        )
-
     def _resolve_patch_defaults(
         self,
         *,
@@ -443,7 +469,7 @@ class ModelConfigService(IRuntimeModelResolver):
             else defaults["temperature"]
         )
 
-        provider_snapshot = await self._get_provider_snapshot_for_validation(user_id, provider)
+        provider_snapshot = await self.get_provider_snapshot(user_id, provider)
         if not provider_snapshot.get("configured"):
             raise ValueError(
                 f"Provider '{provider}' is not configured for agent {agent_key}. "
@@ -467,9 +493,8 @@ class ModelConfigService(IRuntimeModelResolver):
             allow_custom_model = False
         elif not allow_custom_model:
             raise ValueError(
-                f"Model '{model}' is not present in the current {provider} catalog for "
-                f"agent {agent_key}. "
-                "Enable the explicit custom model override to save it."
+                f"{_catalog_miss_message(provider, model, provider_snapshot)} "
+                f"Agent {agent_key}: enable the explicit custom model override to save it."
             )
 
         model_metadata = self._get_model_metadata(provider_snapshot, model)

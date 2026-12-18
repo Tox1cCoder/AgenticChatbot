@@ -198,6 +198,20 @@ class _FakeModelConfig:
             raise ValueError(f"invalid model {provider_type}/{model}")
         return reasoning_effort
 
+    async def avalidate_provider_model(self, user_id, provider_type, model, **kwargs):
+        return self.validate_provider_model(user_id, provider_type, model, **kwargs)
+
+    async def get_model_config_options(self, user_id):
+        providers: dict[str, list[dict]] = {}
+        for provider, model in sorted(self.VALID):
+            providers.setdefault(provider, []).append({"id": model})
+        return {
+            "providers": [
+                {"provider_type": provider, "models": models}
+                for provider, models in providers.items()
+            ]
+        }
+
 
 def _fake_client_tools(user_id, device_id):
     if device_id != "desktop-1":
@@ -339,8 +353,8 @@ def _payload(name="Data Analyst", **overrides):
     return CustomAgentCreate(**base)
 
 
-def test_create_list_get_custom_agent(env):
-    created = env.service.create_agent(env.owner_id, _payload())
+async def test_create_list_get_custom_agent(env):
+    created = await env.service.create_agent(env.owner_id, _payload())
     assert created.slug == "data-analyst"
     assert created.runtime_agent_id == f"custom_agent:{created.id}"
 
@@ -351,8 +365,8 @@ def test_create_list_get_custom_agent(env):
     assert fetched.name == "Data Analyst"
 
 
-def test_ownership_isolation(env):
-    created = env.service.create_agent(env.owner_id, _payload())
+async def test_ownership_isolation(env):
+    created = await env.service.create_agent(env.owner_id, _payload())
     assert env.service.list_agents(env.other_owner_id) == []
     with pytest.raises(CustomAgentForbiddenError):
         env.service.get_agent(env.other_owner_id, created.id)
@@ -363,9 +377,9 @@ def test_get_missing_raises_not_found(env):
         env.service.get_agent(env.owner_id, uuid4())
 
 
-def test_update_applies_live_config(env):
-    created = env.service.create_agent(env.owner_id, _payload())
-    updated = env.service.update_agent(
+async def test_update_applies_live_config(env):
+    created = await env.service.create_agent(env.owner_id, _payload())
+    updated = await env.service.update_agent(
         env.owner_id,
         created.id,
         CustomAgentUpdate(prompt="Updated prompt", model="gpt-4.1-mini"),
@@ -375,21 +389,21 @@ def test_update_applies_live_config(env):
     assert env.service.get_agent(env.owner_id, created.id).prompt == "Updated prompt"
 
 
-def test_create_update_and_clear_reasoning_effort(env):
-    created = env.service.create_agent(
+async def test_create_update_and_clear_reasoning_effort(env):
+    created = await env.service.create_agent(
         env.owner_id,
         _payload(reasoning_effort="high"),
     )
     assert created.reasoning_effort == "high"
 
-    updated = env.service.update_agent(
+    updated = await env.service.update_agent(
         env.owner_id,
         created.id,
         CustomAgentUpdate(reasoning_effort="low"),
     )
     assert updated.reasoning_effort == "low"
 
-    cleared = env.service.update_agent(
+    cleared = await env.service.update_agent(
         env.owner_id,
         created.id,
         CustomAgentUpdate(reasoning_effort=None),
@@ -398,30 +412,30 @@ def test_create_update_and_clear_reasoning_effort(env):
     assert env.service.get_agent(env.owner_id, created.id).reasoning_effort is None
 
 
-def test_update_rejects_invalid_model(env):
-    created = env.service.create_agent(env.owner_id, _payload())
+async def test_update_rejects_invalid_model(env):
+    created = await env.service.create_agent(env.owner_id, _payload())
     with pytest.raises(CustomAgentValidationError):
-        env.service.update_agent(
+        await env.service.update_agent(
             env.owner_id, created.id, CustomAgentUpdate(model="nonexistent-model")
         )
 
 
-def test_duplicate_name_rejected_then_freed_by_soft_delete(env):
-    first = env.service.create_agent(env.owner_id, _payload(name="Analyst"))
+async def test_duplicate_name_rejected_then_freed_by_soft_delete(env):
+    first = await env.service.create_agent(env.owner_id, _payload(name="Analyst"))
     with pytest.raises(CustomAgentValidationError):
-        env.service.create_agent(env.owner_id, _payload(name="Analyst"))
+        await env.service.create_agent(env.owner_id, _payload(name="Analyst"))
     # Soft-deleting frees the slug (partial unique index excludes deleted rows).
     env.service.delete_agent(env.owner_id, first.id)
-    recreated = env.service.create_agent(env.owner_id, _payload(name="Analyst"))
+    recreated = await env.service.create_agent(env.owner_id, _payload(name="Analyst"))
     assert recreated.slug == "analyst"
 
 
-def test_create_rejects_invalid_model(env):
+async def test_create_rejects_invalid_model(env):
     with pytest.raises(CustomAgentValidationError):
-        env.service.create_agent(env.owner_id, _payload(provider_type="openai", model="bad"))
+        await env.service.create_agent(env.owner_id, _payload(provider_type="openai", model="bad"))
 
 
-def test_create_validates_tool_and_skill_refs(env):
+async def test_create_validates_tool_and_skill_refs(env):
     server_mcp_tool = {
         "type": "server_mcp",
         "server_name": "calculator",
@@ -440,7 +454,7 @@ def test_create_validates_tool_and_skill_refs(env):
     }
     skill = {"source": "client", "lookup_name": "data-analysis", "name": "data-analysis"}
 
-    ok = env.service.create_agent(
+    ok = await env.service.create_agent(
         env.owner_id,
         _payload(tool_refs=[server_mcp_tool, client_tool], skill_refs=[skill]),
         device_id="desktop-1",
@@ -449,7 +463,7 @@ def test_create_validates_tool_and_skill_refs(env):
 
     # Unknown backend MCP tool.
     with pytest.raises(CustomAgentValidationError):
-        env.service.create_agent(
+        await env.service.create_agent(
             env.owner_id,
             _payload(
                 name="Other",
@@ -465,14 +479,14 @@ def test_create_validates_tool_and_skill_refs(env):
         )
     # Client tool from a device with no active catalog.
     with pytest.raises(CustomAgentValidationError):
-        env.service.create_agent(
+        await env.service.create_agent(
             env.owner_id,
             _payload(name="Other2", tool_refs=[client_tool]),
             device_id="other-device",
         )
     # Unknown skill.
     with pytest.raises(CustomAgentValidationError):
-        env.service.create_agent(
+        await env.service.create_agent(
             env.owner_id,
             _payload(
                 name="Other3",
@@ -481,8 +495,8 @@ def test_create_validates_tool_and_skill_refs(env):
         )
 
 
-def test_update_validates_and_persists_tool_and_skill_refs(env):
-    created = env.service.create_agent(env.owner_id, _payload())
+async def test_update_validates_and_persists_tool_and_skill_refs(env):
+    created = await env.service.create_agent(env.owner_id, _payload())
     server_mcp_tool = {
         "type": "server_mcp",
         "server_name": "calculator",
@@ -501,7 +515,7 @@ def test_update_validates_and_persists_tool_and_skill_refs(env):
     }
     skill = {"source": "client", "lookup_name": "data-analysis", "name": "data-analysis"}
 
-    updated = env.service.update_agent(
+    updated = await env.service.update_agent(
         env.owner_id,
         created.id,
         CustomAgentUpdate(
@@ -519,7 +533,7 @@ def test_update_validates_and_persists_tool_and_skill_refs(env):
         ("client", "data-analysis", "data-analysis")
     ]
 
-    cleared = env.service.update_agent(
+    cleared = await env.service.update_agent(
         env.owner_id,
         created.id,
         CustomAgentUpdate(tool_refs=[], skill_refs=[]),
@@ -530,7 +544,7 @@ def test_update_validates_and_persists_tool_and_skill_refs(env):
     assert cleared.skill_refs == []
 
 
-def test_contextual_read_reports_missing_local_capabilities(env):
+async def test_contextual_read_reports_missing_local_capabilities(env):
     selected = {
         "type": "client",
         "device_id": "desktop-1",
@@ -541,7 +555,7 @@ def test_contextual_read_reports_missing_local_capabilities(env):
         "qualified_tool_id": "csv::profile",
         "tool_name": "profile",
     }
-    created = env.service.create_agent(
+    created = await env.service.create_agent(
         env.owner_id,
         _payload(tool_refs=[selected]),
         device_id="desktop-1",
@@ -612,7 +626,7 @@ def test_context_retries_when_snapshot_rotates_during_catalog_read(env):
     assert tools == [{"session_id": "s2"}]
 
 
-def test_update_preserves_existing_unavailable_ref_but_rejects_new_fabricated_ref(env):
+async def test_update_preserves_existing_unavailable_ref_but_rejects_new_fabricated_ref(env):
     selected = {
         "type": "client",
         "device_id": "desktop-1",
@@ -623,13 +637,13 @@ def test_update_preserves_existing_unavailable_ref_but_rejects_new_fabricated_re
         "qualified_tool_id": "csv::profile",
         "tool_name": "profile",
     }
-    created = env.service.create_agent(
+    created = await env.service.create_agent(
         env.owner_id,
         _payload(tool_refs=[selected]),
         device_id="desktop-1",
     )
 
-    preserved = env.service.update_agent(
+    preserved = await env.service.update_agent(
         env.owner_id,
         created.id,
         CustomAgentUpdate(prompt="Changed", tool_refs=[selected]),
@@ -640,7 +654,7 @@ def test_update_preserves_existing_unavailable_ref_but_rejects_new_fabricated_re
 
     fabricated = dict(selected, qualified_tool_id="csv::fabricated", tool_name="fabricated")
     with pytest.raises(CustomAgentValidationError):
-        env.service.update_agent(
+        await env.service.update_agent(
             env.owner_id,
             created.id,
             CustomAgentUpdate(tool_refs=[selected, fabricated]),
@@ -648,7 +662,7 @@ def test_update_preserves_existing_unavailable_ref_but_rejects_new_fabricated_re
         )
 
 
-def test_new_ref_requires_full_current_binding_not_only_live_logical_key(env):
+async def test_new_ref_requires_full_current_binding_not_only_live_logical_key(env):
     forged = {
         "type": "client",
         "device_id": "desktop-1",
@@ -661,7 +675,7 @@ def test_new_ref_requires_full_current_binding_not_only_live_logical_key(env):
     }
 
     with pytest.raises(CustomAgentValidationError):
-        env.service.create_agent(
+        await env.service.create_agent(
             env.owner_id,
             _payload(name="Forged", tool_refs=[forged]),
             device_id="desktop-1",
@@ -687,20 +701,20 @@ def test_client_ref_dedupe_uses_server_and_qualified_id_not_device_instance():
     assert CustomAgentService._dedupe_tool_refs([a, b]) == [a]
 
 
-def test_existing_skill_survives_absence_but_new_and_legacy_source_do_not(env):
+async def test_existing_skill_survives_absence_but_new_and_legacy_source_do_not(env):
     selected = {
         "source": "client",
         "lookup_name": "data-analysis",
         "name": "data-analysis",
     }
-    created = env.service.create_agent(
+    created = await env.service.create_agent(
         env.owner_id,
         _payload(name="Skill Agent", skill_refs=[selected]),
         device_id="desktop-1",
     )
     env.service._list_skill_refs = lambda _user_id, _device_id: []
 
-    preserved = env.service.update_agent(
+    preserved = await env.service.update_agent(
         env.owner_id,
         created.id,
         CustomAgentUpdate(prompt="Changed", skill_refs=[selected]),
@@ -710,7 +724,7 @@ def test_existing_skill_survives_absence_but_new_and_legacy_source_do_not(env):
 
     new_ref = {"source": "client", "lookup_name": "never-installed", "name": "never-installed"}
     with pytest.raises(CustomAgentValidationError):
-        env.service.update_agent(
+        await env.service.update_agent(
             env.owner_id,
             created.id,
             CustomAgentUpdate(skill_refs=[selected, new_ref]),
@@ -720,7 +734,7 @@ def test_existing_skill_survives_absence_but_new_and_legacy_source_do_not(env):
     env.service._list_skill_refs = _fake_skills
     legacy_new = dict(selected, source="server")
     with pytest.raises(CustomAgentValidationError):
-        env.service.create_agent(
+        await env.service.create_agent(
             env.owner_id,
             _payload(name="Legacy New", skill_refs=[legacy_new]),
             device_id="desktop-1",
@@ -734,8 +748,8 @@ def test_skill_ref_dedupe_normalizes_legacy_server_source():
     assert CustomAgentService._dedupe_skill_refs([legacy, current]) == [legacy]
 
 
-def test_soft_delete_detaches_from_conversations(env):
-    agent = env.service.create_agent(env.owner_id, _payload())
+async def test_soft_delete_detaches_from_conversations(env):
+    agent = await env.service.create_agent(env.owner_id, _payload())
     env.service.set_conversation_agents(
         env.owner_id,
         env.conversation_id,
@@ -751,9 +765,9 @@ def test_soft_delete_detaches_from_conversations(env):
         env.service.get_agent(env.owner_id, agent.id)
 
 
-def test_set_and_replace_conversation_agents_preserves_order(env):
-    a = env.service.create_agent(env.owner_id, _payload(name="Alpha"))
-    b = env.service.create_agent(env.owner_id, _payload(name="Beta"))
+async def test_set_and_replace_conversation_agents_preserves_order(env):
+    a = await env.service.create_agent(env.owner_id, _payload(name="Alpha"))
+    b = await env.service.create_agent(env.owner_id, _payload(name="Beta"))
 
     attached = env.service.set_conversation_agents(
         env.owner_id,
@@ -770,8 +784,8 @@ def test_set_and_replace_conversation_agents_preserves_order(env):
     assert [x.id for x in replaced] == [a.id]
 
 
-def test_attach_rejects_unowned_agent(env):
-    other_agent = env.service.create_agent(env.other_owner_id, _payload(name="Foreign"))
+async def test_attach_rejects_unowned_agent(env):
+    other_agent = await env.service.create_agent(env.other_owner_id, _payload(name="Foreign"))
     with pytest.raises(CustomAgentForbiddenError):
         env.service.set_conversation_agents(
             env.owner_id,
@@ -792,10 +806,10 @@ def _service_with_registry(env, registry):
     )
 
 
-def test_update_blocks_when_custom_agent_active(env):
+async def test_update_blocks_when_custom_agent_active(env):
     from app.services.generation_registry import GenerationRegistry
 
-    agent = env.service.create_agent(env.owner_id, _payload())
+    agent = await env.service.create_agent(env.owner_id, _payload())
     registry = GenerationRegistry()
     registry.register(
         uuid4(),
@@ -806,15 +820,15 @@ def test_update_blocks_when_custom_agent_active(env):
     locked = _service_with_registry(env, registry)
 
     with pytest.raises(CustomAgentInUseError):
-        locked.update_agent(env.owner_id, agent.id, CustomAgentUpdate(prompt="x"))
+        await locked.update_agent(env.owner_id, agent.id, CustomAgentUpdate(prompt="x"))
     with pytest.raises(CustomAgentInUseError):
         locked.delete_agent(env.owner_id, agent.id)
 
 
-def test_conservative_lock_blocks_detach_when_selected_agent_unknown(env):
+async def test_conservative_lock_blocks_detach_when_selected_agent_unknown(env):
     from app.services.generation_registry import GenerationRegistry
 
-    agent = env.service.create_agent(env.owner_id, _payload())
+    agent = await env.service.create_agent(env.owner_id, _payload())
     env.service.set_conversation_agents(
         env.owner_id,
         env.conversation_id,
@@ -878,8 +892,8 @@ def test_custom_agent_model_uses_provider_catalog_validation():
         unconfigured.validate_provider_model(uuid4(), "openai", "gpt-4.1-mini")
 
 
-def test_build_runtime_state(env):
-    agent = env.service.create_agent(env.owner_id, _payload(temperature=0.2))
+async def test_build_runtime_state(env):
+    agent = await env.service.create_agent(env.owner_id, _payload(temperature=0.2))
     env.service.set_conversation_agents(
         env.owner_id,
         env.conversation_id,

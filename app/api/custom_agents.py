@@ -49,7 +49,7 @@ async def create_custom_agent(
 ) -> ApiResponse[CustomAgentRead]:
     """Create a new custom agent."""
     await custom_agent_service.refresh_server_tool_catalog()
-    result = custom_agent_service.create_agent(user_id, payload, device_id=device_id)
+    result = await custom_agent_service.create_agent(user_id, payload, device_id=device_id)
     return ApiResponse(success=True, message="Custom agent created", data=result)
 
 
@@ -89,7 +89,7 @@ async def update_custom_agent(
 ) -> ApiResponse[CustomAgentRead]:
     """Update a custom agent (blocked while it is active or paused)."""
     await custom_agent_service.refresh_server_tool_catalog()
-    result = custom_agent_service.update_agent(
+    result = await custom_agent_service.update_agent(
         user_id, custom_agent_id, payload, device_id=device_id
     )
     return ApiResponse(success=True, message="Custom agent updated", data=result)
