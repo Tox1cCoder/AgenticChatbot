@@ -17,36 +17,14 @@ from app.api.providers import CamelModel, ProviderModelOption
 from app.core.auth import get_current_user
 from app.core.dependency_injection import AppAutoInjector
 from app.models.user import User
+from app.schemas.model_config import AgentModelConfigPatch
 from app.schemas.responses import ApiResponse
 from app.services.model_config_service import ModelConfigService
 from app.utils.api_error_helpers import translate_service_errors
 
+__all__ = ["AgentModelConfigPatch", "ModelConfigUpdateRequest", "router"]
+
 router = APIRouter(prefix="/model-config", tags=["model-config"])
-
-
-class AgentModelConfigPatch(CamelModel):
-    provider: str | None = Field(
-        default=None,
-        description="Provider to use for this agent",
-        pattern="^(gemini|openai)$",
-    )
-    model: str | None = Field(
-        default=None,
-        description="Model identifier (provider-specific)",
-    )
-    temperature: float | None = Field(
-        default=None,
-        description="Sampling temperature",
-    )
-    allow_custom_model: bool | None = Field(
-        default=None,
-        description="Allow saving a non-catalog custom model identifier for this agent",
-    )
-    reasoning_effort: str | None = Field(
-        default=None,
-        description="Exact provider-native reasoning value, or null for Provider default",
-        max_length=32,
-    )
 
 
 class ModelConfigUpdateRequest(RootModel[dict[str, AgentModelConfigPatch]]):

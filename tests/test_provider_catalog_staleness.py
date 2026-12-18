@@ -97,6 +97,7 @@ def _env_key_provider_service(monkeypatch, *, fetch):
     from app.services import provider_service as module
 
     monkeypatch.setattr(module.settings, "gemini_api_key", "env-key")
+    monkeypatch.setattr(module, "_ENV_KEY_CATALOGS", {})
     svc = ProviderService.__new__(ProviderService)
     svc.repository = _NoRows()
     svc._fetch_gemini_models = fetch  # type: ignore[assignment]
@@ -114,14 +115,30 @@ def _model_config(provider_service, existing_row=None):
     return ModelConfigService(repository, provider_service), repository
 
 
-async def test_env_key_catalog_is_listed_but_never_cached(monkeypatch):
-    """The precondition of the bug: options list models the cache cannot see."""
+async def test_env_key_catalog_is_cached_for_every_account(monkeypatch):
+    """An env key has no provider row; its synced catalog is still readable afterwards."""
     svc = _env_key_provider_service(monkeypatch, fetch=AsyncMock(return_value=_ENV_MODELS))
+    assert svc.get_cached_provider_status(uuid4(), "gemini")["models"] == []
 
     listed = await svc.get_provider_status(uuid4(), "gemini", refresh_if_missing=True)
 
     assert [m["id"] for m in listed["models"]] == [m["id"] for m in _ENV_MODELS]
-    assert svc.get_cached_provider_status(uuid4(), "gemini")["models"] == []
+    cached = svc.get_cached_provider_status(uuid4(), "gemini")
+    assert [m["id"] for m in cached["models"]] == [m["id"] for m in _ENV_MODELS]
+    assert cached["sync_status"] == "ready"
+
+
+async def test_env_key_failed_refresh_keeps_the_last_catalog(monkeypatch):
+    svc = _env_key_provider_service(monkeypatch, fetch=AsyncMock(return_value=_ENV_MODELS))
+    await svc.sync_provider_models(uuid4(), "gemini", force_refresh=True)
+    svc._fetch_gemini_models = AsyncMock(side_effect=ValueError("503"))  # type: ignore[assignment]
+
+    with pytest.raises(ValueError):
+        await svc.sync_provider_models(uuid4(), "gemini", force_refresh=True)
+
+    cached = svc.get_cached_provider_status(uuid4(), "gemini")
+    assert len(cached["models"]) == len(_ENV_MODELS)
+    assert (cached["sync_status"], cached["sync_error"]) == ("error", "503")
 
 
 @pytest.mark.parametrize("model", ["gemini-3-flash-preview", "gemini-3.5-flash"])

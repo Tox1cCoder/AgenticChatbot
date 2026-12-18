@@ -26,6 +26,7 @@ from app.core.runtime_modeling import (
     ResolvedRuntimeModelConfig,
     RuntimeFallbackConfig,
     StrictRuntimeResolutionError,
+    select_request_override,
 )
 from app.interfaces.runtime_model_resolver_interface import IRuntimeModelResolver
 from app.repositories.agent_model_config import AgentModelConfigRepository
@@ -120,10 +121,46 @@ def _catalog_miss_message(provider: str, model_id: str, snapshot: Mapping[str, A
     return message
 
 
+def _declared_provider(agent_key: str) -> str:
+    """The provider an agent's deployment model setting names a model of.
+
+    Only the router can pin a provider (``ROUTER_PROVIDER``). Every other model
+    setting is a Gemini model id: ``create_langchain_model`` is Gemini-only.
+    """
+    return str(AGENT_CONFIG.get(agent_key, {}).get("provider") or "gemini")
+
+
+def _default_model_for(agent_key: str, provider: str) -> str:
+    """The deployment default model of ``agent_key`` on ``provider``, or "".
+
+    A default is only ever used with the provider it belongs to. Handing the
+    router's OpenAI default to Gemini is what produced ``gemini:gpt-6-luna``.
+    """
+    if provider == _declared_provider(agent_key):
+        return str(AGENT_CONFIG.get(agent_key, {}).get("model") or "").strip()
+    if agent_key == "router":
+        return DEFAULT_ROUTER_MODELS.get(provider, "")
+    return ""
+
+
+def _requested_provider(request_override: Mapping[str, Any], base_provider: str) -> str | None:
+    """The provider a request names, the base provider when it names none.
+
+    ``None`` means the request named a provider this service does not support.
+    An entry that only changes the model or temperature keeps the provider the
+    agent already resolved to; it is never coerced to Gemini.
+    """
+    raw = request_override.get("provider_type") or request_override.get("provider")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return base_provider
+    provider = str(raw).strip().lower()
+    return provider if provider in SUPPORTED_PROVIDERS else None
+
+
 def _default_agent_config(agent_key: str) -> dict[str, Any]:
     agent_cfg = AGENT_CONFIG.get(agent_key, {})
     return {
-        "provider": "gemini",
+        "provider": _declared_provider(agent_key),
         "model": agent_cfg.get("model"),
         "temperature": float(agent_cfg.get("temperature", 1.0)),
         "source": "default",
@@ -169,20 +206,22 @@ class ModelConfigService(IRuntimeModelResolver):
             if isinstance(model, dict) and str(model.get("id") or "").strip()
         }
 
-    def _pick_catalog_model(self, provider_snapshot: Mapping[str, Any], fallback_model: str) -> str:
+    def _pick_catalog_model(self, provider_snapshot: Mapping[str, Any], preferred: str) -> str:
+        """``preferred`` when there is one, else the catalog's recommended model.
+
+        A configured default is never silently replaced: when the catalog no
+        longer lists it, the effective config warns and the provider's
+        model-unavailable error reaches the user. There is no first-item pick:
+        a catalog's first entry is an accident of sorting, not a choice.
+        """
+        if preferred:
+            return preferred
         for model in self._get_catalog_models(provider_snapshot):
             if isinstance(model, dict) and model.get("recommended"):
                 model_id = str(model.get("id") or "").strip()
                 if model_id:
                     return model_id
-
-        for model in self._get_catalog_models(provider_snapshot):
-            if isinstance(model, dict):
-                model_id = str(model.get("id") or "").strip()
-                if model_id:
-                    return model_id
-
-        return fallback_model
+        return ""
 
     async def get_provider_snapshot(self, user_id: UUID, provider: str) -> dict[str, Any]:
         """The catalog the Models tab and custom-agent options display.
@@ -292,13 +331,9 @@ class ModelConfigService(IRuntimeModelResolver):
         configured_provider = AGENT_CONFIG.get(agent_key, {}).get("provider")
         provider = configured_provider or self._select_default_provider(provider_snapshots)
         provider_snapshot = provider_snapshots.get(provider, {})
-        default_model = str(default_config.get("model") or "").strip()
-
-        if provider == "openai" and not configured_provider:
-            if agent_key == "router":
-                default_model = DEFAULT_ROUTER_MODELS[provider]
-            else:
-                default_model = self._pick_catalog_model(provider_snapshot, default_model)
+        default_model = self._pick_catalog_model(
+            provider_snapshot, _default_model_for(agent_key, provider)
+        )
 
         default_config.update(
             {
@@ -313,10 +348,17 @@ class ModelConfigService(IRuntimeModelResolver):
                 f"{provider.capitalize()} is not configured. Runtime calls may fall back or fail."
             )
 
-        if provider == "openai" and not default_model:
+        catalog_lookup = self._get_catalog_model_lookup(provider_snapshot)
+        if default_model and catalog_lookup and default_model not in catalog_lookup:
             default_config["warnings"].append(
-                "OpenAI is configured but no model catalog is available yet. "
-                "Sync models before selecting it."
+                f"Deployment model '{default_model}' for {agent_key} is not in the current "
+                f"{provider} catalog. Update the deployment setting or save a listed model."
+            )
+
+        if not default_model:
+            default_config["warnings"].append(
+                f"{provider.capitalize()} has no default model for {agent_key} and no "
+                "model catalog to choose from yet. Sync models before selecting it."
             )
 
         return default_config
@@ -619,7 +661,6 @@ class ModelConfigService(IRuntimeModelResolver):
         current_provider: str,
         credentials_cache: dict[str, dict[str, Any]] | None = None,
     ) -> RuntimeFallbackConfig | None:
-        default_model = str(AGENT_CONFIG.get(agent_key, {}).get("model") or "").strip()
         preferred_providers: list[str] = []
 
         base_provider = str((effective_config.get(agent_key) or {}).get("provider") or "").strip()
@@ -649,10 +690,7 @@ class ModelConfigService(IRuntimeModelResolver):
             ):
                 continue
 
-            model = self._pick_catalog_model(
-                snapshot,
-                default_model if provider == "gemini" else "",
-            )
+            model = self._pick_catalog_model(snapshot, _default_model_for(agent_key, provider))
             if not model:
                 continue
 
@@ -677,7 +715,9 @@ class ModelConfigService(IRuntimeModelResolver):
         require_capabilities: frozenset[str] = frozenset(),
         allow_provider_fallback: bool = True,
     ) -> ResolvedRuntimeModelConfig:
-        resolved = self._resolve_runtime_config(user_id, agent_key, request_override)
+        normalized_agent_key = _normalize_runtime_agent_key(agent_key) or agent_key
+        selected = select_request_override(request_override, normalized_agent_key)
+        resolved = self._resolve_runtime_config(user_id, agent_key, selected)
         if allow_provider_fallback and not require_capabilities:
             return resolved
         return self._enforce_strict_resolution(
@@ -752,7 +792,8 @@ class ModelConfigService(IRuntimeModelResolver):
         default_temperature = float(
             AGENT_CONFIG.get(normalized_agent_key, {}).get("temperature", 1.0)
         )
-        default_model = str(AGENT_CONFIG.get(normalized_agent_key, {}).get("model") or "").strip()
+        declared_provider = _declared_provider(normalized_agent_key)
+        default_model = _default_model_for(normalized_agent_key, declared_provider)
 
         requested_effort_is_explicit = bool(
             request_override and "reasoning_effort" in request_override
@@ -764,23 +805,25 @@ class ModelConfigService(IRuntimeModelResolver):
         if user_id is None:
             logger.warning(
                 "Runtime config resolved without user context for agent=%s; "
-                "using default Gemini configuration",
+                "using the deployment default",
                 normalized_agent_key,
             )
             return ResolvedRuntimeModelConfig(
                 agent_key=normalized_agent_key,
-                provider="gemini",
+                provider=declared_provider,
                 model=default_model,
                 temperature=default_temperature,
                 api_key=None,
                 key_source="none",
                 source="default",
-                warnings=["User context is missing; using default Gemini runtime configuration."],
-                capabilities=self._build_capabilities("gemini", default_model, {}),
+                warnings=["User context is missing; using the deployment default configuration."],
+                capabilities=self._build_capabilities(declared_provider, default_model, {}),
                 reasoning_effort=validate_reasoning_effort(
-                    "gemini", default_model, requested_effort
+                    declared_provider, default_model, requested_effort
                 ),
-                context_window=self._resolve_context_window_metadata("gemini", default_model, {}),
+                context_window=self._resolve_context_window_metadata(
+                    declared_provider, default_model, {}
+                ),
             )
 
         provider_snapshots = self._get_provider_snapshots(user_id)
@@ -806,10 +849,17 @@ class ModelConfigService(IRuntimeModelResolver):
             reasoning_effort = requested_effort
         provider_fallback: dict[str, Any] | None = None
 
-        if request_override and isinstance(request_override, Mapping):
-            requested_provider = _normalize_provider(
-                request_override.get("provider_type") or request_override.get("provider")
+        requested_provider = (
+            _requested_provider(request_override, provider)
+            if isinstance(request_override, Mapping) and request_override
+            else None
+        )
+        if isinstance(request_override, Mapping) and request_override and not requested_provider:
+            warnings.append(
+                "Requested provider is not supported. "
+                f"Using {provider}:{model} from saved or deployment settings."
             )
+        elif requested_provider:
             requested_snapshot = provider_snapshots.get(requested_provider, {})
 
             # Cache the credentials lookup
@@ -840,9 +890,13 @@ class ModelConfigService(IRuntimeModelResolver):
             else:
                 catalog_lookup = self._get_catalog_model_lookup(requested_snapshot)
                 if not requested_model:
-                    requested_model = self._pick_catalog_model(
-                        requested_snapshot,
-                        default_model if requested_provider == "gemini" else "",
+                    requested_model = (
+                        model
+                        if requested_provider == provider
+                        else self._pick_catalog_model(
+                            requested_snapshot,
+                            _default_model_for(normalized_agent_key, requested_provider),
+                        )
                     )
 
                 if (

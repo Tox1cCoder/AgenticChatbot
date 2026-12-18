@@ -35,6 +35,12 @@ logger = logging.getLogger(__name__)
 SUPPORTED_PROVIDERS = ("gemini", "openai", "anthropic")
 CATALOG_METADATA_KEY = "catalog"
 IN_SCOPE_PROVIDER_TYPES = ("gemini", "openai")
+
+# Catalog metadata for environment keys, which have no provider row to store it
+# in. One deployment key serves every account, so one entry per provider type.
+# Without it the runtime resolver saw an empty catalog for every env-key account
+# and could not tell a retired deployment default from a listed model.
+_ENV_KEY_CATALOGS: dict[str, dict[str, Any]] = {}
 # A cached provider catalog older than this is re-synced on the next status
 # read (via refresh_if_missing) so newly published models appear without a
 # manual sync, while still avoiding a provider API call on every page load.
@@ -372,7 +378,7 @@ class ProviderService:
                     "api_key": env_api_key,
                     "key_source": "env",
                     "provider": None,
-                    "provider_metadata": {},
+                    "provider_metadata": deepcopy(_ENV_KEY_CATALOGS.get(provider_type, {})),
                     "config_error": None,
                 }
 
@@ -537,15 +543,15 @@ class ProviderService:
                 models = await self._fetch_gemini_models(api_key)
 
             last_synced_at = _utcnow_iso()
-            if provider:
-                provider_metadata = self._build_provider_metadata_with_catalog(
-                    provider.provider_metadata,
-                    models=models,
-                    sync_status="ready",
-                    sync_error=None,
-                    last_synced_at=last_synced_at,
-                )
-                self.repository.update(provider.id, provider_metadata=provider_metadata)
+            self._store_catalog(
+                provider,
+                provider_type,
+                key_source,
+                models=models,
+                sync_status="ready",
+                sync_error=None,
+                last_synced_at=last_synced_at,
+            )
 
             logger.info(
                 "Synced %d %s models for user %s (key_source=%s)",
@@ -566,15 +572,33 @@ class ProviderService:
             }
         except Exception as exc:
             sync_error = str(exc)
-            if provider:
-                provider_metadata = self._build_provider_metadata_with_catalog(
-                    provider.provider_metadata,
-                    sync_status="error",
-                    sync_error=sync_error,
-                )
-                self.repository.update(provider.id, provider_metadata=provider_metadata)
+            self._store_catalog(
+                provider, provider_type, key_source, sync_status="error", sync_error=sync_error
+            )
             logger.error("Provider model sync failed for %s: %s", provider_type, exc)
             raise ValueError(sync_error) from exc
+
+    def _store_catalog(
+        self,
+        provider: ModelProvider | None,
+        provider_type: str,
+        key_source: str,
+        **catalog_fields: Any,
+    ) -> None:
+        """Persist a sync result where this key's catalog lives.
+
+        A stored key keeps it on its provider row. An environment key has no
+        row, so its catalog is kept in process for every account using it.
+        """
+        if provider is not None:
+            metadata = self._build_provider_metadata_with_catalog(
+                provider.provider_metadata, **catalog_fields
+            )
+            self.repository.update(provider.id, provider_metadata=metadata)
+        elif key_source == "env":
+            _ENV_KEY_CATALOGS[provider_type] = self._build_provider_metadata_with_catalog(
+                _ENV_KEY_CATALOGS.get(provider_type), **catalog_fields
+            )
 
     async def validate_provider(self, user_id: UUID, provider_type: str) -> dict[str, Any]:
         provider_type = self._normalize_provider_type(provider_type)

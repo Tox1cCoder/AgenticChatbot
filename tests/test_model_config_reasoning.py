@@ -28,6 +28,8 @@ def _snapshot(provider: str = "gemini") -> dict:
                 "id": model,
                 "provider_type": provider,
                 "supports_reasoning": True,
+                # A synced catalog always flags one recommended model.
+                "recommended": True,
             }
         ],
     }

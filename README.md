@@ -222,8 +222,8 @@ values in `compose.yaml` take precedence over those files.
 | Change a published port | `COMPOSE_API_PORT` (8000), `COMPOSE_SIDECAR_PORT` (8100), `COMPOSE_DEMO_PORT` (8501). All bind to `127.0.0.1`. |
 | Set local database passwords | Set `COMPOSE_POSTGRES_PASSWORD` and `REDIS_PASSWORD` before first startup. Use letters, digits, hyphens, or underscores in these connection URLs. Changing the PostgreSQL variable later leaves the password in the volume unchanged. |
 | Enable web and image search | Set `TAVILY_API_KEY` for web retrieval and `BRAVE_SEARCH_API_KEY` for image search. |
-| Choose models | Set `CHAT_AGENT_MODEL`, `RAG_AGENT_MODEL`, or `SEARCH_AGENT_MODEL`. Use `GET /model-config/options` and `PATCH /model-config` for per-user overrides. |
-| Configure routing | `ROUTE_ALL_TURNS=false` lets simple requests bypass the routing model. `ROUTER_PROVIDER` and `ROUTER_MODEL` override provider-specific defaults. |
+| Choose models | Set `CHAT_AGENT_MODEL`, `RAG_AGENT_MODEL`, or `SEARCH_AGENT_MODEL` to Gemini model IDs that `GET /model-config/options` lists. A retired ID (for example `gemini-3-pro-preview`) is not replaced: the Models tab warns and each call fails with the provider's model-unavailable error. Use `PATCH /model-config` for per-user overrides. A message's `modelConfig` applies per agent: its own entry, then `all`, then the saved setting, then these variables. |
+| Configure routing | `ROUTE_ALL_TURNS=false` lets simple requests bypass the routing model. Leave `ROUTER_PROVIDER` unset so the router uses a provider the account has configured. Setting it pins every account to that provider: an account without it cannot route (`routing_provider_unavailable`). `ROUTER_MODEL` must be a model of that provider. |
 | Adjust worker concurrency | `CELERY_PARSE_CONCURRENCY`, `CELERY_INDEX_CONCURRENCY`, and `CELERY_WORKER_CONCURRENCY` control the parse, index, and summary workers respectively. |
 | Enable LangSmith tracing | Set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`, and optionally `LANGSMITH_PROJECT`. Review the [analytics settings](#model-usage-analytics) before production use. |
 

@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from app.core.rich_response import sanitize_public_rich_metadata
 from app.models.enums import MessageRole
 from app.schemas.feedback import FeedbackRead
+from app.schemas.model_config import normalize_message_model_request
 from app.schemas.workflow import InterruptDecision, InterruptResponse, ResponseMode
 from app.utils.case_conversion import (
     convert_dict_keys_to_snake_case,
@@ -49,8 +50,11 @@ class MessageCreate(BaseModel):
           "planning": null   # Optional per-agent override
         }
 
-        If 'all' is set, applies to all agents unless per-agent override is present.
-        If omitted, uses system defaults (Gemini).
+        Precedence per agent: its own entry, then 'all', then the saved
+        preference, then the deployment setting. An agent entry that is null
+        skips 'all' and uses the saved or deployment setting. A flat entry
+        ({"provider": ..., "model": ...}) is read as {"all": entry}. Mixing
+        entry fields with agent keys is rejected.
         """,
     )
     inline_rich_response_v1: bool = Field(
@@ -88,6 +92,11 @@ class MessageCreate(BaseModel):
     )
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+    @field_validator("model_config_field", mode="before")
+    @classmethod
+    def _normalize_model_request(cls, value: Any) -> dict[str, Any] | None:
+        return normalize_message_model_request(value)
 
 
 class MessageUpdate(BaseModel):

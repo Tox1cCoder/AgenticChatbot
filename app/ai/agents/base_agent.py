@@ -22,6 +22,7 @@ from ...core.config import settings
 from ...core.runtime_modeling import (
     ResolvedRuntimeModelConfig,
     RuntimeFallbackConfig,
+    select_request_override,
 )
 from ...interfaces.runtime_model_resolver_interface import IRuntimeModelResolver
 from ...observability.conversation_compaction import conversation_compaction_metrics
@@ -909,15 +910,8 @@ class BaseAgent(ABC):
         if self.agent_config_key not in _MODEL_REQUEST_SUPPORTED_AGENT_KEYS:
             return None
 
-        if not model_request or not isinstance(model_request, dict):
-            return None
-
-        override = model_request.get(self.agent_config_key)
-        if isinstance(override, dict):
-            return override
-
-        shared = model_request.get("all")
-        return shared if isinstance(shared, dict) else None
+        selected = select_request_override(model_request, self.agent_config_key)
+        return dict(selected) if selected else None
 
     def _get_llm_with_tools(
         self,
@@ -1655,7 +1649,8 @@ class BaseAgent(ABC):
             if disable_tools:
                 system_prompt_kwargs.setdefault(
                     "no_tools_notice",
-                    tool_budget_notice or "Answer using the available context without calling tools.",
+                    tool_budget_notice
+                    or "Answer using the available context without calling tools.",
                 )
             if rich_response_inventory:
                 system_prompt_kwargs["rich_response_inventory"] = rich_response_inventory
