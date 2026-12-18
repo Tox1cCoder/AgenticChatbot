@@ -460,6 +460,11 @@ class UsageRecordingMiddleware(AgentMiddleware):
     A failed attempt still consumed the provider's time and the user's quota,
     so it is recorded too. This sits *inside* provider recovery so a fallback
     attempt gets its own record under its own provider/model.
+
+    ``usage_transform`` is the agent's own enrichment (the image agent counts
+    the images its reply delivers). It runs on the provider's message after
+    token normalization and before the event is persisted, as it does on the
+    agent's direct path.
     """
 
     def __init__(
@@ -468,11 +473,13 @@ class UsageRecordingMiddleware(AgentMiddleware):
         usage_recorder: Any,
         agent_id: str,
         runtime_config_provider: Callable[[], ResolvedRuntimeModelConfig | None],
+        usage_transform: Callable[[Any, Any], Any] | None = None,
     ) -> None:
         super().__init__()
         self._usage_recorder = usage_recorder
         self._agent_id = agent_id
         self._runtime_config_provider = runtime_config_provider
+        self._usage_transform = usage_transform
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         if self._usage_recorder is None:
@@ -491,12 +498,14 @@ class UsageRecordingMiddleware(AgentMiddleware):
         def _provider_usage(response: Any, usage: Any) -> Any:
             # The handler answers with the framework's ``ModelResponse``, which
             # wraps the provider's message; its usage is on that message.
-            if getattr(usage, "source", None) != "unavailable":
-                return usage
             message = _attempt_message(response)
             if message is None:
                 return usage
-            return normalize_provider_usage(provider=provider, payload=message)
+            if getattr(usage, "source", None) == "unavailable":
+                usage = normalize_provider_usage(provider=provider, payload=message)
+            if self._usage_transform is not None:
+                usage = self._usage_transform(message, usage)
+            return usage
 
         context = current_usage_context().child(agent_id=self._agent_id)
         with bind_usage_context(context), begin_usage_operation() as operation:
@@ -1102,6 +1111,7 @@ def build_specialist_middleware(
     preflight: PreflightCallable | None = None,
     web_research_session: Any = None,
     answer_visibility: AnswerVisibilityMiddleware | None = None,
+    usage_transform: Callable[[Any, Any], Any] | None = None,
 ) -> list[AgentMiddleware]:
     """Assemble one specialist's middleware stack.
 
@@ -1154,6 +1164,7 @@ def build_specialist_middleware(
             usage_recorder=usage_recorder,
             agent_id=agent_id,
             runtime_config_provider=lambda: runtime_model.runtime_config,
+            usage_transform=usage_transform,
         )
     )
     if answer_visibility is not None:

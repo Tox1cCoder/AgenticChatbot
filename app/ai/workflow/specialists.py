@@ -915,6 +915,9 @@ class SpecialistFactory:
             user_id=request.user_id,
             model_request=request.model_request,
             usage_recorder=self._usage_recorder,
+            # The agent's own usage enrichment; the image agent counts the
+            # images its final reply delivers.
+            usage_transform=getattr(definition.agent, "_transform_recorded_usage", None),
             hitl_policy=hitl_policy,
             # The framework ceilings are the hard rungs of one ladder with the
             # soft budget. Reading them from anywhere else is how the framework

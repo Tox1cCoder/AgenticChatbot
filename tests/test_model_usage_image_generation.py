@@ -471,3 +471,93 @@ async def test_persistence_runs_off_the_event_loop_thread():
         await agent._generate_images("enhanced", "orig")
 
     assert repo.record_threads and repo.record_threads[0] != loop_thread
+
+
+def _inline_block(data: bytes) -> dict:
+    return {
+        "type": "image",
+        "source_type": "base64",
+        "data": base64.b64encode(data).decode("ascii"),
+        "mime_type": "image/png",
+    }
+
+
+def test_inline_image_usage_transform_counts_only_what_delivery_keeps():
+    agent = _agent(None, max_images=1)
+    response = SimpleNamespace(content=[_inline_block(b"one"), _inline_block(b"two")])
+
+    transformed = agent._transform_recorded_usage(response, _gemini_usage())
+
+    assert transformed.generated_images == 1
+
+
+def test_a_tool_calling_reply_delivers_no_image():
+    agent = _agent(None)
+    response = SimpleNamespace(
+        content=[_inline_block(b"one")],
+        tool_calls=[{"id": "call-1", "name": "get_weather", "args": {}}],
+    )
+
+    transformed = agent._transform_recorded_usage(response, _gemini_usage())
+
+    assert transformed.generated_images == 0
+
+
+async def _record_through_specialist_middleware(usage_transform):
+    """One inline-image reply recorded the way a routing-v2 specialist records it."""
+    from langchain.agents.middleware.types import ModelResponse
+    from langchain_core.messages import AIMessage, HumanMessage
+
+    from app.ai.workflow.middleware import UsageRecordingMiddleware
+    from app.core.runtime_modeling import ResolvedRuntimeModelConfig
+
+    repo = FakeRepository()
+    config = ResolvedRuntimeModelConfig(
+        agent_key="image_generator",
+        provider="gemini",
+        model="gemini-3-pro-image",
+        temperature=1.0,
+        api_key="key",
+        key_source="user",
+        source="default",
+        capabilities={},
+    )
+    middleware = UsageRecordingMiddleware(
+        usage_recorder=_recorder(repo),
+        agent_id="image_generator_agent",
+        runtime_config_provider=lambda: config,
+        usage_transform=usage_transform,
+    )
+    reply = AIMessage(
+        content=[_inline_block(b"fox")],
+        usage_metadata={"input_tokens": 12, "output_tokens": 1290, "total_tokens": 1302},
+    )
+
+    async def handler(_request):
+        return ModelResponse(result=[reply])
+
+    request = SimpleNamespace(messages=[HumanMessage(content="draw a fox")])
+    with bind_usage_context(UsageContext(operation="workflow")):
+        await middleware.awrap_model_call(request, handler)
+    return repo.commands
+
+
+@pytest.mark.asyncio
+async def test_a_specialist_attempt_counts_the_image_its_reply_delivers():
+    """The routing-v2 path persisted 0 here: the agent's transform never ran."""
+    agent = _agent(None)
+
+    commands = await _record_through_specialist_middleware(agent._transform_recorded_usage)
+
+    assert len(commands) == 1
+    assert commands[0].usage.generated_images == 1
+    # Token normalization still happened first.
+    assert commands[0].usage.output_tokens == 1290
+
+
+@pytest.mark.asyncio
+async def test_a_specialist_without_a_transform_counts_no_images():
+    commands = await _record_through_specialist_middleware(None)
+
+    assert commands[0].usage.generated_images == 0
+    assert commands[0].usage.output_tokens == 1290

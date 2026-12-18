@@ -89,11 +89,17 @@ class ImageGeneratorAgent(BaseAgent):
         return True
 
     def _transform_recorded_usage(self, response: Any, usage: NormalizedUsage) -> NormalizedUsage:
-        """Count inline image blocks before immutable usage persistence."""
+        """Count the images this reply delivers, before immutable usage persistence.
+
+        Delivery keeps at most ``max_images`` from a reply without tool calls, so
+        the count does too: a tool-calling turn is not the final answer.
+        """
+        if getattr(response, "tool_calls", None):
+            return usage
         images = extract_inline_images_from_content(getattr(response, "content", None))
         if not images:
             return usage
-        return replace(usage, generated_images=len(images))
+        return replace(usage, generated_images=min(len(images), self.max_images))
 
     def _harvest_inline_images(
         self, response: AgentResponse, original_prompt: str

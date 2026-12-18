@@ -956,3 +956,55 @@ async def test_a_specialist_attempt_is_recorded_for_the_bound_user_and_its_agent
     assert command.usage.source == "provider_reported"
     # The binding is the attempt's own: the caller's context is untouched.
     assert current_usage_context().agent_id is None
+
+
+async def test_a_specialist_records_its_agents_usage_enrichment(monkeypatch):
+    """The specialist stack must apply the agent's own usage transform.
+
+    The image agent counts the images its reply delivers there; without the
+    wiring every routing-v2 image turn persisted ``generated_images=0``.
+    """
+    from dataclasses import replace
+
+    from app.ai.schemas import AgentType
+    from app.ai.workflow.specialists import SpecialistDefinition
+    from tests.test_specialist_subgraph_execution import _factory, _request, scripted_model
+
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
+    monkeypatch.setattr(settings, "model_usage_tracking_enabled", True)
+    recorder, repo = make_recorder()
+    seen_messages = []
+
+    def _transform(message, usage):
+        seen_messages.append(message)
+        return replace(usage, generated_images=1)
+
+    definition = SpecialistDefinition(
+        agent_id="chat_agent",
+        agent_type=AgentType.CHAT,
+        model_config_key="chat",
+        system_prompt_factory=lambda request: "You are a helpful assistant.",
+        tool_factory=lambda request: [],
+        output_policy_ids=("public_content",),
+        agent=SimpleNamespace(_transform_recorded_usage=_transform),
+    )
+    model = scripted_model(
+        [
+            AIMessage(
+                content="Here it is.",
+                usage_metadata={"input_tokens": 3, "output_tokens": 5, "total_tokens": 8},
+            )
+        ]
+    )
+
+    with bind_usage_context(UsageContext(operation="workflow")):
+        await _factory(
+            model, usage_recorder=recorder, definitions={"chat_agent": definition}
+        ).invoke(_request())
+
+    [command] = repo.commands
+    assert command.usage.generated_images == 1
+    assert command.usage.output_tokens == 5
+    # The transform sees the provider's message, not the framework wrapper.
+    assert [message.content for message in seen_messages] == ["Here it is."]
