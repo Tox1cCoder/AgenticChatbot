@@ -16,6 +16,7 @@ import json
 import uuid
 from typing import Any, Literal
 
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, Field, ValidationError
 
 PlanningRubricVerdict = Literal["satisfied", "needs_revision", "failed", "grader_error"]
@@ -112,7 +113,36 @@ def build_planning_rubric_feedback(evaluation: PlanningRubricEvaluation) -> str:
     return "\n".join(lines)
 
 
-def build_planning_rubric_author_prompt(
+RUBRIC_AUTHOR_INSTRUCTIONS = (
+    "You are writing a concise, context-specific grading rubric for a "
+    "Planning-mode todo plan. Do not use fixed global thresholds such as "
+    "minimum character counts or required task counts. Judge what matters "
+    "for this user's request and the current plan state. Return JSON only "
+    "with keys rubric and rationale."
+)
+
+RUBRIC_GRADER_INSTRUCTIONS = (
+    "You are a Planning-mode rubric grader. Grade the candidate todo plan "
+    "against the rubric. Return JSON only with keys result, explanation, "
+    "and criteria. result must be one of satisfied, needs_revision, failed."
+)
+
+
+def _rubric_messages(instructions: str, payload: dict[str, Any]) -> list[BaseMessage]:
+    """Instructions as the system message, the graded material as the user turn.
+
+    A request made of a system message alone has no contents: Gemini rejects it
+    ("contents are required"), which is how every 2026-12-18 plan was saved as
+    a draft with ``grader_error``. The user's request and the tasks are the
+    input being judged, so they belong in the human turn anyway.
+    """
+    return [
+        SystemMessage(content=instructions),
+        HumanMessage(content=json.dumps(payload, indent=2, default=str)),
+    ]
+
+
+def build_planning_rubric_author_messages(
     *,
     user_message: str,
     candidate_todos: list[dict[str, Any]],
@@ -120,7 +150,7 @@ def build_planning_rubric_author_prompt(
     plan_modified: bool,
     lifecycle: str | None = None,
     prior_feedback: str | None = None,
-) -> str:
+) -> list[BaseMessage]:
     payload = {
         "user_message": user_message,
         "plan_modified": plan_modified,
@@ -129,14 +159,7 @@ def build_planning_rubric_author_prompt(
         "candidate_todos": candidate_todos,
         "prior_feedback": prior_feedback,
     }
-    return (
-        "You are writing a concise, context-specific grading rubric for a "
-        "Planning-mode todo plan. Do not use fixed global thresholds such as "
-        "minimum character counts or required task counts. Judge what matters "
-        "for this user's request and the current plan state. Return JSON only "
-        "with keys rubric and rationale.\n\n"
-        f"{json.dumps(payload, indent=2, default=str)}"
-    )
+    return _rubric_messages(RUBRIC_AUTHOR_INSTRUCTIONS, payload)
 
 
 def parse_planning_rubric_contract(raw_text: str) -> PlanningRubricContract:
@@ -159,14 +182,14 @@ def format_todos_for_rubric(todos: list[dict[str, Any]]) -> str:
     return json.dumps(todos, indent=2, default=str)
 
 
-def build_planning_rubric_grader_prompt(
+def build_planning_rubric_grader_messages(
     *,
     rubric: str,
     user_message: str,
     candidate_todos: list[dict[str, Any]],
     existing_todos: list[dict[str, Any]] | None,
     plan_modified: bool,
-) -> str:
+) -> list[BaseMessage]:
     payload = {
         "user_message": user_message,
         "plan_modified": plan_modified,
@@ -174,12 +197,7 @@ def build_planning_rubric_grader_prompt(
         "candidate_todos": candidate_todos,
         "rubric": rubric,
     }
-    return (
-        "You are a Planning-mode rubric grader. Grade the candidate todo plan "
-        "against the rubric. Return JSON only with keys result, explanation, "
-        "and criteria. result must be one of satisfied, needs_revision, failed.\n\n"
-        f"{json.dumps(payload, indent=2, default=str)}"
-    )
+    return _rubric_messages(RUBRIC_GRADER_INSTRUCTIONS, payload)
 
 
 def build_planning_rubric_revision_prompt(

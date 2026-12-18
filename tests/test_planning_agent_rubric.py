@@ -309,3 +309,45 @@ async def test_graph_rubric_review_failure_names_the_type_not_the_text(monkeypat
     assert metadata["status"] == "grader_error"
     assert "RuntimeError" in metadata["error"]
     assert "internal.example" not in json.dumps(metadata)
+
+
+@pytest.mark.asyncio
+async def test_rubric_calls_send_the_request_and_tasks_as_a_human_turn(monkeypatch):
+    """A lone system message has no contents; Gemini rejects it outright."""
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    agent = _agent()
+    sent: list[list] = []
+
+    async def _record(_llm, messages, **_kwargs):
+        sent.append(list(messages))
+        return AIMessage(content='{"rubric": "- fit: tasks fit.", "rationale": "ok"}')
+
+    monkeypatch.setattr(agent, "_ainvoke_with_retries", _record)
+    todos = [{"id": "t1", "description": "Pack snacks", "status": "pending", "order": 0}]
+
+    await agent._resolve_planning_rubric_contract(
+        llm=object(),
+        caller_rubric=None,
+        user_message="Plan a 60-minute park outing",
+        candidate_todos=todos,
+        existing_todos=None,
+        plan_modified=False,
+    )
+    await agent._grade_planning_todos(
+        llm=object(),
+        rubric="- fit: tasks fit.",
+        user_message="Plan a 60-minute park outing",
+        candidate_todos=todos,
+        existing_todos=None,
+        plan_modified=False,
+        iteration=1,
+    )
+
+    assert len(sent) == 2
+    for messages in sent:
+        assert [type(message) for message in messages] == [SystemMessage, HumanMessage]
+        human = json.loads(messages[1].content)
+        assert human["user_message"] == "Plan a 60-minute park outing"
+        assert human["candidate_todos"][0]["description"] == "Pack snacks"
+        assert "Pack snacks" not in messages[0].content

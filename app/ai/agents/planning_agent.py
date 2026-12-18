@@ -17,9 +17,9 @@ from ..planning_rubric import (
     PlanningRubricAttempt,
     PlanningRubricContract,
     PlanningRubricEvaluation,
-    build_planning_rubric_author_prompt,
+    build_planning_rubric_author_messages,
     build_planning_rubric_feedback,
-    build_planning_rubric_grader_prompt,
+    build_planning_rubric_grader_messages,
     build_planning_rubric_revision_prompt,
     parse_planning_rubric_contract,
     parse_planning_rubric_evaluation,
@@ -706,7 +706,7 @@ class PlanningAgent(BaseAgent):
                 rationale="Caller supplied the planning rubric.",
             )
 
-        prompt = build_planning_rubric_author_prompt(
+        messages = build_planning_rubric_author_messages(
             user_message=user_message,
             candidate_todos=candidate_todos,
             existing_todos=existing_todos,
@@ -715,10 +715,7 @@ class PlanningAgent(BaseAgent):
             prior_feedback=prior_feedback,
         )
         try:
-            raw_response = await self._ainvoke_with_retries(
-                llm,
-                [SystemMessage(content=prompt)],
-            )
+            raw_response = await self._ainvoke_with_retries(llm, messages)
             raw_text = coerce_response_text(getattr(raw_response, "content", ""))
             return parse_planning_rubric_contract(raw_text)
         except Exception:
@@ -739,7 +736,7 @@ class PlanningAgent(BaseAgent):
         plan_modified: bool,
         iteration: int,
     ) -> PlanningRubricEvaluation:
-        prompt = build_planning_rubric_grader_prompt(
+        messages = build_planning_rubric_grader_messages(
             rubric=rubric,
             user_message=user_message,
             candidate_todos=candidate_todos,
@@ -747,10 +744,7 @@ class PlanningAgent(BaseAgent):
             plan_modified=plan_modified,
         )
         try:
-            raw_response = await self._ainvoke_with_retries(
-                llm,
-                [SystemMessage(content=prompt)],
-            )
+            raw_response = await self._ainvoke_with_retries(llm, messages)
             raw_text = coerce_response_text(getattr(raw_response, "content", ""))
             return parse_planning_rubric_evaluation(raw_text, iteration=iteration)
         except Exception as exc:
