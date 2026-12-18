@@ -40,13 +40,14 @@ from ..prompts import (
     MARKDOWN_CURRENCY_GUIDANCE,
     TOOL_EXPLORATION_SUFFIX,
 )
+from ..provider_resilience import surface_provider_failure
 from ..rag_tools import create_search_documents_tool
 from ..request_budget import ContextBudgetExceededError, RequestBudgetService
 from ..schemas import AgentMessage, AgentResponse, AgentType, MessageRole
 from ..token_counter import TokenCounter
 from ..token_instrumentation import compute_token_breakdown, extract_actual_usage
 from ..utils import coerce_response_text
-from .base_agent import BaseAgent, agent_error_code
+from .base_agent import BaseAgent
 
 logger = logging.getLogger(__name__)
 
@@ -1419,24 +1420,16 @@ class RAGAgent(BaseAgent):
                 response.metadata["rag_force_final_response"] = True
             return response
         except Exception as e:
-            logger.error("Error in agentic RAG processing", exc_info=True)
-            # Persisted with the message: the code or type, never provider text.
-            error_code = agent_error_code(e)
-            error_metadata = {
-                "conversation_id": conversation_id,
-                "agentic_mode": True,
-                "error": error_code,
-            }
-            self._apply_runtime_metadata(error_metadata, runtime_config)
-            return AgentResponse(
-                agent_type=AgentType.RAG,
-                agent_id="rag_agent",
-                message=AgentMessage(
-                    role=MessageRole.ASSISTANT,
-                    # The answer text is published and persisted; provider
-                    # exception text (URLs, request ids) stays in the log.
-                    content=f"Error during document exploration ({type(e).__name__}).",
-                ),
-                metadata=error_metadata,
-                error=error_code,
+            # A failed provider call ends the turn as a failure. It is never
+            # written into the answer: the RAG graph reads the text as the
+            # model's answer, so an error sentence became a saved "success".
+            logger.error(
+                "Agentic RAG processing failed (%s:%s)",
+                runtime_config.provider,
+                runtime_config.model,
+                exc_info=True,
             )
+            surfaced = surface_provider_failure(e)
+            if surfaced is e:
+                raise
+            raise surfaced from e

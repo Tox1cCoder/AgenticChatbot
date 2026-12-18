@@ -159,6 +159,9 @@ class WorkflowState(TypedDict):
     turn_identity: NotRequired[TurnIdentity | None]
     routing_decision: NotRequired[Annotated[RoutingDecision | None, set_routing_decision_once]]
     routing_inventory_version: NotRequired[str | None]
+    # The router error code when Chat stood in for a failed router; absent
+    # when the router decided. Surfaces as ``router_degraded`` to the client.
+    router_degraded_reason: NotRequired[str | None]
     active_agent_id: NotRequired[str | None]
     final_agent_id: NotRequired[str | None]
     agent_history: NotRequired[Annotated[list[AgentTransition], append_transitions]]

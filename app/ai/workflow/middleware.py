@@ -11,8 +11,8 @@ is itself a contract — see :func:`build_specialist_middleware`.
 
 from __future__ import annotations
 
-import copy
 import asyncio
+import copy
 import logging
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -42,6 +42,7 @@ from app.ai.provider_resilience import (
     call_with_retry,
     is_retryable,
     provider_stream_interrupted,
+    surface_provider_failure,
 )
 from app.ai.request_budget import ContextBudgetExceededError
 from app.ai.tool_context import tool_execution_context
@@ -408,7 +409,10 @@ class RuntimeModelMiddleware(AgentMiddleware):
 
         fallback = getattr(config, "fallback_config", None)
         if fallback is None or not (getattr(fallback, "api_key", "") or "").strip():
-            raise exc
+            surfaced = surface_provider_failure(exc)
+            if surfaced is exc:
+                raise exc
+            raise surfaced from exc
 
         logger.warning(
             "Specialist %s falling back from %s to %s after %s: %s",
@@ -439,7 +443,15 @@ class RuntimeModelMiddleware(AgentMiddleware):
         )
         self._runtime_config = fallback_config
         fallback_model = self._model_factory.create_model_from_runtime(fallback_config)
-        return await self._call_with_retries(handler, request.override(model=fallback_model), guard)
+        try:
+            return await self._call_with_retries(
+                handler, request.override(model=fallback_model), guard
+            )
+        except Exception as fallback_exc:
+            surfaced = surface_provider_failure(fallback_exc)
+            if surfaced is fallback_exc:
+                raise
+            raise surfaced from fallback_exc
 
 
 class UsageRecordingMiddleware(AgentMiddleware):

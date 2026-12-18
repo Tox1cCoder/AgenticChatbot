@@ -112,6 +112,22 @@ class ScriptedContextBuilder:
         return {"message": request.message}
 
 
+class RoutedChatContextBuilder:
+    """A chat-eligible turn that still reaches the router: a web question.
+
+    Chat may stand in for a failed router only on such a turn; every other
+    ordinary conversation enters Chat without asking the router at all.
+    """
+
+    async def build(self, request):
+        from app.ai.workflow.routing import RoutingContext
+
+        return RoutingContext(
+            message="Search the web for the latest review",
+            inventory_version=request.inventory.version,
+        )
+
+
 class ScriptedWorkflow:
     """Real graph, scripted specialists.
 
@@ -222,6 +238,7 @@ async def _run_turn(
     custom_agents: dict | None = None,
     inventory=None,
     disabled_agent_ids: set[str] | None = None,
+    context_builder=None,
 ):
     """Compile the real graph and run one whole turn through it."""
     saver = checkpointer or InMemorySaver()
@@ -236,7 +253,7 @@ async def _run_turn(
             custom_agents=custom_agents or {},
             disabled_agent_ids=disabled_agent_ids,
         ),
-        routing_context_builder=ScriptedContextBuilder(),
+        routing_context_builder=context_builder or ScriptedContextBuilder(),
     )
     config = {
         "configurable": {"thread_id": turn_state["turn_identity"].checkpoint_thread_id},
@@ -478,13 +495,28 @@ async def test_a_router_failure_degrades_to_chat_and_answers(code):
     workflow = ScriptedWorkflow({"chat_agent": [_answer("chat_agent", "the answer")]})
     routing = ScriptedRoutingService(error=error)
 
-    final, _ = await _run_turn(workflow, routing)
+    final, _ = await _run_turn(workflow, routing, context_builder=RoutedChatContextBuilder())
 
     assert final["execution_phase"] == "completed"
     assert workflow.visited == ["chat_agent"]
     assert final["final_agent_id"] == "chat_agent"
     assert final["response"].message.content == "the answer"
     assert final["agent_history"][0].source == "router_degraded"
+    routing_metadata = final["response"].metadata["workflow"]["routing"]
+    assert routing_metadata["router_degraded"] is True
+    assert routing_metadata["router_degraded_reason"] == code
+
+
+async def test_a_router_failure_on_a_specialist_turn_ends_with_a_typed_error():
+    """Chat does not answer for a turn the router had to decide."""
+    error = WorkflowError(code="routing_timeout", retriable=True, request_id="request-message-1")
+    workflow = ScriptedWorkflow({"chat_agent": [_answer("chat_agent", "the answer")]})
+
+    final, _ = await _run_turn(workflow, ScriptedRoutingService(error=error))
+
+    assert final["execution_phase"] == "failed"
+    assert workflow.visited == []
+    assert final["workflow_error"].code == "routing_timeout"
 
 
 @pytest.mark.parametrize(
@@ -530,7 +562,7 @@ async def test_an_unknown_routing_target_degrades_to_chat_instead_of_guessing():
     workflow = ScriptedWorkflow({})
     routing = ScriptedRoutingService("no_such_agent")
 
-    final, _ = await _run_turn(workflow, routing)
+    final, _ = await _run_turn(workflow, routing, context_builder=RoutedChatContextBuilder())
 
     assert workflow.visited == ["chat_agent"]
     assert final["final_agent_id"] == "chat_agent"

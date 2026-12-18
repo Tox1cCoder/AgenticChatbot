@@ -65,7 +65,7 @@ from .image_generation import (
 )
 from .model_factory import ModelFactory
 from .prompts import CHAT_NO_TOOLS_NOTICE
-from .provider_resilience import is_provider_stream_interrupted
+from .provider_resilience import is_model_unavailable_error, is_provider_stream_interrupted
 from .research_budget import reset_research_budget
 from .schemas import (
     AgentMessage,
@@ -148,9 +148,9 @@ def _stream_failure_event(exc: BaseException, *, operation: str):
     exception type leaves the process; the detail is logged.
     """
     logger.error("Workflow stream failed during %s", operation, exc_info=exc)
-    if is_provider_stream_interrupted(exc):
-        # Sanitized at construction; the status and code tell the client the
-        # answer can be retried.
+    if is_provider_stream_interrupted(exc) or is_model_unavailable_error(exc):
+        # Sanitized at construction; the status and code tell the client
+        # whether the answer can be retried.
         return make_event(
             "error",
             sequence=0,

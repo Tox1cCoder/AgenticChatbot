@@ -445,6 +445,9 @@ async def test_strict_resolution_error_is_typed_and_does_not_call_the_provider(c
             context, inventory, user_id=USER_ID, model_request=None, request_id=REQUEST_ID
         )
     assert exc.value.error.code == "routing_provider_unavailable"
+    assert exc.value.error.details == {"cause": "missing_credentials"}
+    # A configuration error: resubmitting the same turn cannot succeed.
+    assert exc.value.error.retriable is False
     assert model.calls == 0
 
 

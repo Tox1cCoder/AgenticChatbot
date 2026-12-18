@@ -125,6 +125,9 @@ def legacy_event_from_v3(event: V3StreamEvent) -> dict[str, Any] | None:
         agent_name = event.data.get("agent_name")
         if agent_name:
             payload["agent_name"] = agent_name
+        if event.data.get("router_degraded"):
+            payload["router_degraded"] = True
+            payload["router_degraded_reason"] = event.data.get("router_degraded_reason")
         return payload
     if event.type == "interrupt":
         payload = dict(event.data)

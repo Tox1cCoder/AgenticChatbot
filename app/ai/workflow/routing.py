@@ -12,8 +12,6 @@ never interpolated into the router's ``SystemMessage``.
 
 from __future__ import annotations
 
-from app.ai.web_research.policy import enforce_web_requirement
-
 import asyncio
 import json
 import logging
@@ -28,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.ai.provider_resilience import call_with_retry, is_retryable
 from app.ai.reasoning_controls import validate_reasoning_effort
+from app.ai.web_research.policy import enforce_web_requirement
 from app.ai.workflow.contracts import (
     RoutingDecision,
     WorkflowError,
@@ -777,18 +776,14 @@ class RoutingService:
             configured = self._resolve_strictly(user_id, model_request)
         except StrictRuntimeResolutionError as exc:
             self._record_failure("routing_provider_unavailable", provider, model_id, 0)
-            raise self._error(
-                "routing_provider_unavailable", request_id, {"cause": exc.reason}
-            ) from exc
+            raise self._configuration_error(request_id, exc) from exc
 
         provider, model_id = configured.provider, configured.model
         try:
             model = self._model_factory.create_model_from_runtime(configured)
         except StrictRuntimeResolutionError as exc:
             self._record_failure("routing_provider_unavailable", provider, model_id, 0)
-            raise self._error(
-                "routing_provider_unavailable", request_id, {"cause": exc.reason}
-            ) from exc
+            raise self._configuration_error(request_id, exc) from exc
 
         structured = model.with_structured_output(RoutingDecision, include_raw=True)
         messages = self._build_messages(context)
@@ -1017,15 +1012,30 @@ class RoutingService:
         return {}
 
     @staticmethod
-    def _error(code: str, request_id: str, details: dict[str, Any]) -> WorkflowRoutingException:
-        # Every routing failure is retriable: the caller may resubmit the turn.
+    def _error(
+        code: str, request_id: str, details: dict[str, Any], *, retriable: bool = True
+    ) -> WorkflowRoutingException:
+        # A provider failure is retriable: the caller may resubmit the turn.
         return WorkflowRoutingException(
             WorkflowError(
                 code=code,
-                retriable=True,
+                retriable=retriable,
                 request_id=request_id or "unknown",
                 details={key: value for key, value in details.items() if value is not None},
             )
+        )
+
+    @classmethod
+    def _configuration_error(
+        cls, request_id: str, exc: StrictRuntimeResolutionError
+    ) -> WorkflowRoutingException:
+        """The account or deployment cannot supply a router; resubmitting cannot help."""
+        logger.warning("Router configuration rejected: cause=%s", exc.reason)
+        return cls._error(
+            "routing_provider_unavailable",
+            request_id,
+            {"cause": exc.reason},
+            retriable=False,
         )
 
     # -- metrics ---------------------------------------------------------

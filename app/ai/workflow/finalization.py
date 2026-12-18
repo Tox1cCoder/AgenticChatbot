@@ -550,10 +550,13 @@ class PublicResponseFinalizer:
         }
         if routing_decision is not None:
             # ``confidence`` is telemetry. It is recorded, never branched on.
+            degraded_reason = state.get("router_degraded_reason")
             workflow_metadata["routing"] = {
                 "agent_id": routing_decision.agent_id,
                 "confidence": routing_decision.confidence,
                 "inventory_version": state.get("routing_inventory_version"),
+                "router_degraded": degraded_reason is not None,
+                "router_degraded_reason": degraded_reason,
             }
         metadata["workflow"] = workflow_metadata
 

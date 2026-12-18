@@ -293,6 +293,51 @@ def is_provider_stream_interrupted(exc: BaseException) -> bool:
     )
 
 
+# --- model unavailable -----------------------------------------------------------
+
+MODEL_UNAVAILABLE = "model_unavailable"
+MODEL_UNAVAILABLE_TEXT = (
+    "The selected model is not available from its provider. "
+    "Choose a model listed in Settings, then send the message again."
+)
+
+
+def is_model_unavailable(exc: BaseException) -> bool:
+    """Whether the provider reported the requested model as missing or retired.
+
+    A retired model (``gemini-3-pro-preview``) answers 404 on every call, so
+    :func:`is_retryable` already refuses to repeat it; this names the outcome.
+    """
+    not_found = _langchain_type("ModelNotFoundError")
+    if not_found is not None and any(
+        isinstance(linked, not_found) for linked in _exception_chain(exc)
+    ):
+        return True
+    status, _headers = _http_metadata(exc)
+    return status == 404
+
+
+def model_unavailable() -> CustomHTTPException:
+    """The sanitized, non-retriable terminal error for a missing or retired model.
+
+    The provider's message is not included; raise it ``from`` the provider error
+    so the original is logged.
+    """
+    return CustomHTTPException(503, MODEL_UNAVAILABLE_TEXT, MODEL_UNAVAILABLE)
+
+
+def is_model_unavailable_error(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, CustomHTTPException)
+        and getattr(exc, "error_code", None) == MODEL_UNAVAILABLE
+    )
+
+
+def surface_provider_failure(exc: Exception) -> Exception:
+    """The error a turn reports for a provider failure that ends it."""
+    return model_unavailable() if is_model_unavailable(exc) else exc
+
+
 def _is_internal(tags: Any, metadata: Any) -> bool:
     """Whether this run's text can never reach the user.
 
@@ -368,7 +413,8 @@ class AnswerStreamGuard(BaseCallbackHandler):
         metadata: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> None:
-        if not _is_internal(tags, metadata) and (metadata or {}).get("answer_visibility") != "private":
+        private = (metadata or {}).get("answer_visibility") == "private"
+        if not _is_internal(tags, metadata) and not private:
             self._active_runs.add(run_id)
 
     def on_llm_new_token(self, token: str, *, chunk: Any = None, run_id: UUID, **kwargs: Any):

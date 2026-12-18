@@ -733,13 +733,11 @@ class AISDKV6StreamAdapter:
             return
 
         if etype == "agent_selected":
-            yield _sse(
-                {
-                    "type": "data-agent-selected",
-                    "data": {"agent": event.agent or data.get("agent")},
-                    "transient": True,
-                }
-            )
+            selected: dict[str, Any] = {"agent": event.agent or data.get("agent")}
+            if data.get("router_degraded"):
+                selected["routerDegraded"] = True
+                selected["routerDegradedReason"] = data.get("router_degraded_reason")
+            yield _sse({"type": "data-agent-selected", "data": selected, "transient": True})
             return
 
         if etype in _GENERATION_LIFECYCLE_PHASES:

@@ -81,6 +81,30 @@ TOOL_STAGE_NODES: tuple[str, ...] = ()
 
 DEGRADED_ROUTE_AGENT_ID = "chat_agent"
 
+# Router failures Chat may stand in for: the router was reachable in principle
+# and a resubmission could succeed. Anything else is a configuration error and
+# must reach the user as one, not as a silently ordinary answer.
+TRANSIENT_ROUTING_CODES = frozenset(
+    {
+        "routing_timeout",
+        "routing_provider_unavailable",
+        "routing_invalid_output",
+        "routing_target_unavailable",
+    }
+)
+# ``cause``/``reason`` values that mean the deployment or account is
+# misconfigured. Retrying cannot fix them, so neither can Chat.
+CONFIGURATION_ROUTING_CAUSES = frozenset(
+    {
+        "provider_fallback",
+        "missing_credentials",
+        "missing_model",
+        "missing_capabilities",
+        "runtime_missing",
+        "routing_context_builder_missing",
+    }
+)
+
 
 def make_route_node():
     """Build the single new-turn routing node.
@@ -148,8 +172,14 @@ def make_route_node():
         else:
             return _route_selected(decision, target_node, inventory, source="router")
 
-        # Direct chat cannot take over a document-scoped turn or change Reply only.
-        if is_reply_only(state) or getattr(routing_context, "documents", None):
+        # Chat stands in only for a transient router failure on a turn Chat
+        # could own anyway. Reply only, configuration errors, and turns that
+        # need a specialist (documents, canvas, a plan, a custom agent) fail.
+        if (
+            is_reply_only(state)
+            or not _is_transient_routing_error(error)
+            or not _chat_eligible(routing_context, state, inventory)
+        ):
             return _routing_failed(error)
         degraded_node = _degraded_chat_node(inventory)
         if degraded_node is None:
@@ -168,17 +198,36 @@ def make_route_node():
             ),
             str(getattr(routing_context, "message", "") or ""),
         )
-        return _route_selected(degraded, degraded_node, inventory, source="router_degraded")
+        return _route_selected(
+            degraded,
+            degraded_node,
+            inventory,
+            source="router_degraded",
+            degraded_reason=error.code,
+        )
 
     return route
 
 
-def _ordinary_chat_decision(
-    context: RoutingContext, state: dict[str, Any], inventory: Any
-) -> RoutingDecision | None:
+def _is_transient_routing_error(error: Any) -> bool:
+    if getattr(error, "code", None) not in TRANSIENT_ROUTING_CODES:
+        return False
+    details = getattr(error, "details", None) or {}
+    return not CONFIGURATION_ROUTING_CAUSES.intersection(
+        {details.get("cause"), details.get("reason")}
+    )
+
+
+def _chat_eligible(context: Any, state: dict[str, Any], inventory: Any) -> bool:
+    """Whether Chat may own this turn without the router's decision.
+
+    The one definition of an ordinary conversation, shared by the direct-entry
+    path and the degraded path. The web requirement is not part of it: Chat
+    answers a web question with ``requires_web`` enforced.
+    """
     if not isinstance(context, RoutingContext) or not context.message.strip():
-        return None
-    if (
+        return False
+    return not (
         state.get("project_scoped")
         or context.documents
         or context.active_canvas is not None
@@ -189,7 +238,13 @@ def _ordinary_chat_decision(
         or (context.previous_final_agent_id not in {None, "chat_agent"})
         or {"documents", "custom_agents", "message"}.intersection(context.truncated_fields)
         or not inventory.is_routable("chat_agent")
-    ):
+    )
+
+
+def _ordinary_chat_decision(
+    context: RoutingContext, state: dict[str, Any], inventory: Any
+) -> RoutingDecision | None:
+    if not _chat_eligible(context, state, inventory):
         return None
     decision = enforce_web_requirement(
         RoutingDecision(
@@ -211,20 +266,25 @@ def _degraded_chat_node(inventory: Any) -> str | None:
 
 
 def _route_selected(
-    decision: RoutingDecision, target_node: str, inventory: Any, *, source: str
+    decision: RoutingDecision,
+    target_node: str,
+    inventory: Any,
+    *,
+    source: str,
+    degraded_reason: str | None = None,
 ) -> Command:
-    return Command(
-        update={
-            "routing_decision": decision,
-            "routing_inventory_version": inventory.version,
-            "active_agent_id": decision.agent_id,
-            "agent_history": [
-                AgentTransition(from_agent_id=None, to_agent_id=decision.agent_id, source=source)
-            ],
-            "execution_phase": "executing",
-        },
-        goto=target_node,
-    )
+    update: dict[str, Any] = {
+        "routing_decision": decision,
+        "routing_inventory_version": inventory.version,
+        "active_agent_id": decision.agent_id,
+        "agent_history": [
+            AgentTransition(from_agent_id=None, to_agent_id=decision.agent_id, source=source)
+        ],
+        "execution_phase": "executing",
+    }
+    if degraded_reason is not None:
+        update["router_degraded_reason"] = degraded_reason
+    return Command(update=update, goto=target_node)
 
 
 def _routing_failed(error: Any) -> Command:

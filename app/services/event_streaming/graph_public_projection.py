@@ -450,19 +450,21 @@ class GraphPublicStreamProjector:
         )
 
     @staticmethod
-    def _agent_selected_event(agent: str, *, cause: str) -> V3StreamEvent:
+    def _agent_selected_event(
+        agent: str, *, cause: str, degraded_reason: str | None = None
+    ) -> V3StreamEvent:
         """One selection event per accepted route or handoff.
 
         ``cause`` distinguishes the turn's initial routing decision from a
         later accepted transition; the client needs both, and they must never
-        be conflated.
+        be conflated. ``router_degraded`` marks an initial selection Chat made
+        because the router failed, with the router's error code as the reason.
         """
-        return make_event(
-            "agent_selected",
-            sequence=0,
-            agent=agent,
-            data={"agent": agent, "cause": cause, "reason": cause},
-        )
+        data: dict[str, Any] = {"agent": agent, "cause": cause, "reason": cause}
+        if cause == "route" and degraded_reason:
+            data["router_degraded"] = True
+            data["router_degraded_reason"] = degraded_reason
+        return make_event("agent_selected", sequence=0, agent=agent, data=data)
 
     @staticmethod
     def _selection_cause(ctx: StreamProjectionContext) -> str:
@@ -508,7 +510,10 @@ class GraphPublicStreamProjector:
             ctx.last_emitted_agent = active_agent_id
             ctx.emitted_initial_selection = True
             ctx.suppress_tokens = active_agent_id in INTERNAL_TOKEN_AGENTS
-            yield self._agent_selected_event(active_agent_id, cause=cause)
+            degraded_reason = (ctx.last_state_values or {}).get("router_degraded_reason")
+            yield self._agent_selected_event(
+                active_agent_id, cause=cause, degraded_reason=degraded_reason
+            )
 
         # Best-effort planning node_complete derived from the newly added
         # messages. ``active_agent_id`` is the public agent id, never a node
