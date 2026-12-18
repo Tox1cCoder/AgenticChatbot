@@ -11,7 +11,7 @@ import json
 import logging
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, Depends, Header, Query, WebSocket, WebSocketDisconnect, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -23,6 +23,7 @@ from app.schemas.runtime_protocol import (
     RUNTIME_MESSAGE_ERROR,
     RUNTIME_MESSAGE_HEARTBEAT,
     RUNTIME_MESSAGE_TOOL_RESULT,
+    RUNTIME_SESSION_HEADER,
     RuntimeAckMessage,
     RuntimeErrorContext,
     ToolDispatchRequest,
@@ -241,17 +242,26 @@ class DeviceRuntimeGateway:
 @router.websocket("/{device_id}/connect")
 async def device_runtime_connect(
     device_id: UUID,
-    session_id: str,
     websocket: WebSocket,
     db: Session = Depends(get_db),
+    session_header: str | None = Header(default=None, alias=RUNTIME_SESSION_HEADER),
+    session_query: str | None = Query(default=None, alias="session_id"),
 ) -> None:
     """
     WebSocket endpoint for device runtime connection.
 
-    ``session_id`` is the one issued at registration; a malformed device id is
-    refused by path validation instead of raising before the handshake.
+    The session id is the one issued at registration. Sidecars send it in the
+    ``X-Device-Session-Id`` header; the ``session_id`` query is still read for
+    sidecars built before the header existed, and the header wins when both
+    arrive. A malformed device id is refused by path validation instead of
+    raising before the handshake.
     """
     if not settings.enable_client_runtime_bridge:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+        return
+
+    session_id = (session_header or session_query or "").strip()
+    if not session_id:
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
 

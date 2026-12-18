@@ -41,6 +41,8 @@ async_engine: AsyncEngine = create_async_engine(
     pool_pre_ping=True,
     pool_recycle=300,
     echo=settings.api_debug,
+    # Bound values include session ids and user text; keep them out of SQL logs and errors.
+    hide_parameters=True,
 )
 
 # expire_on_commit=False and autoflush=False mirror SessionLocal: repositories
@@ -65,6 +67,8 @@ turn_lock_engine: AsyncEngine = create_async_engine(
     pool_pre_ping=True,
     pool_recycle=300,
     echo=settings.api_debug,
+    # Bound values include session ids and user text; keep them out of SQL logs and errors.
+    hide_parameters=True,
 )
 TurnLockSessionLocal = async_sessionmaker(
     bind=turn_lock_engine,

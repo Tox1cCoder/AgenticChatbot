@@ -9,7 +9,7 @@ import json
 from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any, TypeVar
-from urllib.parse import unquote, urlencode, urlparse, urlunparse
+from urllib.parse import unquote, urlparse, urlunparse
 
 import httpx
 from pydantic import BaseModel
@@ -720,18 +720,15 @@ class ServerAPIClient:
         """Return the authenticated user's currently connected runtime devices."""
         return await self.get("/device-runtime/connected-devices")
 
-    def build_runtime_websocket_url(
-        self,
-        *,
-        device_id: str,
-        session_id: str,
-    ) -> str:
-        """Build the outbound device-runtime WebSocket URL for the server."""
+    def build_runtime_websocket_url(self, *, device_id: str) -> str:
+        """Build the outbound device-runtime WebSocket URL for the server.
+
+        The session id is not part of it: it travels in a header, out of access logs.
+        """
         parsed = urlparse(self.base_url)
         scheme = "wss" if parsed.scheme == "https" else "ws"
         path = f"/device-runtime/{device_id}/connect"
-        query = urlencode({"session_id": session_id})
-        return urlunparse((scheme, parsed.netloc, path, "", query, ""))
+        return urlunparse((scheme, parsed.netloc, path, "", "", ""))
 
     # ── Document Methods ────────────────────────────────────────────────
 

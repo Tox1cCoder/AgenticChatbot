@@ -356,22 +356,29 @@ class CustomAgent(BaseAgent):
         spec for standalone callers.
         """
         spec = spec or self._spec
-        tools: list[Any] = [
-            create_tool_search_tool_for_custom_agent(spec),
-            create_activate_skill_tool(
-                user_id=user_id,
-                device_id=device_id,
-                allowed_skill_refs=spec.allowed_skill_refs,
-                loading_policy=custom_agent_loading_policy(spec),
-            ),
-            # Same allowlist as activation: reading a skill's files must not be a
-            # way around a restriction that applies to loading the skill itself.
-            create_read_skill_resource_tool(
-                user_id=user_id,
-                device_id=device_id,
-                allowed_skill_refs=spec.allowed_skill_refs,
-            ),
-        ]
+        tools: list[Any] = [create_tool_search_tool_for_custom_agent(spec)]
+        # Both or neither, and only when one of this agent's skills is reachable
+        # now: advertising a reader with nothing to read invites calls that fail.
+        if list_resolved_skills(
+            user_id=user_id, device_id=device_id, allowed_skill_refs=spec.allowed_skill_refs
+        ):
+            tools.extend(
+                [
+                    create_activate_skill_tool(
+                        user_id=user_id,
+                        device_id=device_id,
+                        allowed_skill_refs=spec.allowed_skill_refs,
+                        loading_policy=custom_agent_loading_policy(spec),
+                    ),
+                    # Same allowlist as activation: reading a skill's files must not be
+                    # a way around a restriction that applies to loading the skill.
+                    create_read_skill_resource_tool(
+                        user_id=user_id,
+                        device_id=device_id,
+                        allowed_skill_refs=spec.allowed_skill_refs,
+                    ),
+                ]
+            )
         # Dynamic hand_off scoped to this agent's valid targets (base + other
         # attached custom agents). Same tool object the graph re-validates.
         if spec.allowed_handoff_targets:

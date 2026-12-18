@@ -689,3 +689,37 @@ def test_skill_only_custom_agent_binds_its_loaded_command_and_nothing_else(monke
         assert "client__skill_other__run_skill_command" not in names
     finally:
         reset_deferred_tool_state()
+
+
+def _internal_tool_names(monkeypatch, available_skills):
+    from app.ai.agents import custom_agent as custom_agent_module
+    from app.ai.agents.custom_agent import CustomAgent
+
+    seen_refs = []
+
+    def _skills(**kwargs):
+        seen_refs.append(kwargs.get("allowed_skill_refs"))
+        return available_skills
+
+    monkeypatch.setattr(custom_agent_module, "list_resolved_skills", _skills)
+    spec = _spec(skill_refs=[{"source": "client", "lookup_name": "take100", "name": "take100"}])
+    tools = CustomAgent(spec).restricted_internal_tools(user_id="user-1", device_id="desktop-1")
+    return {tool.name for tool in tools}, seen_refs, spec
+
+
+def test_custom_agent_omits_skill_tools_when_no_selected_skill_is_available(monkeypatch):
+    names, seen_refs, spec = _internal_tool_names(monkeypatch, [])
+
+    assert "activate_skill" not in names
+    assert "read_skill_resource" not in names
+    # Availability is judged under the agent's own allowlist, as activation is.
+    assert seen_refs == [spec.allowed_skill_refs]
+
+
+def test_custom_agent_advertises_skill_tools_together_when_a_skill_is_available(monkeypatch):
+    available = [
+        ResolvedSkill(name="take100", description="d", source="client", lookup_name="take100")
+    ]
+    names, _, _ = _internal_tool_names(monkeypatch, available)
+
+    assert {"activate_skill", "read_skill_resource"} <= names

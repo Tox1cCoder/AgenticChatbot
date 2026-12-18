@@ -5,7 +5,7 @@ import json
 import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
@@ -18,7 +18,7 @@ from websockets.http11 import Response
 from app.ai.client_runtime_tools import get_active_client_runtime_session
 from app.api.device_runtime import DeviceRuntimeGateway
 from app.core.config import settings
-from app.schemas.runtime_protocol import RuntimeAckMessage
+from app.schemas.runtime_protocol import RUNTIME_SESSION_HEADER, RuntimeAckMessage
 from app.services import client_runtime_store as store_module
 from app.services.client_device_service import ClientDeviceService
 from app.services.client_runtime_store import InMemoryClientRuntimeStore, RedisClientRuntimeStore
@@ -333,7 +333,9 @@ async def test_reconnect_restores_both_catalogs_after_repeated_session_loss(
             }
 
     async def handle_socket(websocket):
-        session_id = parse_qs(urlsplit(websocket.request.path).query)["session_id"][0]
+        # The session id is a credential: it arrives as a header, never in the logged URL.
+        assert not urlsplit(websocket.request.path).query
+        session_id = websocket.request.headers[RUNTIME_SESSION_HEADER]
         session = await service.start_session(device_id, session_id)
         gateway = DeviceRuntimeGateway(_GatewaySocket(websocket), device_id, session, service)
         await gateway.handle_connection()

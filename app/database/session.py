@@ -11,6 +11,8 @@ engine = create_engine(
     pool_pre_ping=True,
     pool_recycle=300,
     echo=settings.api_debug,
+    # Bound values include session ids and user text; keep them out of SQL logs and errors.
+    hide_parameters=True,
 )
 
 # Create SessionLocal class

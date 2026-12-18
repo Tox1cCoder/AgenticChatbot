@@ -30,6 +30,7 @@ from app.schemas.runtime_protocol import (
     RUNTIME_ERROR_SENSITIVE_PATH,
     RUNTIME_ERROR_TOOL_CONNECTION_LOST,
     RUNTIME_MAX_MESSAGE_BYTES,
+    RUNTIME_SESSION_HEADER,
     RuntimeAckMessage,
     RuntimeCancelMessage,
     RuntimeErrorMessage,
@@ -544,13 +545,14 @@ class RuntimeBridgeService:
         websocket_url = (
             self._build_websocket_url()
             if self._websocket_base_url
-            else self._server_client.build_runtime_websocket_url(
-                device_id=self._device_id or "",
-                session_id=self._session_id or "",
-            )
+            else self._server_client.build_runtime_websocket_url(device_id=self._device_id or "")
         )
 
-        connection = websocket_connect(websocket_url, max_size=RUNTIME_MAX_MESSAGE_BYTES)
+        connection = websocket_connect(
+            websocket_url,
+            additional_headers={RUNTIME_SESSION_HEADER: self._session_id or ""},
+            max_size=RUNTIME_MAX_MESSAGE_BYTES,
+        )
         async with connection as websocket:
             self._websocket = websocket
             connection_tasks: list[asyncio.Task] = []
@@ -599,7 +601,7 @@ class RuntimeBridgeService:
 
     def _build_websocket_url(self) -> str:
         base = self._websocket_base_url.rstrip("/")
-        return f"{base}/device-runtime/{self._device_id}/connect?session_id={self._session_id}"
+        return f"{base}/device-runtime/{self._device_id}/connect"
 
     async def _heartbeat_loop(self) -> None:
         while not self._stop_requested and self._websocket is not None:

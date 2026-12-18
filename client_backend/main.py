@@ -8,6 +8,7 @@ This is the main entry point for the local client backend that handles:
 - Request proxying to the canonical server backend
 """
 
+import sys
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -175,6 +176,11 @@ def create_app() -> FastAPI:
 app = create_app()
 
 
+def should_reload() -> bool:
+    """Auto-reload only in development, and never on Windows (see ``main``)."""
+    return client_settings.environment == "development" and sys.platform != "win32"
+
+
 def main():
     """
     Main entry point for running the client backend.
@@ -186,7 +192,10 @@ def main():
     initialize_client_environment()
     setup_logging()
 
-    reload = client_settings.environment == "development"
+    # With reload on, uvicorn runs the app on a SelectorEventLoop on Windows, and
+    # that loop cannot start subprocesses: every skill command and local MCP server
+    # would fail with NotImplementedError. Windows runs without reload instead.
+    reload = should_reload()
     uvicorn.run(
         "client_backend.main:app",
         host=client_settings.backend_host,

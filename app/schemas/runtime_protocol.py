@@ -27,6 +27,10 @@ RUNTIME_ERROR_SENSITIVE_PATH = "PERMISSION_SENSITIVE_PATH"  # never ran
 # connection on one large tool argument.
 RUNTIME_MAX_MESSAGE_BYTES = 16 * 1024 * 1024
 
+# The device session id is the runtime socket's bearer credential. It travels
+# in this header because a URL query lands in every access log on the way.
+RUNTIME_SESSION_HEADER = "X-Device-Session-Id"
+
 # Result budgets a sidecar applies when a request does not carry its own:
 # text and structured content, and the decoded size of image and audio data.
 DEFAULT_MAX_RESULT_TEXT_BYTES = 1024 * 1024
