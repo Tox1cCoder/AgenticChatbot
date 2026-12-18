@@ -223,8 +223,14 @@ async def test_a_scoped_rag_worker_binds_only_its_allowed_tools():
 
 @pytest.mark.asyncio
 async def test_a_failed_rag_model_call_does_not_publish_the_exception_text():
-    """The error content becomes the RAG answer, which is streamed and persisted."""
+    """A failed RAG call fails the turn; only the exception type reaches the client.
+
+    It used to become the RAG answer, which was streamed and persisted as if it
+    were one. It now propagates, and the turn's error text is built from the
+    exception type, never from the provider's message (which can carry a key).
+    """
     from app.core.runtime_modeling import ResolvedRuntimeModelConfig
+    from app.services.message_service import _client_error_text
 
     agent = object.__new__(RAGAgent)
     agent.settings = type("S", (), {"agentic_preview_chars": 500})()
@@ -257,15 +263,12 @@ async def test_a_failed_rag_model_call_does_not_publish_the_exception_text():
         metadata={"original_query": "What is revenue?"},
     )
 
-    response = await agent._process_message_agentic(msg, "conv-1")
+    with pytest.raises(RuntimeError) as failure:
+        await agent._process_message_agentic(msg, "conv-1")
 
-    assert "SECRET123" not in response.message.content
-    assert "RuntimeError" in response.message.content
-    # ``error`` and the metadata copy are persisted too, so they carry the
-    # type rather than the provider's text.
-    assert response.error == "RuntimeError"
-    assert response.metadata["error"] == "RuntimeError"
-    assert "SECRET123" not in response.model_dump_json()
+    client_text = _client_error_text(failure.value)
+    assert "SECRET123" not in client_text
+    assert "RuntimeError" in client_text
 
 
 @pytest.mark.asyncio
