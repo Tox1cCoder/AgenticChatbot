@@ -605,3 +605,140 @@ async def test_the_ai_sdk_stream_closes_a_stopped_turn_without_an_error(monkeypa
     assert statuses[-1]["data"]["phase"] == "status"
     assert statuses[-1]["data"]["status"] == GenerationStatus.STOPPED.value
     assert frames[-1] == "data: [DONE]\n\n"
+
+
+async def _hanging_turn(monkeypatch):
+    """A turn whose provider call blocks after the first answer text.
+
+    Returns the adapter-ready event source, the row reader, the control
+    service, the running snapshot, and the saved partials.
+    """
+    import asyncio
+
+    from app.schemas.generation import CreateGeneration
+    from app.services.event_streaming.events import make_event
+    from tests.generation_control_support import build_control_service
+
+    control = build_control_service()
+    started = await control.start_generation(
+        CreateGeneration(
+            conversation_id=CONVERSATION_ID,
+            user_id=USER_ID,
+            logical_turn_id=f"turn-{uuid4()}",
+            checkpoint_thread_id="wf2:conv:turn-4",
+            active_agent_id="chat_agent",
+        )
+    )
+    running = await control.mark_running(
+        generation_id=started.generation_id,
+        user_id=USER_ID,
+        conversation_id=CONVERSATION_ID,
+        expected_version=started.version,
+    )
+    service, message_create = _streaming_service(control, [])
+    service._astart_generation = lambda **_kwargs: _already(running)
+    partials: list[dict] = []
+
+    def _create_partial(**kwargs):
+        row = {"id": str(kwargs["message_id"]), "content": kwargs["content"], **kwargs["metadata"]}
+        partials.append(row)
+        return SimpleNamespace(id=kwargs["message_id"], model_dump=lambda mode="python": row)
+
+    service._create_bot_response_message = _create_partial
+    answering = asyncio.Event()
+
+    async def _provider(_request):
+        yield make_event(
+            "agent_selected", sequence=1, agent="chat_agent", data={"agent": "chat_agent"}
+        )
+        yield make_event("message_delta", sequence=2, data={"text": "Once upon a time"})
+        answering.set()
+        await asyncio.Event().wait()  # the provider call no check point reaches
+
+    service.ai_service.execute_request_stream = _provider
+
+    def source():
+        return service._create_message_stream_holding_turn(message_create, USER_ID, uuid4())
+
+    async def read_row():
+        return await control.aget_snapshot(
+            generation_id=running.generation_id,
+            user_id=USER_ID,
+            conversation_id=CONVERSATION_ID,
+        )
+
+    return source, read_row, control, running, partials, answering
+
+
+async def test_a_stop_that_cancels_the_producer_reaches_the_ai_sdk_stream(monkeypatch):
+    """The Stop endpoint's path: fence the row, then cancel the blocked task."""
+    import asyncio
+    import json
+
+    from app.schemas.generation import StopGenerationCommand
+    from app.services.event_streaming.ai_sdk_v6 import (
+        STREAM_INCOMPLETE_ERROR_CODE,
+        AISDKV6StreamAdapter,
+        AISDKV6StreamState,
+    )
+
+    source, read_row, control, running, partials, answering = await _hanging_turn(monkeypatch)
+    adapter = AISDKV6StreamAdapter(source, AISDKV6StreamState("msg-1", "text-1", "reasoning-1"))
+
+    async def _collect():
+        return [frame async for frame in adapter.iter_sse()]
+
+    reader = asyncio.create_task(_collect())
+    await asyncio.wait_for(answering.wait(), timeout=2)
+    await control.request_stop(
+        StopGenerationCommand(
+            generation_id=running.generation_id,
+            conversation_id=CONVERSATION_ID,
+            user_id=USER_ID,
+            idempotency_key="stop-key-0001",
+            expected_version=running.version,
+        )
+    )
+    assert get_generation_registry().request_cancel(running.generation_id)
+    frames = await asyncio.wait_for(reader, timeout=2)
+
+    row = await read_row()
+    assert row.status is GenerationStatus.STOPPED
+    assert row.terminal_reason == "user_requested"
+    assert partials[-1]["content"] == "Once upon a time"
+    assert partials[-1]["stop_reason"] == "user_requested"
+
+    assert not any(STREAM_INCOMPLETE_ERROR_CODE in frame for frame in frames)
+    statuses = [
+        json.loads(frame[len("data: ") :])["data"]
+        for frame in frames
+        if '"data-generation"' in frame
+    ]
+    stopped = [status for status in statuses if status.get("status") == "stopped"]
+    assert len(stopped) == 1, "the committed stop is published exactly once"
+    assert stopped[0]["version"] == row.version
+    assert frames[-1] == "data: [DONE]\n\n"
+
+
+async def test_a_disconnect_still_settles_without_claiming_a_stop(monkeypatch):
+    """Nobody asked to stop: the row says disconnect and nothing is published."""
+    import asyncio
+
+    source, read_row, _, _, partials, answering = await _hanging_turn(monkeypatch)
+    stream = source()
+    seen = []
+
+    async def _read():
+        async for event in stream:
+            seen.append(event.type)
+
+    reader = asyncio.create_task(_read())
+    await asyncio.wait_for(answering.wait(), timeout=2)
+    reader.cancel()  # the client went away; no Stop flag was set
+    await asyncio.gather(reader, return_exceptions=True)
+
+    row = await read_row()
+    assert row.status is GenerationStatus.STOPPED
+    assert row.terminal_reason == "disconnect"
+    assert partials[-1]["stop_reason"] == "disconnect"
+    assert "generation_status" not in seen

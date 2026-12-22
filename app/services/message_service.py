@@ -798,6 +798,25 @@ class MessageService(IMessageService):
             data=self._generation_status_data(offered),
         )
 
+    @staticmethod
+    def _stop_left_stream_open(exc: BaseException, inflight: Any) -> bool:
+        """Whether a cancellation is a Stop on this worker rather than a disconnect.
+
+        A Stop cancels the producer task to reach a provider call no check point
+        comes around to, but the client is still reading and must be told the
+        turn stopped. A disconnect closes the generator or cancels it without
+        the flag, and there is no one left to tell.
+        """
+        if not isinstance(exc, asyncio.CancelledError):
+            return False
+        if inflight is None or not inflight.is_cancelled:
+            return False
+        task = asyncio.current_task()
+        if task is not None:
+            # The cancellation was the Stop's way in, and it has been handled.
+            task.uncancel()
+        return True
+
     def _stopped_status_event(
         self,
         snapshot: Any,
@@ -824,7 +843,7 @@ class MessageService(IMessageService):
             "generation_status",
             sequence=sequence,
             conversation_id=str(conversation_id),
-            message_id=str(message_id),
+            message_id=str(message_id) if message_id else None,
             data=self._generation_status_data(snapshot),
         )
 
@@ -2172,12 +2191,21 @@ class MessageService(IMessageService):
                 turn, message_create_data, created_message
             ):
                 yield event
-        except (asyncio.CancelledError, GeneratorExit):
+        except (asyncio.CancelledError, GeneratorExit) as exc:
             # Cancellation / disconnect: persist partial text if available,
             # do NOT create an error message. Run to completion: a second
             # cancel (anyio re-cancels every await here; a Stop cancels twice)
             # must not leave the row active.
-            await await_to_completion(self._apersist_interrupted_user_turn(turn))
+            stopped = await await_to_completion(self._apersist_interrupted_user_turn(turn))
+            if self._stop_left_stream_open(exc, turn.inflight):
+                status_event = self._stopped_status_event(
+                    stopped,
+                    sequence=turn.next_sequence(),
+                    conversation_id=turn.conversation_id,
+                    message_id=turn.bot_message_id,
+                )
+                if status_event is not None:
+                    yield status_event
             return
         except Exception as exc:
             turn.cancel_title_task()
@@ -2680,18 +2708,19 @@ class MessageService(IMessageService):
         turn.registry.remove(turn.registry_key)
         return bot_message, None
 
-    async def _apersist_interrupted_user_turn(self, turn: _UserTurn) -> None:
+    async def _apersist_interrupted_user_turn(self, turn: _UserTurn) -> Any:
         """A disconnect, or a Stop that cancelled this task: keep the partial, settle.
 
         The caller runs this to completion, so a second cancellation cannot
         skip what the user is waiting for. The partial is written
-        synchronously (see :meth:`_create_bot_response_message`).
+        synchronously (see :meth:`_create_bot_response_message`). Returns the
+        committed stop, or None when this path did not record one.
         """
         turn.cancel_title_task()
         if turn.bot_message_persisted or turn.row_settling:
             # A terminal path saved the answer, or is settling the row itself;
             # saving the partial too would collide with the answer's id.
-            return
+            return None
         # A Stop on this worker cancels the task too; the flag is what tells it
         # from a client that simply went away. The partial and the row must
         # give the same reason.
@@ -2719,12 +2748,13 @@ class MessageService(IMessageService):
         finally:
             turn.inflight.resolve(None)
             turn.registry.remove(turn.registry_key)
-            await self._amark_generation_stopped(
+            stopped = await self._amark_generation_stopped(
                 turn.generation,
                 user_id=turn.owner_id,
                 assistant_message_id=assistant_message_id,
                 terminal_reason=reason,
             )
+        return stopped
 
     async def _afail_user_turn(self, turn: _UserTurn, exc: Exception) -> V3StreamEvent:
         """Fail the row, keeping workflow precondition failures out of history."""
@@ -3290,8 +3320,12 @@ class MessageService(IMessageService):
             ) as events:
                 async for event in events:
                     yield event
-        except (asyncio.CancelledError, GeneratorExit):
-            await await_to_completion(self._apersist_disconnected_resume(resume))
+        except (asyncio.CancelledError, GeneratorExit) as exc:
+            stopped = await await_to_completion(self._apersist_disconnected_resume(resume))
+            if self._stop_left_stream_open(exc, resume.inflight):
+                status_event = self._resume_stopped_status_event(resume, stopped)
+                if status_event is not None:
+                    yield status_event
             return
         except CustomHTTPException as exc:
             if exc.error_code in WORKFLOW_FAILURE_HTTP_STATUS:
@@ -3441,7 +3475,10 @@ class MessageService(IMessageService):
             async for raw_event in stream:
                 event = _service_event_from_ai_event(raw_event, sequence=resume.next_sequence())
                 if await self._aresume_should_stop(resume, stop_watch, event.type):
-                    await self._apersist_disconnected_resume(resume)
+                    stopped = await self._apersist_disconnected_resume(resume)
+                    status_event = self._resume_stopped_status_event(resume, stopped)
+                    if status_event is not None:
+                        yield status_event
                     return
                 if event.type in {"interrupt", "complete", "error", "continuation_available"}:
                     for terminal in await self._aresume_terminal_events(resume, event):
@@ -3739,12 +3776,24 @@ class MessageService(IMessageService):
             "user_requested" if resume.inflight and resume.inflight.is_cancelled else "disconnect"
         )
 
-    async def _apersist_disconnected_resume(self, resume: _ResumeTurn) -> None:
-        """The client went away mid-resume: keep the partial, stop the row."""
+    def _resume_stopped_status_event(self, resume: _ResumeTurn, stopped: Any):
+        return self._stopped_status_event(
+            stopped,
+            sequence=resume.next_sequence(),
+            conversation_id=resume.conversation_id,
+            message_id=resume.bot_message_id,
+        )
+
+    async def _apersist_disconnected_resume(self, resume: _ResumeTurn) -> Any:
+        """The client went away or stopped mid-resume: keep the partial, stop the row.
+
+        Returns the committed stop, or None when this path did not record one.
+        """
         self._clear_paused_resume_entry(resume)
         self._mark_claimed_interrupt_failed(resume.interrupt_id, "client_disconnect")
         if resume.persisted:
-            return
+            return None
+        stopped = None
 
         assistant_message_id = None
         try:
@@ -3766,7 +3815,7 @@ class MessageService(IMessageService):
                     resume.inflight.resolve(bot_message.model_dump(mode="json"))
         finally:
             resume.persisted = True
-            await await_to_completion(
+            stopped = await await_to_completion(
                 self._amark_generation_stopped(
                     resume.generation,
                     user_id=resume.user_id,
@@ -3774,6 +3823,7 @@ class MessageService(IMessageService):
                     terminal_reason=self._resume_stop_reason(resume),
                 )
             )
+        return stopped
 
     async def continue_message_generation_stream(
         self,
@@ -3980,8 +4030,8 @@ class MessageService(IMessageService):
             ) as events:
                 async for event in events:
                     yield event
-        except (asyncio.CancelledError, GeneratorExit):
-            await await_to_completion(
+        except (asyncio.CancelledError, GeneratorExit) as exc:
+            stopped = await await_to_completion(
                 self._astop_continuation(
                     lease,
                     inflight=inflight,
@@ -3990,7 +4040,17 @@ class MessageService(IMessageService):
                     reason="user_requested" if inflight.is_cancelled else "disconnect",
                 )
             )
-            raise
+            if not self._stop_left_stream_open(exc, inflight):
+                raise
+            status_event = self._stopped_status_event(
+                stopped,
+                sequence=_next_sequence(),
+                conversation_id=conversation_id,
+                message_id=bot_message_id,
+            )
+            if status_event is not None:
+                yield status_event
+            return
         except Exception as exc:
             registry.remove(generation_id)
             error_data = {"error": _client_error_text(exc), **_error_event_fields(exc)}
