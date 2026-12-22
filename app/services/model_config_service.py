@@ -910,6 +910,19 @@ class ModelConfigService(IRuntimeModelResolver):
                         f"{requested_provider} catalog. "
                         f"Falling back to {provider}:{model}."
                     )
+                elif not requested_model and requested_provider != provider:
+                    # Nothing names a model for the new provider. Keeping the
+                    # current model would pair it with a provider that does not
+                    # serve it; this is a fallback, and strict callers refuse it.
+                    warnings.append(
+                        f"No model is known for requested provider '{requested_provider}'. "
+                        f"Falling back to {provider}:{model}."
+                    )
+                    provider_fallback = {
+                        "from": requested_provider,
+                        "to": provider,
+                        "reason": "model_unresolved",
+                    }
                 else:
                     provider = requested_provider
                     model = requested_model or model

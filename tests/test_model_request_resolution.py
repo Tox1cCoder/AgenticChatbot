@@ -189,3 +189,47 @@ def test_unlisted_deployment_default_is_reported(monkeypatch):
 
     assert rag["model"] == "gemini-3-pro-preview"
     assert any("not in the current gemini catalog" in warning for warning in rag["warnings"])
+
+
+BOTH_CONFIGURED_OPENAI_EMPTY = {
+    "gemini": _snapshot("gemini", ["gemini-3.5-flash-lite"]),
+    # Configured, but its catalog never synced: nothing names an OpenAI model.
+    "openai": _snapshot("openai", []),
+}
+
+
+def test_a_provider_switch_never_keeps_the_previous_providers_model():
+    """The retest's pair: OpenAI with a Gemini-only model, from an empty catalog."""
+    service = _service(BOTH_CONFIGURED_OPENAI_EMPTY)
+
+    resolved = service.resolve_runtime_config(USER_ID, "chat", {"all": {"provider": "openai"}})
+
+    assert resolved.provider == "gemini"
+    assert resolved.model.startswith("gemini")
+    assert resolved.provider_fallback == {
+        "from": "openai",
+        "to": "gemini",
+        "reason": "model_unresolved",
+    }
+
+
+def test_strict_resolution_refuses_an_unresolved_provider_switch():
+    service = _service(BOTH_CONFIGURED_OPENAI_EMPTY)
+
+    with pytest.raises(StrictRuntimeResolutionError) as raised:
+        service.resolve_runtime_config(
+            USER_ID, "chat", {"all": {"provider": "openai"}}, allow_provider_fallback=False
+        )
+
+    assert raised.value.reason == "provider_fallback"
+
+
+def test_a_provider_switch_with_a_named_model_still_switches():
+    service = _service(BOTH_CONFIGURED_OPENAI_EMPTY)
+
+    resolved = service.resolve_runtime_config(
+        USER_ID, "chat", {"all": {"provider": "openai", "model": "gpt-5.6-sol"}}
+    )
+
+    assert (resolved.provider, resolved.model) == ("openai", "gpt-5.6-sol")
+    assert resolved.provider_fallback is None
