@@ -13,6 +13,7 @@ helpers. The LLM grader calls and the revision loop live on ``PlanningAgent``.
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from typing import Any, Literal
 
@@ -29,6 +30,8 @@ PlanningRubricTerminalStatus = Literal[
     "disabled",
 ]
 
+
+logger = logging.getLogger(__name__)
 
 FALLBACK_PLANNING_RUBRIC = """\
 - The candidate todo list is valid for the current planning phase.
@@ -122,10 +125,13 @@ def parse_planning_rubric_evaluation(raw_text: str, *, iteration: int) -> Planni
         payload["iteration"] = iteration
         return PlanningRubricEvaluation.model_validate(payload)
     except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        logger.warning("Planning rubric grader output was invalid: %s", exc)
         return PlanningRubricEvaluation(
             iteration=iteration,
             result="grader_error",
-            explanation=f"Failed to parse planning rubric grader output: {exc}",
+            # Persisted and published with the plan; the validation text
+            # echoes model output, so only its type leaves the log.
+            explanation=f"Planning rubric grader output was invalid ({type(exc).__name__}).",
             criteria=[],
         )
 

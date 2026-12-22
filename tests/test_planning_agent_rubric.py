@@ -436,6 +436,9 @@ async def test_a_sentence_for_criteria_is_still_a_grader_error_not_a_crash():
 
     assert evaluation.result == "grader_error"
     assert evaluation.iteration == 2
+    # Persisted with the plan: the model's text stays out of it.
+    assert "All criteria met" not in evaluation.explanation
+    assert evaluation.explanation.endswith("(ValidationError).")
 
 
 def test_the_grade_schema_cannot_claim_a_grader_error():
