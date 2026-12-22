@@ -17,12 +17,14 @@ from ..planning_rubric import (
     PlanningRubricAttempt,
     PlanningRubricContract,
     PlanningRubricEvaluation,
+    PlanningRubricGrade,
     build_planning_rubric_author_messages,
     build_planning_rubric_feedback,
     build_planning_rubric_grader_messages,
     build_planning_rubric_revision_prompt,
     parse_planning_rubric_contract,
     parse_planning_rubric_evaluation,
+    planning_rubric_evaluation_from_structured,
 )
 from ..planning_tools import create_write_todos_tool
 from ..prompts import (
@@ -47,6 +49,21 @@ if TYPE_CHECKING:
     from ...usage.recorder import ModelUsageRecorder
 
 logger = logging.getLogger(__name__)
+
+
+def _structured_grader(llm: Any) -> Any:
+    """The grader model bound to the grade schema, or None if it cannot be.
+
+    Free JSON let the model return ``criteria`` as a sentence, which failed
+    validation and recorded ``grader_error`` for a plan that was graded.
+    """
+    bind = getattr(llm, "with_structured_output", None)
+    if not callable(bind):
+        return None
+    try:
+        return bind(PlanningRubricGrade, include_raw=True)
+    except NotImplementedError:
+        return None
 
 
 #: The only tool names Planning's model node has a branch for. Anything else
@@ -744,9 +761,18 @@ class PlanningAgent(BaseAgent):
             plan_modified=plan_modified,
         )
         try:
-            raw_response = await self._ainvoke_with_retries(llm, messages)
-            raw_text = coerce_response_text(getattr(raw_response, "content", ""))
-            return parse_planning_rubric_evaluation(raw_text, iteration=iteration)
+            grader = _structured_grader(llm)
+            if grader is None:
+                raw_response = await self._ainvoke_with_retries(llm, messages)
+                raw_text = coerce_response_text(getattr(raw_response, "content", ""))
+                return parse_planning_rubric_evaluation(raw_text, iteration=iteration)
+            result = await self._ainvoke_with_retries(grader, messages)
+            raw = result.get("raw") if isinstance(result, dict) else None
+            return planning_rubric_evaluation_from_structured(
+                result,
+                raw_text=coerce_response_text(getattr(raw, "content", "")),
+                iteration=iteration,
+            )
         except Exception as exc:
             # The explanation lands in persisted, published rubric metadata, so
             # it names the type; the provider's text stays in the log.

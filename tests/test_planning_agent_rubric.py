@@ -351,3 +351,97 @@ async def test_rubric_calls_send_the_request_and_tasks_as_a_human_turn(monkeypat
         assert human["user_message"] == "Plan a 60-minute park outing"
         assert human["candidate_todos"][0]["description"] == "Pack snacks"
         assert "Pack snacks" not in messages[0].content
+
+
+class _StructuredGraderModel:
+    """A grader model that honours ``with_structured_output`` like the real adapters."""
+
+    def __init__(self, result):
+        self._result = result
+        self.bound = []
+
+    def with_structured_output(self, schema, *, include_raw=False):
+        self.bound.append((schema, include_raw))
+        outer = self
+
+        class _Bound:
+            async def ainvoke(self, _messages, *_args, **_kwargs):
+                return outer._result
+
+        return _Bound()
+
+
+async def _grade(agent, llm):
+    agent.recorder = None  # no usage ledger in these tests
+    return await agent._grade_planning_todos(
+        llm=llm,
+        rubric="- request_fit: The tasks fit the request.",
+        user_message="Plan a team outing",
+        candidate_todos=[{"id": "t1", "description": "Book a venue", "status": "pending"}],
+        existing_todos=None,
+        plan_modified=False,
+        iteration=2,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_grader_is_bound_to_the_grade_schema():
+    from app.ai.planning_rubric import PlanningRubricCriterionResult, PlanningRubricGrade
+
+    grade = PlanningRubricGrade(
+        result="needs_revision",
+        explanation="Missing a budget.",
+        criteria=[PlanningRubricCriterionResult(name="budget", passed=False, gap="No budget")],
+    )
+    llm = _StructuredGraderModel({"raw": AIMessage(content=""), "parsed": grade})
+
+    evaluation = await _grade(_agent(), llm)
+
+    assert llm.bound == [(PlanningRubricGrade, True)]
+    assert evaluation.iteration == 2
+    assert evaluation.result == "needs_revision"
+    assert [(c.name, c.passed, c.gap) for c in evaluation.criteria] == [
+        ("budget", False, "No budget")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_unparsed_structured_reply_falls_back_to_its_json_text():
+    raw = AIMessage(
+        content=json.dumps(
+            {
+                "result": "satisfied",
+                "explanation": "Fits.",
+                "criteria": [{"name": "request_fit", "passed": True}],
+            }
+        )
+    )
+    llm = _StructuredGraderModel({"raw": raw, "parsed": None, "parsing_error": "x"})
+
+    evaluation = await _grade(_agent(), llm)
+
+    assert evaluation.result == "satisfied"
+    assert evaluation.criteria[0].name == "request_fit"
+
+
+@pytest.mark.asyncio
+async def test_a_sentence_for_criteria_is_still_a_grader_error_not_a_crash():
+    """The retest's failure: free JSON with ``criteria`` as a string."""
+    raw = AIMessage(
+        content='{"result": "satisfied", "explanation": "ok", "criteria": "All criteria met."}'
+    )
+    llm = _StructuredGraderModel({"raw": raw, "parsed": None, "parsing_error": "x"})
+
+    evaluation = await _grade(_agent(), llm)
+
+    assert evaluation.result == "grader_error"
+    assert evaluation.iteration == 2
+
+
+def test_the_grade_schema_cannot_claim_a_grader_error():
+    from pydantic import ValidationError
+
+    from app.ai.planning_rubric import PlanningRubricGrade
+
+    with pytest.raises(ValidationError):
+        PlanningRubricGrade(result="grader_error")

@@ -50,6 +50,35 @@ class PlanningRubricEvaluation(BaseModel):
     criteria: list[PlanningRubricCriterionResult] = Field(default_factory=list)
 
 
+class PlanningRubricGrade(BaseModel):
+    """The grader model's structured reply; the evaluation adds the iteration.
+
+    ``grader_error`` is absent from ``result`` on purpose: only this side can
+    decide that grading failed.
+    """
+
+    result: Literal["satisfied", "needs_revision", "failed"]
+    explanation: str = ""
+    criteria: list[PlanningRubricCriterionResult] = Field(default_factory=list)
+
+    def evaluation(self, *, iteration: int) -> PlanningRubricEvaluation:
+        return PlanningRubricEvaluation(iteration=iteration, **self.model_dump())
+
+
+def planning_rubric_evaluation_from_structured(
+    result: Any, *, raw_text: str, iteration: int
+) -> PlanningRubricEvaluation:
+    """An evaluation from a ``with_structured_output(..., include_raw=True)`` reply.
+
+    A reply the schema did not parse falls back to reading the raw text as
+    JSON, which is how the grader was read before it was bound to a schema.
+    """
+    parsed = result.get("parsed") if isinstance(result, dict) else result
+    if isinstance(parsed, PlanningRubricGrade):
+        return parsed.evaluation(iteration=iteration)
+    return parse_planning_rubric_evaluation(raw_text, iteration=iteration)
+
+
 class PlanningRubricContract(BaseModel):
     rubric: str = Field(..., min_length=1)
     source: Literal["caller", "generated", "fallback"]
@@ -124,7 +153,9 @@ RUBRIC_AUTHOR_INSTRUCTIONS = (
 RUBRIC_GRADER_INSTRUCTIONS = (
     "You are a Planning-mode rubric grader. Grade the candidate todo plan "
     "against the rubric. Return JSON only with keys result, explanation, "
-    "and criteria. result must be one of satisfied, needs_revision, failed."
+    "and criteria. result must be one of satisfied, needs_revision, failed. "
+    "criteria is a list with one object per rubric criterion, each with name, "
+    "passed (true or false) and gap (what is missing, or null)."
 )
 
 
