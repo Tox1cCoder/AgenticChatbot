@@ -135,7 +135,9 @@ class TestProjectScoping:
 
         assert [row["project_id"] for row in repo.rows] == ["project-a", "project-b"]
 
-    def test_an_unresolvable_project_falls_back_to_global(self):
+    def test_an_unresolvable_project_saves_nothing(self):
+        """A project fact must not become account-wide because a lookup failed."""
+
         class Exploding(FakeMemoryRepository):
             def resolve_project_id(self, user_id, conversation_id):
                 raise RuntimeError("db down")
@@ -143,8 +145,29 @@ class TestProjectScoping:
         repo = Exploding()
         result = _tools(repo, str(uuid4()), "conv-1")["remember_memory"].invoke({"content": "x"})
 
+        assert result.startswith("Error:")
+        assert "Nothing was saved" in result
+        assert repo.rows == []
+
+    def test_a_conversation_outside_any_project_still_saves_globally(self):
+        repo = FakeMemoryRepository({"conv-1": None})
+        result = _tools(repo, str(uuid4()), "conv-1")["remember_memory"].invoke({"content": "x"})
+
         assert "saved" in result.lower()
         assert repo.rows[0]["project_id"] is None
+
+    def test_an_unresolvable_project_still_lists_global_memories(self):
+        class Exploding(FakeMemoryRepository):
+            def resolve_project_id(self, user_id, conversation_id):
+                raise RuntimeError("db down")
+
+        repo = Exploding()
+        user_id = str(uuid4())
+        repo.create(user_id=user_id, content="global fact", source="test", project_id=None)
+
+        result = _tools(repo, user_id, "conv-1")["list_memories"].invoke({"limit": 20})
+
+        assert "global fact" in result
 
 
 STALE_ID_REPLY = "must be the full id exactly as list_memories shows it"

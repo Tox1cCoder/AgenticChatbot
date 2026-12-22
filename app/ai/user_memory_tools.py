@@ -76,12 +76,12 @@ def create_user_memory_tools(
             return None
         return resolve(user_id, conversation_id)
 
-    def _project_id() -> str | None:
+    def _project_id_for_read() -> str | None:
         try:
             return _resolve_project_id()
         except Exception as exc:
-            # Falling back to global is the safe direction for a save or a
-            # read: the memory is still saved, just not narrowed to the project.
+            # Falling back to global narrows a read: it shows the global
+            # memories and hides the project's, and never shows another's.
             logger.warning("Could not resolve project for memory scope: %s", exc)
             return None
 
@@ -96,11 +96,18 @@ def create_user_memory_tools(
         text = str(content or "").strip()
         if not text:
             return "Error: memory content is required."
+        try:
+            # Unlike a read, a save must not fall back to global: a fact meant
+            # for one project would follow the user into every other one.
+            project_id = _resolve_project_id()
+        except Exception as exc:
+            logger.warning("Could not resolve project for memory save: %s", exc)
+            return "Error: this conversation's project could not be read. Nothing was saved."
         record = repository.create(
             user_id=user_id,
             content=text,
             source=source,
-            project_id=_project_id(),
+            project_id=project_id,
         )
         memory_id = str(_row_field(record, "id") or "")
         return f"Memory saved (id {memory_id})." if memory_id else "Memory saved."
@@ -112,7 +119,9 @@ def create_user_memory_tools(
         user asks what is remembered, or when you need an id to forget one.
         """
         bounded = max(1, min(int(limit or 20), _MAX_LIST_LIMIT))
-        rows = repository.list_for_user(user_id, limit=bounded, project_id=_project_id())
+        rows = repository.list_for_user(
+            user_id, limit=bounded, project_id=_project_id_for_read()
+        )
         if not rows:
             return "No saved memories."
         lines = []
