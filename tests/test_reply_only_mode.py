@@ -500,6 +500,29 @@ async def test_a_reply_only_chat_prompt_advertises_no_tools_and_says_so():
 
 
 @pytest.mark.asyncio
+async def test_a_tool_free_chat_prompt_forbids_claiming_a_save():
+    """The retest's "noted" reply: a tool-free turn said it saved a fact it could not."""
+    prompt = await _chat_prompt_for(
+        {
+            "active_agent_id": "chat_agent",
+            "messages": [HumanMessage(content="remember this and add 3 and 4")],
+            "response_mode": "answer_only",
+        }
+    )
+
+    assert "Nothing can be saved, remembered or changed this turn" in prompt
+    assert "never say it was" in prompt
+
+
+def test_the_router_keeps_tools_for_a_request_that_also_saves():
+    from app.ai.workflow.routing import ROUTER_SYSTEM_PROMPT
+
+    rule = ROUTER_SYSTEM_PROMPT.split("remember, save, update or forget", 1)
+    assert len(rule) == 2, "the router no longer names saving as a tool need"
+    assert "requires_tools=true" in rule[1].split("\n- ", 1)[0]
+
+
+@pytest.mark.asyncio
 async def test_an_automatic_chat_prompt_still_advertises_its_tools():
     prompt = await _chat_prompt_for(
         {"active_agent_id": "chat_agent", "messages": [HumanMessage(content="hi")]}

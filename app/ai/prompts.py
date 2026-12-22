@@ -185,7 +185,8 @@ Answer from established knowledge. If a detail is uncertain, say so plainly rath
 CHAT_NO_TOOLS_NOTICE = (
     "No tools are available this turn. Answer from the supplied material and established "
     "knowledge. Do not offer to search or fetch. Use the inline format for a useful static "
-    "visual when provided."
+    "visual when provided. Nothing can be saved, remembered or changed this turn: if the "
+    "user asked for that, say it was not done, and never say it was."
 )
 
 RAG_SYSTEM_PROMPT = (

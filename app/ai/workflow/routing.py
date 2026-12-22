@@ -574,6 +574,9 @@ How to choose:
   usually needs no tools. Set `requires_tools=false` only if the complete
   request can be answered using the information already available. If uncertain
   in `auto`, leave tools available by setting `requires_tools=true`.
+- A request that also asks to remember, save, update or forget something
+  (including saving a fact to long-term memory) needs a tool for that part,
+  even when the rest is answerable from the prompt: set `requires_tools=true`.
 - `response_mode` is `answer_only` when the user chose Reply only: the answer is
   written by chat_agent with no tools. Judge the request exactly as in `auto`,
   but choose another agent or set `requires_tools=true` only when the request
