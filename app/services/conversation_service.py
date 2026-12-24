@@ -73,6 +73,7 @@ class ConversationService(IConversationService):
             "forked_through_sequence": getattr(
                 conversation_entity, "forked_through_sequence", None
             ),
+            "match_snippet": getattr(conversation_entity, "match_snippet", None),
         }
 
         if hasattr(conversation_entity, "message_count"):

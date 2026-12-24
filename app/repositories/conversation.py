@@ -15,6 +15,13 @@ from app.repositories.utils.pagination import Paginator
 from app.schemas.conversation import ConversationCreate, ConversationUpdate
 from app.utils.validation.pagination_validation import validate_pagination_params
 
+MATCH_SNIPPET_LENGTH = 200
+_MATCH_SNIPPET_LEAD = 60
+
+
+def _normalize_search(search: str | None) -> str:
+    return search.strip().lower() if isinstance(search, str) else ""
+
 
 def _build_owned_conversation_queries(
     *,
@@ -33,7 +40,7 @@ def _build_owned_conversation_queries(
     ]
     if project_id is not None:
         conditions.append(Conversation.project_id == project_id)
-    normalized_search = search.strip().lower() if isinstance(search, str) else ""
+    normalized_search = _normalize_search(search)
 
     if normalized_search:
         title = func.lower(Conversation.title)
@@ -105,6 +112,39 @@ def _live_message_previews(
     return counts, recent
 
 
+def _attach_match_snippets(
+    db: Session, conversations: list[Conversation], search: str | None
+) -> None:
+    """Set ``match_snippet`` to an excerpt of each row's newest matching live message.
+
+    The database cuts the excerpt, so the case folding that found the message is
+    the one that locates it, and whole messages are never loaded.
+    """
+    term = _normalize_search(search)
+    snippets: dict[UUID, str] = {}
+    if term and conversations:
+        content = func.lower(Message.content)
+        start = func.greatest(func.strpos(content, term) - _MATCH_SNIPPET_LEAD, 1)
+        statement = (
+            select(
+                Message.conversation_id,
+                func.substr(Message.content, start, MATCH_SNIPPET_LENGTH),
+            )
+            .distinct(Message.conversation_id)
+            .where(
+                Message.conversation_id.in_([row.id for row in conversations]),
+                Message.deleted_at.is_(None),
+                content.contains(term, autoescape=True),
+            )
+            .order_by(
+                Message.conversation_id, Message.created_at.desc(), Message.sequence.desc()
+            )
+        )
+        snippets = {row[0]: row[1] for row in db.execute(statement)}
+    for conversation in conversations:
+        conversation.match_snippet = snippets.get(conversation.id)
+
+
 class ConversationCRUDStrategy(
     DefaultCommandStrategy[Conversation, ConversationCreate, ConversationUpdate],
     DefaultQueryStrategy[Conversation],
@@ -140,6 +180,7 @@ class ConversationCRUDStrategy(
         )
         total = int(db.execute(count_statement).scalar() or 0)
         items = list(db.execute(page_statement).scalars().all())
+        _attach_match_snippets(db, items, search)
 
         return Paginator.create(items, total, page, limit)
 
@@ -196,6 +237,7 @@ class ConversationCRUDStrategy(
         counts, recent = _live_message_previews(
             db, [conversation.id for conversation in conversations], latest_messages
         )
+        _attach_match_snippets(db, conversations, search)
         for conversation in conversations:
             db.expunge(conversation)
             conversation.__dict__["messages"] = recent.get(conversation.id, [])

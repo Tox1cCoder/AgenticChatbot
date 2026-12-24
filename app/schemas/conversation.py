@@ -92,6 +92,10 @@ class ConversationRead(BaseModel):
     messages: list["MessageRead"] | None = Field(
         default=None, description="Recent messages in the conversation (when requested)"
     )
+    match_snippet: str | None = Field(
+        default=None,
+        description="Excerpt of the newest message matching the search, if a message matched",
+    )
     custom_agents: list["CustomAgentRead"] | None = Field(
         default=None,
         description="Custom agents attached to this conversation (when requested)",

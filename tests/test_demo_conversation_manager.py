@@ -229,3 +229,15 @@ def test_manager_dialog_allocates_stable_loading_slot_on_cached_rerun(monkeypatc
     demo.render_manage_modal()
 
     assert placeholder.empty_calls == 1
+
+
+def test_manager_shows_the_matching_message_as_plain_text(monkeypatch) -> None:
+    demo, streamlit = _import_demo_with_ui_stubs(monkeypatch)
+    shown: list[str] = []
+    streamlit.text = shown.append
+
+    demo._render_match_snippet({"matchSnippet": "the **budget**\n\nfor <b>June</b>"})
+    demo._render_match_snippet({"matchSnippet": None})
+    demo._render_match_snippet({})
+
+    assert shown == ["Match: the **budget** for <b>June</b>"]

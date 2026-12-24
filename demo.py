@@ -3470,6 +3470,13 @@ def _load_manager_page(
     st.session_state[total_key] = int(meta.get("total", len(st.session_state[items_key])) or 0)
 
 
+def _render_match_snippet(conversation: dict[str, Any]) -> None:
+    """Show which message matched the search, as plain text."""
+    snippet = " ".join(str(conversation.get("matchSnippet") or "").split())
+    if snippet:
+        st.text(f"Match: {snippet}")
+
+
 def open_conversation_manager() -> None:
     """Open the conversation manager dialog on the next render."""
     st.session_state[CONVERSATION_MANAGER_DIALOG_KEY] = True
@@ -12183,6 +12190,9 @@ def render_manage_modal():
                     with col3:
                         persona = conv.get("personaPrompt")
                         st.metric("Persona", "Yes" if persona else "No")
+
+                    if normalized_search:
+                        _render_match_snippet(conv)
 
                     # Show latest 3 message previews
                     if conv.get("messages"):
