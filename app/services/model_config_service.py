@@ -21,7 +21,7 @@ from uuid import UUID
 from app.ai.agent_config import AGENT_CONFIG
 from app.ai.model_context import resolve_model_context_window
 from app.ai.reasoning_controls import resolve_reasoning_control, validate_reasoning_effort
-from app.core.config import DEFAULT_ROUTER_MODELS
+from app.core.config import DEFAULT_ROUTER_MODELS, settings
 from app.core.runtime_modeling import (
     ResolvedRuntimeModelConfig,
     RuntimeFallbackConfig,
@@ -311,17 +311,6 @@ class ModelConfigService(IRuntimeModelResolver):
             supports_reasoning=bool(metadata and metadata.get("supports_reasoning")),
         )
 
-    def _select_default_provider(self, provider_snapshots: Mapping[str, dict[str, Any]]) -> str:
-        gemini_snapshot = provider_snapshots.get("gemini", {})
-        if gemini_snapshot.get("configured"):
-            return "gemini"
-
-        openai_snapshot = provider_snapshots.get("openai", {})
-        if openai_snapshot.get("configured") and openai_snapshot.get("models"):
-            return "openai"
-
-        return "gemini"
-
     def _build_default_effective_config(
         self,
         agent_key: str,
@@ -329,11 +318,20 @@ class ModelConfigService(IRuntimeModelResolver):
     ) -> dict[str, Any]:
         default_config = _default_agent_config(agent_key)
         configured_provider = AGENT_CONFIG.get(agent_key, {}).get("provider")
-        provider = configured_provider or self._select_default_provider(provider_snapshots)
+        provider = _declared_provider(agent_key)
+        default_model = _default_model_for(agent_key, provider)
+        if not configured_provider:
+            for candidate in sorted(
+                SUPPORTED_PROVIDERS, key=lambda p: p != settings.default_chat_provider
+            ):
+                snapshot = provider_snapshots.get(candidate, {})
+                if not snapshot.get("configured"):
+                    continue
+                model = self._pick_catalog_model(snapshot, _default_model_for(agent_key, candidate))
+                if model:
+                    provider, default_model = candidate, model
+                    break
         provider_snapshot = provider_snapshots.get(provider, {})
-        default_model = self._pick_catalog_model(
-            provider_snapshot, _default_model_for(agent_key, provider)
-        )
 
         default_config.update(
             {
@@ -910,6 +908,12 @@ class ModelConfigService(IRuntimeModelResolver):
                         f"{requested_provider} catalog. "
                         f"Falling back to {provider}:{model}."
                     )
+                    if requested_provider != provider:
+                        provider_fallback = {
+                            "from": requested_provider,
+                            "to": provider,
+                            "reason": "model_unavailable",
+                        }
                 elif not requested_model and requested_provider != provider:
                     # Nothing names a model for the new provider. Keeping the
                     # current model would pair it with a provider that does not

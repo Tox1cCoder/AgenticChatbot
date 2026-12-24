@@ -351,6 +351,18 @@ def test_fetch_gemini_models_sync_falls_back_when_limits_missing(
 # ---------------------------------------------------------------------------
 
 
+def test_catalog_recommendation_uses_deployment_setting_or_none(service, monkeypatch):
+    from app.core.config import settings
+
+    models = [{"id": "unknown", "recommended": True}, {"id": "gpt-5-mini"}]
+    monkeypatch.setattr(settings, "openai_chat_model", "unlisted")
+    flagged = service._apply_recommended_model_flags("openai", models)
+    assert not any(m["recommended"] for m in flagged)
+    monkeypatch.setattr(settings, "openai_chat_model", "unknown")
+    flagged = service._apply_recommended_model_flags("openai", list(reversed(models)))
+    assert [m["id"] for m in flagged if m["recommended"]] == ["unknown"]
+
+
 def test_apply_recommended_flags_preserves_context_window_fields(
     service: ProviderService,
 ) -> None:
@@ -376,7 +388,7 @@ def test_apply_recommended_flags_preserves_context_window_fields(
     assert by_id["UnknownXYZ"]["context_window_known"] is False
     assert by_id["UnknownXYZ"]["context_window_source"] == "unknown"
 
-    # And exactly one is flagged as recommended (per preferred order).
+    # Only the configured model is recommended.
     recommended_ids = [entry["id"] for entry in flagged if entry["recommended"]]
     assert recommended_ids == ["gpt-5-mini"]
 

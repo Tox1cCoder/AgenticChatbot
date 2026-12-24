@@ -451,6 +451,8 @@ class Settings(BaseSettings):
     )
 
     # Agent Model Configuration
+    default_chat_provider: Literal["gemini", "openai"] = "gemini"
+    openai_chat_model: str = "gpt-5-mini"
     rag_agent_model: str = Field(default="gemini-3.1-pro-preview")
     chat_agent_model: str = Field(default="gemini-3-flash-preview")
     search_agent_model: str = Field(default="gemini-3-flash-preview")

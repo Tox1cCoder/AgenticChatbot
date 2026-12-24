@@ -45,24 +45,6 @@ _ENV_KEY_CATALOGS: dict[str, dict[str, Any]] = {}
 # read (via refresh_if_missing) so newly published models appear without a
 # manual sync, while still avoiding a provider API call on every page load.
 PROVIDER_CATALOG_TTL_SECONDS = 6 * 3600
-OPENAI_PREFERRED_MODEL_ORDER = (
-    "gpt-5-mini",
-    "gpt-5",
-    "gpt-4.1-mini",
-    "gpt-4.1",
-    "gpt-4o-mini",
-    "gpt-4o",
-    "o4-mini",
-    "o3-mini",
-)
-GEMINI_PREFERRED_MODEL_ORDER = (
-    "gemini-3-flash-preview",
-    "gemini-2.5-flash-latest",
-    "gemini-2.5-pro",
-    "gemini-3.1-pro-preview",
-)
-
-
 KEY_PREVIEW_MASK = "***"
 _KEY_PREVIEW_CHARS = 4
 # Below this length the last four characters would be most of the key.
@@ -425,12 +407,7 @@ class ProviderService:
         return model_entry
 
     def get_cached_provider_models(self, user_id: UUID, provider_type: str) -> list[dict[str, Any]]:
-        provider_type = self._normalize_provider_type(provider_type)
-        credentials = self.resolve_provider_credentials(user_id, provider_type)
-        catalog = self._normalize_catalog_metadata(credentials.get("provider_metadata"))
-        models = catalog.get("models", [])
-        models = deepcopy(models) if isinstance(models, list) else []
-        return [self._backfill_context_window(m) for m in models]
+        return self.get_cached_provider_status(user_id, provider_type)["models"]
 
     def get_cached_provider_status(self, user_id: UUID, provider_type: str) -> dict[str, Any]:
         provider_type = self._normalize_provider_type(provider_type)
@@ -452,9 +429,10 @@ class ProviderService:
             "sync_status": sync_status,
             "last_synced_at": catalog.get("last_synced_at"),
             "sync_error": config_error or catalog.get("sync_error"),
-            "models": [
-                self._backfill_context_window(m) for m in deepcopy(catalog.get("models", []))
-            ],
+            "models": self._apply_recommended_model_flags(
+                provider_type,
+                [self._backfill_context_window(m) for m in deepcopy(catalog["models"])],
+            ),
             "warnings": [],
         }
 
@@ -759,20 +737,10 @@ class ProviderService:
     def _apply_recommended_model_flags(
         self, provider_type: str, models: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        preferred_order = (
-            OPENAI_PREFERRED_MODEL_ORDER
-            if provider_type == "openai"
-            else GEMINI_PREFERRED_MODEL_ORDER
-        )
-        model_map = {str(model.get("id") or ""): model for model in models}
-
-        recommended_id = None
-        for candidate in preferred_order:
-            if candidate in model_map:
-                recommended_id = candidate
-                break
-        if not recommended_id and models:
-            recommended_id = str(models[0].get("id") or "")
+        recommended_id = {
+            "gemini": settings.chat_agent_model,
+            "openai": settings.openai_chat_model,
+        }.get(provider_type)
 
         for model in models:
             model["recommended"] = bool(recommended_id and model.get("id") == recommended_id)

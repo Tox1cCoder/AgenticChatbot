@@ -198,6 +198,17 @@ BOTH_CONFIGURED_OPENAI_EMPTY = {
 }
 
 
+def test_deployment_preference_requires_a_configured_provider_with_a_model(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "default_chat_provider", "openai")
+    snapshots = {**GEMINI_ONLY, "openai": _snapshot("openai", ["openai-chat"])}
+    chat = _service(snapshots).resolve_runtime_config(USER_ID, "chat")
+    assert (chat.provider, chat.model) == ("openai", "openai-chat")
+    for empty in (GEMINI_ONLY, BOTH_CONFIGURED_OPENAI_EMPTY):
+        assert _service(empty).resolve_runtime_config(USER_ID, "chat").provider == "gemini"
+
+
 def test_a_provider_switch_never_keeps_the_previous_providers_model():
     """The retest's pair: OpenAI with a Gemini-only model, from an empty catalog."""
     service = _service(BOTH_CONFIGURED_OPENAI_EMPTY)
@@ -233,3 +244,15 @@ def test_a_provider_switch_with_a_named_model_still_switches():
 
     assert (resolved.provider, resolved.model) == ("openai", "gpt-5.6-sol")
     assert resolved.provider_fallback is None
+
+
+def test_strict_switch_rejects_a_model_missing_from_the_target_catalog():
+    service = _service({**GEMINI_ONLY, "openai": _snapshot("openai", ["listed"])})
+    with pytest.raises(StrictRuntimeResolutionError) as raised:
+        service.resolve_runtime_config(
+            USER_ID,
+            "chat",
+            {"all": {"provider": "openai", "model": "unlisted"}},
+            allow_provider_fallback=False,
+        )
+    assert raised.value.reason == "provider_fallback"
