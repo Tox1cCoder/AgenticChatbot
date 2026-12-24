@@ -49,6 +49,11 @@ Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, ma
 Prose = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 Unit = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=32)]
 Basis = Literal["measured", "calculated", "illustrative"]
+BAR_BASIS_GUIDANCE = (
+    "Use 'illustrative' for values supplied by the user and 'calculated' for derived values. "
+    "State the input or calculation in assumptions. Use 'measured' only when every bar "
+    "has its own retrieved evidence."
+)
 AssessmentStatus = Literal["positive", "neutral", "caution", "negative"]
 NonNegative = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
@@ -134,7 +139,7 @@ class AnswerVisualSpec(_Spec):
     caption_evidence: Refs
     steps: list[StepSpec] | None = Field(default=None, min_length=1, max_length=_MAX_ENTRIES)
     unit: Unit | None = None
-    basis: Basis | None = None
+    basis: Basis | None = Field(default=None, description=BAR_BASIS_GUIDANCE)
     assumptions: Prose | None = None
     max_value: NonNegative | None = None
     bars: list[BarSpec] | None = Field(default=None, min_length=1, max_length=_MAX_ENTRIES)

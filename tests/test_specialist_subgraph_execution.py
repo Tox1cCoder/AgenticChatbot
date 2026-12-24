@@ -328,6 +328,8 @@ async def test_the_user_requested_form_outranks_optional_visuals():
     precedence = system_prompt.find("Visuals are optional.")
     assert precedence != -1
     assert "one sentence" in system_prompt[precedence:]
+    assert "explicitly requested images" in system_prompt[precedence:]
+    assert "with no visual" not in system_prompt[precedence:]
     assert precedence < system_prompt.find("<!--rich:visual:")
 
 

@@ -78,6 +78,7 @@ from app.ai.workflow.middleware import (
     _stream_writer,
     build_specialist_middleware,
 )
+from app.core.answer_visuals import BAR_BASIS_GUIDANCE
 from app.core.config import settings as app_settings
 from app.core.rich_response import (
     is_admitted_candidate,
@@ -834,17 +835,18 @@ class SpecialistFactory:
         inline_visuals = bool(authoring_context and authoring_context.get("answer_visuals_v1"))
         if inline_visuals:
             system_prompt += (
-                "\n\nVisuals are optional. A length, format or language the user asked for "
-                "comes first: when they ask for one sentence, a short answer or plain text, "
-                "answer in exactly that form, in their language, with no visual. Otherwise "
-                "author compact static visuals directly in the final answer, beside the "
+                "\n\nVisuals are optional. Respect the user's language and requested format. "
+                "For plain text, omit visuals. For one sentence or a short answer, omit "
+                "optional visuals but still include explicitly requested images. "
+                "Label each matching inspected image beside its own [[image:I#]] token. "
+                "If a requested photo has no suitable match, say so. "
+                "Author compact static visuals directly in the final answer, beside the "
                 "passage they explain. Write a single-line declaration "
                 '<!--rich:visual:{"variant":"steps","title":"Short title","steps":'
                 '[{"title":"First event","note":"Short explanation"},{"title":"Next event"}]}-->'
                 ". Use steps for sequences, bars for quantities, and comparison_table for "
                 'side-by-side comparisons. For bars include unit and bars with label and value. '
-                'Use basis "measured" with admitted evidence on each bar, or "calculated" or '
-                '"illustrative" with assumptions. For comparison_table use column labels '
+                f"{BAR_BASIS_GUIDANCE} For comparison_table use column labels "
                 'and rows shaped as {"label":"Option","cells":[{"text":"Value"}]}. '
                 "Write labels in the user's language and cite only admitted evidence. "
                 "Keep the declaration on one line and the conclusions in prose. A static "

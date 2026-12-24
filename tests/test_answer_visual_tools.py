@@ -24,6 +24,13 @@ _STEPS = {
 }
 
 
+def test_bar_chart_schema_explains_how_to_use_user_supplied_values():
+    schema = create_answer_visual_tool().get_input_schema().model_json_schema()
+    basis = schema["$defs"]["AnswerVisualSpec"]["properties"]["basis"]
+    guidance = basis["description"]
+    assert "user" in guidance and "assumptions" in guidance and "every bar" in guidance
+
+
 def _session() -> SimpleNamespace:
     registry = SourceRegistry(max_sources=8)
     registry.admit(
