@@ -14,7 +14,6 @@ from pydantic import BaseModel, ConfigDict
 from client_backend.api.common import raise_server_error
 from client_backend.core.auth import require_local_session
 from client_backend.core.config import client_settings
-from client_backend.core.logging import get_logger
 from client_backend.core.security import (
     LocalSessionError,
     LocalSessionPayload,
@@ -25,7 +24,6 @@ from client_backend.services.runtime_bridge import get_runtime_bridge
 from client_backend.services.server_api import TokenPair, get_server_client
 from client_backend.services.upstream_auth import get_upstream_auth_service
 
-logger = get_logger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
@@ -136,18 +134,13 @@ def _assert_single_active_upstream_user(
 
 async def _start_runtime_bridge_after_auth() -> None:
     """Start the runtime bridge and wait briefly for initial registration."""
-    bridge = get_runtime_bridge()
-    runtime_started = await bridge.start(wait_for_connection=False)
-    if not runtime_started:
-        logger.warning("Runtime bridge did not start immediately after authentication")
-        return
-
-    connected = await bridge.start(
+    await get_runtime_bridge().start(
         wait_for_connection=True,
-        timeout_seconds=min(5, client_settings.server_api_timeout_seconds),
+        timeout_seconds=min(
+            client_settings.runtime_connect_timeout_seconds,
+            client_settings.server_api_timeout_seconds,
+        ),
     )
-    if not connected:
-        logger.warning("Runtime bridge did not establish a session within the startup window")
 
 
 @router.post("/signup", status_code=status.HTTP_201_CREATED)

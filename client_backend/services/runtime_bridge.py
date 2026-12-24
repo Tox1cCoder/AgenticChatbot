@@ -21,7 +21,12 @@ from typing import Any
 import httpx
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED
-from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidMessage
+from websockets.exceptions import (
+    ConnectionClosed,
+    ConnectionClosedOK,
+    InvalidHandshake,
+    InvalidMessage,
+)
 
 from app.schemas.runtime_protocol import (
     RUNTIME_ERROR_EXECUTION_TIMEOUT,
@@ -433,6 +438,7 @@ class RuntimeBridgeService:
 
     async def _run_forever(self) -> None:
         attempts = 0
+        last_outage: type[Exception] | None = None
 
         while not self._stop_requested:
             try:
@@ -452,6 +458,7 @@ class RuntimeBridgeService:
 
                 await self._connect_and_serve()
                 attempts = 0
+                last_outage = None
 
             except asyncio.CancelledError:
                 raise
@@ -459,19 +466,28 @@ class RuntimeBridgeService:
                 # Sleep and server/network recovery can outlast any finite
                 # retry budget. Keep retrying those failures until stopped;
                 # reserve the limit for persistent auth/configuration errors.
-                if self._state.status == RuntimeStatus.CONNECTED or _is_transient_connection_error(
-                    exc
-                ):
+                transient = _is_transient_connection_error(exc)
+                was_connected = self._state.status == RuntimeStatus.CONNECTED
+                if was_connected or transient:
                     attempts = 0
                 else:
                     attempts += 1
-                if exc.__class__.__name__.startswith("ConnectionClosed"):
-                    logger.info("Runtime bridge WebSocket closed: %s", exc)
-                else:
-                    logger.warning("Runtime bridge loop error: %s", exc, exc_info=True)
 
                 if self._stop_requested:
                     break
+
+                if not transient:
+                    last_outage = None
+                    logger.exception("Runtime bridge loop error: %s", exc)
+                elif isinstance(exc, ConnectionClosedOK):
+                    logger.info("Runtime bridge WebSocket closed: %s", exc)
+                elif was_connected or last_outage is not type(exc):
+                    logger.warning(
+                        "Runtime bridge reconnecting after %s: %s", type(exc).__name__, exc
+                    )
+                    last_outage = type(exc)
+                else:
+                    logger.debug("Runtime bridge still reconnecting: %s", exc)
 
                 if attempts >= client_settings.max_reconnect_attempts:
                     self._set_state(

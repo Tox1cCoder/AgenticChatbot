@@ -1,4 +1,5 @@
 from datetime import UTC
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi import HTTPException
@@ -8,6 +9,19 @@ from client_backend.api import auth as auth_api
 from client_backend.core import auth as auth_module
 from client_backend.core.security import create_local_session_token
 from client_backend.services.server_api import TokenPair
+
+
+@pytest.mark.asyncio
+async def test_auth_waits_once_for_the_runtime_handshake(monkeypatch, caplog):
+    bridge = AsyncMock()
+    bridge.start.return_value = False
+    monkeypatch.setattr(auth_api, "get_runtime_bridge", lambda: bridge)
+    await auth_api._start_runtime_bridge_after_auth()
+    bridge.start.assert_awaited_once_with(
+        wait_for_connection=True,
+        timeout_seconds=auth_api.client_settings.runtime_connect_timeout_seconds,
+    )
+    assert not [record for record in caplog.records if record.name == auth_api.__name__]
 
 
 class _AuthStub:

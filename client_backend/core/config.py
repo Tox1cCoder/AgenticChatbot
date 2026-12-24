@@ -108,6 +108,11 @@ class ClientSettings(BaseSettings):
         default=60,
         description="Timeout for server API requests in seconds.",
     )
+    runtime_connect_timeout_seconds: int = Field(
+        default=15,
+        gt=0,
+        description="Wait for device registration, WebSocket connection and catalog sync.",
+    )
     stream_max_event_bytes: int = Field(
         default=8 * 1024 * 1024,
         gt=0,

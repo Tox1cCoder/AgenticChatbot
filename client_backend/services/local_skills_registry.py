@@ -314,7 +314,6 @@ class LocalSkillsRegistry:
         if resolved_skill_root is None:
             # No configured root and no session yet: the profile-owned root is
             # per-user, so there is nothing to scan until a user is known.
-            logger.warning("No skill root resolved")
             self.skills = {}
             self._initialized = True
             self._active_user_id = current_user_id

@@ -142,6 +142,31 @@ async def test_non_transient_failures_still_respect_retry_limit(monkeypatch, err
     assert not bridge.is_connected()
 
 
+async def test_registration_outage_logs_one_warning_without_tracebacks(monkeypatch, caplog):
+    bridge = RuntimeBridgeService(server_client=SimpleNamespace(base_url="http://server.test"))
+    monkeypatch.setattr(bridge_module.client_settings, "reconnect_delay_seconds", 0)
+    calls = 0
+
+    async def initialize():
+        pass
+
+    async def register():
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            raise asyncio.CancelledError
+        raise ServerConnectionError("offline")
+
+    monkeypatch.setattr(bridge, "_initialize_local_runtime", initialize)
+    monkeypatch.setattr(bridge, "_register_device", register)
+    with pytest.raises(asyncio.CancelledError):
+        await bridge._run_forever()
+    warnings = [r for r in caplog.records if r.levelname == "WARNING" and "offline" in r.message]
+    assert len(warnings) == 1
+    assert not warnings[0].exc_info
+    assert bridge.get_runtime_state().status == RuntimeStatus.RECONNECTING
+
+
 @pytest.mark.parametrize(
     "error",
     [

@@ -386,6 +386,21 @@ def test_install_metadata_never_leaks_absolute_paths_in_sync_dict(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_registry_before_sign_in_is_quiet(monkeypatch, caplog):
+    monkeypatch.setattr(client_settings, "skills_root", None)
+    monkeypatch.setattr(
+        local_skills_registry_module,
+        "get_upstream_auth_service",
+        lambda: SimpleNamespace(get_current_user_id=lambda: None),
+    )
+    registry = LocalSkillsRegistry()
+    with caplog.at_level(logging.WARNING):
+        await registry.initialize()
+    assert not registry.skills
+    assert not [r for r in caplog.records if r.name == local_skills_registry_module.__name__]
+
+
+@pytest.mark.asyncio
 async def test_missing_configured_root_warns(tmp_path, monkeypatch, caplog):
     """A root the operator named and that does not exist is a misconfiguration."""
     missing_configured_root = tmp_path / "configured-but-absent"

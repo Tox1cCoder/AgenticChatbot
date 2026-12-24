@@ -293,13 +293,12 @@ async def _ensure_runtime_bridge_for_message_flow() -> None:
         return
 
     try:
-        # Start the background connection loop if not already running, then
-        # wait for it to finish the full handshake (register + WS + catalog
-        # sync).  15 seconds covers MCP init + device registration + WebSocket
-        # handshake + catalog sync in normal conditions.
         await bridge.start(
             wait_for_connection=True,
-            timeout_seconds=min(15, client_settings.server_api_timeout_seconds),
+            timeout_seconds=min(
+                client_settings.runtime_connect_timeout_seconds,
+                client_settings.server_api_timeout_seconds,
+            ),
         )
         if bridge.is_connected():
             logger.info(
