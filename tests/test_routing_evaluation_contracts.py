@@ -27,7 +27,6 @@ from pydantic import ValidationError
 
 from app.evaluation.routing.contracts import (
     REQUIRED_CATEGORIES,
-    REQUIRED_LANGUAGES,
     RoutingDatasetReview,
     RoutingEvalCase,
     RoutingEvaluationReport,
@@ -77,10 +76,10 @@ def _prediction(**overrides) -> RoutingPrediction:
 def test_dataset_requires_primary_inside_acceptable_set():
     with pytest.raises(ValidationError):
         RoutingEvalCase(
-            case_id="thai-001",
-            language="th",
+            case_id="planning-001",
+            language="es",
             category="planning",
-            message="ช่วยวางแผนงาน",
+            message="Ayúdame a planificar el trabajo",
             primary_agent_id="planning_agent",
             acceptable_agent_ids=("chat_agent",),
         )
@@ -94,9 +93,15 @@ def test_a_case_is_frozen_and_refuses_unknown_fields():
         case.case_id = "changed"
 
 
-def test_an_unsupported_language_is_rejected():
+@pytest.mark.parametrize("language", ["de", "sw", "fil", "pt-BR", "mixed"])
+def test_any_language_tag_is_accepted(language):
+    assert _case(language=language).language == language
+
+
+@pytest.mark.parametrize("language", ["", "German", "d", "e n"])
+def test_a_malformed_language_tag_is_rejected(language):
     with pytest.raises(ValidationError):
-        _case(language="de")
+        _case(language=language)
 
 
 def test_the_acceptable_set_must_not_repeat_an_agent():
@@ -108,10 +113,6 @@ def test_the_acceptable_set_must_not_repeat_an_agent():
 def test_an_empty_message_is_rejected():
     with pytest.raises(ValidationError):
         _case(message="   ")
-
-
-def test_required_languages_are_the_seven_the_gate_checks():
-    assert REQUIRED_LANGUAGES == ("en", "th", "vi", "zh", "ja", "ar", "mixed")
 
 
 def test_the_category_vocabulary_is_closed():

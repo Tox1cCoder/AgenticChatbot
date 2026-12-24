@@ -18,6 +18,9 @@ import httpx
 EVALUATION_NAMESPACE = uuid.UUID("ff0ac59d-5f65-5c41-b09e-f24ccb75dfcb")
 EVALUATION_TENANT_NAMESPACE = uuid.UUID("6f9b682a-a340-54fe-b7ed-a3409fbb76f7")
 
+#: Which languages does not matter; one language alone cannot show generality.
+MIN_LANGUAGES = 3
+
 
 @dataclass(frozen=True)
 class EvaluationScope:
@@ -63,13 +66,11 @@ def validate_golden_dataset(
     missing = required_categories - categories
     if missing:
         raise ValueError(f"golden dataset is missing categories: {', '.join(sorted(missing))}")
-    supported_languages = {"en", "th", "vi"}
     languages = {str(row.get("metadata", {}).get("language", "")) for row in materialized}
-    missing_languages = supported_languages - languages
-    if missing_languages:
-        raise ValueError(
-            f"golden dataset is missing supported languages: {', '.join(sorted(missing_languages))}"
-        )
+    if "" in languages:
+        raise ValueError("every golden dataset row must name its language")
+    if len(languages) < MIN_LANGUAGES:
+        raise ValueError(f"golden dataset must cover at least {MIN_LANGUAGES} languages")
     manifest_document_ids = (
         {str(entry["document_id"]) for entry in manifest} if manifest is not None else None
     )

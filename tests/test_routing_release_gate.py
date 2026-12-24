@@ -20,8 +20,8 @@ import pytest
 from pydantic import ValidationError
 
 from app.evaluation.routing.contracts import (
+    MIXED_LANGUAGE,
     REQUIRED_CATEGORIES,
-    REQUIRED_LANGUAGES,
     RoutingDatasetReview,
     RoutingEvalCase,
     RoutingEvaluationReport,
@@ -34,6 +34,7 @@ from app.evaluation.routing.release_gate import (
     MAX_REPORT_AGE,
     MIN_CASES_PER_CATEGORY,
     MIN_CASES_PER_LANGUAGE,
+    MIN_LANGUAGES,
     MIN_TOTAL_CASES,
     check_routing_release,
 )
@@ -41,6 +42,8 @@ from app.evaluation.routing.release_gate import (
 NOW = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
 DATASET_SHA = "c" * 64
 CATEGORIES = REQUIRED_CATEGORIES
+# Arbitrary labels: the gate must not care which languages a dataset covers.
+LANGUAGES = ("de", "es", "sw", "hi", "ko", "pt-BR", "mixed")
 PRIMARY_BY_CATEGORY = {
     "general_chat": "chat_agent",
     "current_information": "search_agent",
@@ -56,7 +59,7 @@ PRIMARY_BY_CATEGORY = {
 def _passing_dataset() -> list[RoutingEvalCase]:
     """A minimal dataset that satisfies every composition rule exactly."""
     cases: list[RoutingEvalCase] = []
-    for language in REQUIRED_LANGUAGES:
+    for language in LANGUAGES:
         for index in range(MIN_CASES_PER_LANGUAGE):
             category = CATEGORIES[index % len(CATEGORIES)]
             primary = PRIMARY_BY_CATEGORY[category]
@@ -82,7 +85,7 @@ def _report(**overrides) -> RoutingEvaluationReport:
         "generated_at": NOW - timedelta(hours=1),
         "case_count": MIN_TOTAL_CASES,
         "macro_f1": 0.95,
-        "accuracy_by_language": dict.fromkeys(REQUIRED_LANGUAGES, 0.95),
+        "accuracy_by_language": dict.fromkeys(LANGUAGES, 0.95),
         "first_attempt_structured_success": 1.0,
         "after_retry_structured_success": 1.0,
         "silent_chat_substitutions": 0,
@@ -134,7 +137,7 @@ def test_a_complete_approved_and_fresh_run_passes():
 def test_the_dataset_fixture_actually_meets_every_composition_rule():
     cases = _passing_dataset()
     assert len(cases) >= MIN_TOTAL_CASES
-    for language in REQUIRED_LANGUAGES:
+    for language in LANGUAGES:
         assert sum(1 for case in cases if case.language == language) >= MIN_CASES_PER_LANGUAGE
     for category in CATEGORIES:
         assert sum(1 for case in cases if case.category == category) >= MIN_CASES_PER_CATEGORY
@@ -215,13 +218,13 @@ def test_release_rejects_fewer_than_the_minimum_cases():
 
 
 def test_release_rejects_a_thin_language():
-    cases = [case for case in _passing_dataset() if case.language != "ar"]
+    cases = [case for case in _passing_dataset() if case.language != "ko"]
     cases.extend(
         RoutingEvalCase(
-            case_id=f"ar-{index:03d}",
-            language="ar",
+            case_id=f"ko-{index:03d}",
+            language="ko",
             category="general_chat",
-            message=f"عينة {index}",
+            message=f"샘플 {index}",
             primary_agent_id="chat_agent",
             acceptable_agent_ids=("chat_agent",),
         )
@@ -230,15 +233,29 @@ def test_release_rejects_a_thin_language():
     decision = _check(cases=cases, report=_report(case_count=len(cases)))
 
     assert decision.passed is False
-    assert "language_coverage_below_minimum:ar" in decision.reason_codes
+    assert "language_coverage_below_minimum:ko" in decision.reason_codes
 
 
-def test_release_rejects_a_missing_language_outright():
-    cases = [case for case in _passing_dataset() if case.language != "vi"]
-    decision = _check(cases=cases, report=_report(case_count=len(cases)))
+def test_release_rejects_a_dataset_with_too_few_languages():
+    cases = [
+        case.model_copy(update={"language": "de"}) if case.language == "es" else case
+        for case in _passing_dataset()
+    ]
+    decision = _check(cases=cases)
 
     assert decision.passed is False
-    assert "language_coverage_below_minimum:vi" in decision.reason_codes
+    assert decision.reason_codes == ("language_count_below_minimum",)
+
+
+def test_release_rejects_a_dataset_without_code_switched_cases():
+    cases = [
+        case.model_copy(update={"language": "fr"}) if case.language == "mixed" else case
+        for case in _passing_dataset()
+    ]
+    accuracy = {**dict.fromkeys(LANGUAGES, 0.95), "fr": 0.95}
+    decision = _check(cases=cases, report=_report(accuracy_by_language=accuracy))
+
+    assert decision.reason_codes == ("language_coverage_below_minimum:mixed",)
 
 
 def test_release_rejects_a_category_the_dataset_omits_entirely():
@@ -313,50 +330,40 @@ def test_macro_f1_exactly_at_the_threshold_passes():
 
 
 def test_release_rejects_a_language_below_its_own_floor():
-    accuracy = dict.fromkeys(REQUIRED_LANGUAGES, 0.95)
-    accuracy["th"] = 0.84
+    accuracy = dict.fromkeys(LANGUAGES, 0.95)
+    accuracy["hi"] = 0.84
     decision = _check(report=_report(accuracy_by_language=accuracy))
 
     assert decision.passed is False
-    assert "language_accuracy_below_threshold:th" in decision.reason_codes
+    assert "language_accuracy_below_threshold:hi" in decision.reason_codes
 
 
-def test_release_rejects_a_language_that_trails_english_too_far():
+def test_release_rejects_a_language_that_trails_the_average_too_far():
     """A uniformly high bar still hides a language that is measurably worse."""
-    accuracy = dict.fromkeys(REQUIRED_LANGUAGES, 0.99)
-    accuracy["ar"] = 0.93
+    accuracy = dict.fromkeys(LANGUAGES, 0.99)
+    accuracy["ko"] = 0.93
     decision = _check(report=_report(accuracy_by_language=accuracy))
 
     assert decision.passed is False
-    assert "language_accuracy_gap_to_english:ar" in decision.reason_codes
-    assert "language_accuracy_below_threshold:ar" not in decision.reason_codes
+    assert "language_accuracy_gap_to_average:ko" in decision.reason_codes
+    assert "language_accuracy_below_threshold:ko" not in decision.reason_codes
 
 
-def test_a_language_above_english_is_not_a_gap_failure():
-    accuracy = dict.fromkeys(REQUIRED_LANGUAGES, 0.90)
-    accuracy["en"] = 0.90
-    accuracy["ja"] = 0.99
+def test_a_language_above_the_average_is_not_a_gap_failure():
+    accuracy = dict.fromkeys(LANGUAGES, 0.90)
+    accuracy["ko"] = 0.99
     decision = _check(report=_report(accuracy_by_language=accuracy))
 
     assert decision.passed is True, decision.reason_codes
 
 
 def test_release_rejects_a_report_missing_a_required_language_accuracy():
-    accuracy = dict.fromkeys(REQUIRED_LANGUAGES, 0.95)
+    accuracy = dict.fromkeys(LANGUAGES, 0.95)
     accuracy.pop("mixed")
     decision = _check(report=_report(accuracy_by_language=accuracy))
 
     assert decision.passed is False
     assert "language_accuracy_missing:mixed" in decision.reason_codes
-
-
-def test_release_rejects_missing_english_because_every_gap_is_measured_from_it():
-    accuracy = dict.fromkeys(REQUIRED_LANGUAGES, 0.95)
-    accuracy.pop("en")
-    decision = _check(report=_report(accuracy_by_language=accuracy))
-
-    assert decision.passed is False
-    assert "language_accuracy_missing:en" in decision.reason_codes
 
 
 def test_release_rejects_first_attempt_structured_success_below_threshold():
@@ -435,7 +442,10 @@ def test_the_shipped_dataset_parses_and_meets_composition():
     cases = load_dataset(GOLDEN)
 
     assert len(cases) >= MIN_TOTAL_CASES
-    for language in REQUIRED_LANGUAGES:
+    languages = {case.language for case in cases}
+    assert len(languages) >= MIN_LANGUAGES
+    assert MIXED_LANGUAGE in languages
+    for language in languages:
         count = sum(1 for case in cases if case.language == language)
         assert count >= MIN_CASES_PER_LANGUAGE, f"{language} has {count}"
     for category in REQUIRED_CATEGORIES:

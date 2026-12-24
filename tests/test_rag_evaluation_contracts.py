@@ -7,6 +7,8 @@ import importlib.util
 import json
 from pathlib import Path
 
+import pytest
+
 from app.evaluation.rag.contracts import RAGEvaluationReference
 from app.evaluation.rag.corpus import (
     EvaluationScope,
@@ -61,7 +63,6 @@ def test_golden_dataset_is_versioned_complete_and_uses_stable_ids():
     assert len({row["id"] for row in rows}) == len(rows)
     assert len({row["inputs"]["question"] for row in rows}) == len(rows)
     assert len({row["reference"]["answer"] for row in rows}) >= 200
-    assert {"en", "th", "vi"} <= {row["metadata"]["language"] for row in rows}
     assert all("point_id" not in json.dumps(row["reference"]) for row in rows)
 
 
@@ -100,3 +101,24 @@ def test_online_runner_seeds_a_scope_and_binds_target_calls_to_it():
         "user_id": "scoped-user",
         "conversation_id": "scoped-conversation",
     }
+
+
+def _relabelled(rows, languages):
+    return [
+        {**row, "metadata": {**row["metadata"], "language": languages[i % len(languages)]}}
+        for i, row in enumerate(rows)
+    ]
+
+
+def test_golden_dataset_accepts_any_mix_of_languages():
+    rows = load_golden_dataset("eval/rag/golden_v1.jsonl")
+
+    validate_golden_dataset(_relabelled(rows, ["es", "ko", "ar"]))
+
+
+@pytest.mark.parametrize("languages", [["en"], ["en", "ja"], ["en", "ja", ""]])
+def test_golden_dataset_rejects_too_few_or_missing_languages(languages):
+    rows = load_golden_dataset("eval/rag/golden_v1.jsonl")
+
+    with pytest.raises(ValueError, match="language"):
+        validate_golden_dataset(_relabelled(rows, languages))

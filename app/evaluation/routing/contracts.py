@@ -20,7 +20,7 @@ import json
 from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import (
     BaseModel,
@@ -32,8 +32,8 @@ from pydantic import (
 )
 
 __all__ = [
+    "MIXED_LANGUAGE",
     "REQUIRED_CATEGORIES",
-    "REQUIRED_LANGUAGES",
     "RoutingCategory",
     "RoutingDatasetReview",
     "RoutingEvalCase",
@@ -46,12 +46,14 @@ __all__ = [
     "load_review",
 ]
 
-RoutingLanguage = Literal["en", "th", "vi", "zh", "ja", "ar", "mixed"]
+#: Code-switched input. It is its own class rather than a variant of a language:
+#: this is where a router trained on monolingual prompts actually breaks.
+MIXED_LANGUAGE = "mixed"
 
-#: Every language the gate requires coverage for. `mixed` is its own class
-#: rather than a variant of the others: code-switched input is where a router
-#: trained on monolingual prompts actually breaks.
-REQUIRED_LANGUAGES: tuple[RoutingLanguage, ...] = ("en", "th", "vi", "zh", "ja", "ar", "mixed")
+#: Any language tag. The dataset decides which languages are measured.
+RoutingLanguage = Annotated[
+    str, Field(pattern=rf"^(?:{MIXED_LANGUAGE}|[a-z]{{2,3}}(?:-[A-Za-z0-9]{{2,8}})*)$")
+]
 
 RoutingCategory = Literal[
     "general_chat",
