@@ -52,7 +52,7 @@ dependencies = [
     "langgraph-checkpoint-postgres>=3.2.1,<4.0.0",
     # SmithDB-backed run queries and tracing.
     "langsmith>=0.16.4,<1.0.0",
-    "langchain-google-genai>=4.2.4,<5.0.0",
+    "langchain-google-genai>=4.3.1,<5.0.0",
     "langchain-openai>=1.2.2,<2.0.0",
     "langchain-mcp-adapters>=0.2.2,<1.0.0",
     # Imported directly by app/ai/mcp_servers/*, not only through the adapters.

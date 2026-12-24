@@ -31,6 +31,8 @@ from google.genai import types
 from langchain_core.messages import BaseMessage
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_google_genai.chat_models import _uses_fixed_sampling_and_disallows_prefill
+from pydantic import model_validator
 
 _THINKING_TEXT_KEYS = ("thinking", "text")
 
@@ -126,6 +128,12 @@ class GeminiChatModel(ChatGoogleGenerativeAI):
     """
 
     extra_high_thinking: bool = False
+
+    @model_validator(mode="after")
+    def respect_provider_sampling(self):
+        if _uses_fixed_sampling_and_disallows_prefill(self.model):
+            self.temperature = None
+        return self
 
     def _prepare_request(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         # ``_prepare_request`` is the only seam that carries this. A constructor

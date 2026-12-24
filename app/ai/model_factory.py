@@ -77,8 +77,6 @@ class ModelFactory:
                 model_kwargs["include_thoughts"] = True
 
         model_kwargs.update(kwargs)
-        if model.lower().removeprefix("models/") == "gemini-3.5-flash-lite":
-            model_kwargs.pop("temperature", None)
 
         logger.info(
             "Creating Gemini model %s with temperature=%s", model, model_kwargs.get("temperature")

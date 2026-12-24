@@ -234,6 +234,15 @@ def test_provider_default_none_keeps_reasoning_parameters_unset(captured_openai)
     assert "reasoning" not in captured_openai
 
 
+def test_gemini_fixed_sampling_applies_to_agent_defaults():
+    from app.ai.agent_config import create_langchain_model
+
+    model = create_langchain_model(
+        "rag", api_key_override="test", model_override="gemini-3.5-flash-lite"
+    )
+    assert model.temperature is None
+
+
 def test_gemini_flash_lite_uses_fixed_sampling():
     model = ModelFactory.create_model_from_runtime(
         _runtime(provider="gemini", model="gemini-3.5-flash-lite", reasoning_effort="low"),
