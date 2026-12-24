@@ -159,8 +159,8 @@ async def widget_create(
     non-object state, empty html, or a missing, non-numeric, or out-of-range
     height.
 
-    Example — "explain simple harmonic motion" (label in Vietnamese when asked in
-    Vietnamese): animate the oscillator position `x(t)`, draw a time graph of
+    Example — "explain simple harmonic motion" (label it in the user's
+    language): animate the oscillator position `x(t)`, draw a time graph of
     displacement, expose sliders for amplitude, angular frequency, and phase, add
     pause/reset controls, and show live values for time and displacement — all
     inside the single `html` document.

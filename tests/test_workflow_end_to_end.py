@@ -113,7 +113,7 @@ class ScriptedContextBuilder:
 
 
 class RoutedChatContextBuilder:
-    """A chat-eligible turn that still reaches the router: a web question.
+    """A chat-eligible turn that still reaches the router: a bare link.
 
     Chat may stand in for a failed router only on such a turn; every other
     ordinary conversation enters Chat without asking the router at all.
@@ -123,7 +123,7 @@ class RoutedChatContextBuilder:
         from app.ai.workflow.routing import RoutingContext
 
         return RoutingContext(
-            message="Search the web for the latest review",
+            message="https://example.test/review",
             inventory_version=request.inventory.version,
         )
 

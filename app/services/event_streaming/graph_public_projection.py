@@ -20,7 +20,6 @@ from typing import Any, Literal
 from langchain_core.messages import AIMessage
 
 from ...ai.utils import coerce_response_text, make_json_safe, normalize_tool_call
-from ...ai.web_research.policy import is_vietnamese_web_request
 from ...core.rich_response import RichMarkerStreamFilter
 from ..rag_grounding import CitationStreamFilter
 from .events import (
@@ -187,21 +186,11 @@ def _publish_answer_text(
         yield make_event("message_delta", sequence=0, data=data)
 
 
-def _web_progress_text(supplied: Any, user_text: str, tool_name: str) -> str:
+def _web_progress_text(supplied: Any, tool_name: str) -> str:
     if isinstance(supplied, str):
         sentence = " ".join(supplied.split())
         if 0 < len(sentence) <= 180 and not re.search(r"[<>{}\[\]`]|https?://", sentence):
             return sentence
-    if is_vietnamese_web_request(user_text):
-        if tool_name == "web_open":
-            return "Tôi sẽ đọc các nguồn để kiểm tra thông tin."
-        subject = re.fullmatch(
-            r"\s*(?:hãy\s+)?(?:tìm kiếm|tra cứu|tìm|kiểm tra)\s+([\w\s-]{1,65})[.!?]*\s*",
-            user_text,
-            re.IGNORECASE,
-        )
-        target = " ".join(subject[1].split()) if subject else "thông tin trên web"
-        return f"Tôi sẽ tìm {target} và đối chiếu thông tin từ các nguồn."
     if tool_name == "web_open":
         return "I’ll read the relevant sources to verify the details."
     return "I’ll search the web and compare what the sources say."
@@ -434,7 +423,7 @@ class GraphPublicStreamProjector:
                     data={
                         "operation": "replace",
                         "phase": "progress",
-                        "text": _web_progress_text(progress, ctx.user_text, tool_name),
+                        "text": _web_progress_text(progress, tool_name),
                     },
                 )
         yield self._tool_start_event(tool_call_id=tool_call_id, tool_name=tool_name, args=args)

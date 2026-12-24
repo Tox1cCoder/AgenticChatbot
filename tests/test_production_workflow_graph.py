@@ -282,7 +282,7 @@ async def test_reply_only_rejects_a_web_request_before_calling_any_model():
     runtime = _runtime(service)
 
     async def build_context(state, inventory):
-        return RoutingContext(message="Search the web for today's weather.")
+        return RoutingContext(message="https://example.test/weather")
 
     runtime.context.build_routing_context = build_context
     command = await make_route_node()(
@@ -314,9 +314,9 @@ def _state():
     return {"turn_identity": _turn_identity(), "messages": []}
 
 
-# A chat-eligible turn that still reaches the router: by default only a web
-# question does, because every other ordinary conversation enters Chat directly.
-ROUTED_CHAT_MESSAGE = "Search the web for the latest review"
+# A chat-eligible turn that still reaches the router: by default only a bare link
+# does, because every other ordinary conversation enters Chat directly.
+ROUTED_CHAT_MESSAGE = "https://example.test/review"
 
 
 async def _routable_chat_context(state, inventory, **overrides):
@@ -537,11 +537,36 @@ async def test_cancelling_the_turn_during_routing_stays_cancellation():
 
 @pytest.mark.parametrize(
     "message",
-    ["Search the web for the latest review", "Tìm trên web các đánh giá mới nhất"],
+    [
+        "Search the web for the latest review",
+        "Busca en la web las últimas reseñas",
+        "Tìm trên web các đánh giá mới nhất",
+        "ウェブで最新のレビューを検索して",
+    ],
 )
-async def test_degraded_routing_preserves_an_explicit_web_request(message):
+async def test_an_ordinary_web_question_enters_chat_the_same_way_in_every_language(message):
     async def _context_with_message(state, inventory):
         return await _routable_chat_context(state, inventory, message=message)
+
+    service = FakeRoutingService()
+    inventory = _inventory()
+    runtime = SimpleNamespace(
+        context=SimpleNamespace(
+            routing_service=service,
+            inventory=inventory,
+            build_routing_context=_context_with_message,
+        )
+    )
+
+    command = await make_route_node()(_state(), runtime)
+
+    service.route.assert_not_awaited()
+    assert command.update["routing_decision"].agent_id == "chat_agent"
+
+
+async def test_degraded_routing_preserves_a_link_request():
+    async def _context_with_message(state, inventory):
+        return await _routable_chat_context(state, inventory)
 
     inventory = _inventory()
     runtime = SimpleNamespace(

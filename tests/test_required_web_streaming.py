@@ -607,3 +607,18 @@ async def test_a_withheld_epoch_after_live_text_is_reconciled_not_appended():
     )
 
     assert _answer_text(public) == ["Partial so far."]
+
+
+@pytest.mark.parametrize("user_text", ["Tìm kiếm giá vàng", "今日の金価格は？", "precio del oro"])
+def test_fallback_progress_does_not_depend_on_the_language_of_the_question(user_text) -> None:
+    def progress(text: str) -> str:
+        events = _projector().map_event(
+            make_event(
+                "tool_call_available", sequence=1, tool_call_id="w1", tool_name="web_search",
+                data={"args": {"query": text}},
+            ),
+            StreamProjectionContext(user_text=text),
+        )
+        return next(e.data["text"] for e in events if e.type == "answer_preview")
+
+    assert progress(user_text) == progress("price of gold")

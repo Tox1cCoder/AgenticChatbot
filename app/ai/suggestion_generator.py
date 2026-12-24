@@ -26,7 +26,7 @@ Rules:
 - Generate 0-3 COMPLETE follow-up questions (never truncate or use "...")
 - Each question must be a full, grammatically correct sentence
 - Keep questions concise (maximum 30 words per question)
-- Match the language of the conversation (if user speaks Vietnamese, respond in Vietnamese)
+- Write the questions in the language the user is writing in, whatever it is
 - Only suggest if genuinely useful for continuing the conversation
 - Return EMPTY array [] if no good suggestions (e.g., for greetings, simple acknowledgments)
 - Questions should explore different aspects or go deeper into the topic
@@ -34,8 +34,7 @@ Rules:
 Return ONLY a JSON array of strings, nothing else. Examples:
 ["Tell me more about X", "How does this compare to Y?"]
 []
-["What are the benefits?", "Can you give an example?", "How do I get started?"]
-["Bạn có thể giải thích thêm không?", "Có ví dụ nào khác không?"]"""
+["What are the benefits?", "Can you give an example?", "How do I get started?"]"""
 
 
 class SuggestionGenerator:
