@@ -2,7 +2,7 @@
 
 Updated December 15, 2026 for exact-name selection.
 
-This document describes the compact `tool_search` output and the frontend changes needed to consume it. It supplements the [main AI SDK contract](../../plans/AI_SDK_FE_CONTRACT.md) and [answer-streaming contract](answer-streaming.md).
+This document describes the compact `tool_search` output and the frontend changes needed to consume it. It supplements the [main AI SDK contract](AI_SDK_FE_CONTRACT.md) and [answer-streaming contract](answer-streaming.md).
 
 ## 1. What changes for the frontend
 

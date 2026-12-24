@@ -275,8 +275,8 @@ git commit -m "fix: sanitize historical rich image provenance"
 ### Task 3: Update the frontend contract and verify the release
 
 **Files:**
-- Modify: `plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md:330-365`
-- Modify: `plans/AI_SDK_FE_CONTRACT.md:810-840` only if it still mentions the field
+- Modify: `docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md:330-365`
+- Modify: `docs/frontend/AI_SDK_FE_CONTRACT.md:810-840` only if it still mentions the field
 - Test: existing Python suites; human-facing prose receives no source-text test.
 
 **Interfaces:**
@@ -350,6 +350,6 @@ Expected: only the intended contract change is uncommitted and the pre-existing 
 - [ ] **Step 7: Commit the contract**
 
 ```powershell
-git add -- plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md plans/AI_SDK_FE_CONTRACT.md
+git add -- docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md docs/frontend/AI_SDK_FE_CONTRACT.md
 git commit -m "docs: remove original image URL from frontend contract"
 ```

@@ -2,7 +2,7 @@
 
 For compact `tool_search` outputs, optional fields, catalog-failure rendering, and
 saved-history compatibility, use
-[tool-search-contract.md](../docs/frontend/tool-search-contract.md).
+[tool-search-contract.md](tool-search-contract.md).
 
 For the focused Continue integration, use
 [CONTINUE_AI_SDK_FE_CONTRACT.md](CONTINUE_AI_SDK_FE_CONTRACT.md).
@@ -63,7 +63,7 @@ Content-Type: application/json
 | `content` | string | Fallback user text when `messages` is empty. |
 | `userId` | string | Client hint only. Ownership and user-aware features use the authenticated JWT identity, never this field. |
 | `inlineRichResponseV1` | boolean | Rich-response v1 capability flag. `inline_rich_response_v1` is an accepted equivalent. **Required for rich UI**: without it the response contains no `rich_items`, no markers, no widgets, no canvas. |
-| `streamWebAnswerV1` | boolean | Opt in to live web-answer `text-delta` chunks. The client must handle `data-answer-reconcile` and replacement `data-answer-preview` events. Default `false`. Send it on Chat, Resume, **and** Continue; see [answer streaming](../docs/frontend/answer-streaming.md). |
+| `streamWebAnswerV1` | boolean | Opt in to live web-answer `text-delta` chunks. The client must handle `data-answer-reconcile` and replacement `data-answer-preview` events. Default `false`. Send it on Chat, Resume, **and** Continue; see [answer streaming](answer-streaming.md). |
 | `deviceId` | string | Injected by the sidecar for local runtime tools. `device_id` is an accepted equivalent. |
 
 Unknown extra fields are accepted and ignored.
@@ -275,7 +275,7 @@ check. Do not persist them; the reconciliation event and message history carry
 the finalized text. Clear the local override on abort and when a history
 refresh supplies the persisted message. Clients that cannot replace a draft
 must leave `streamWebAnswerV1` unset. The full reducer contract and example
-streams are in [answer streaming](../docs/frontend/answer-streaming.md).
+streams are in [answer streaming](answer-streaming.md).
 
 Reasoning:
 

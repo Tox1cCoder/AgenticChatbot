@@ -109,7 +109,7 @@ across authenticated identities.
 
 The precise camelCase response, error, message-metadata, rendering, and refresh
 rules for an AI SDK frontend are in
-[`plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`](../../plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md).
+[`docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`](../frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md).
 That contract is additive: do not invent a streaming usage event or copy
 dashboard aggregates into message metadata.
 

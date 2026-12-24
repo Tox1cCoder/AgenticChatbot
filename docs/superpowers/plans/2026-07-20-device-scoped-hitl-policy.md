@@ -22,8 +22,8 @@
 - `app/services/message_service.py`: validate device before loading scoped policy.
 - `app/ai/hitl_config.py`: origin-aware client policy matching.
 - `demo.py`: send origin from MCP and skill controls.
-- `plans/SKILLS_MCP_HITL_FE_CONTRACT.md`: replace account-wide semantics with the deployed contract.
-- `plans/HITL_DEVICE_SCOPING_FE_CHANGELOG.md`: final FE handoff.
+- `docs/frontend/SKILLS_MCP_HITL_FE_CONTRACT.md`: replace account-wide semantics with the deployed contract.
+- `docs/frontend/HITL_DEVICE_SCOPING_FE_CHANGELOG.md`: final FE handoff.
 
 ### Task 1: Lock the persistence contract with failing tests
 
@@ -252,8 +252,8 @@ git commit -m "fix: enforce HITL policy for the active device only"
 **Files:**
 - Modify: `tests/test_hitl_demo_panel.py`
 - Modify: `demo.py`
-- Modify: `plans/SKILLS_MCP_HITL_FE_CONTRACT.md`
-- Modify: `plans/HITL_DEVICE_SCOPING_FE_CHANGELOG.md`
+- Modify: `docs/frontend/SKILLS_MCP_HITL_FE_CONTRACT.md`
+- Modify: `docs/frontend/HITL_DEVICE_SCOPING_FE_CHANGELOG.md`
 
 - [ ] **Step 1: Write static UI contract tests**
 
@@ -282,7 +282,7 @@ Run the Step 2 command. Expected: all pass.
 - [ ] **Step 6: Commit**
 
 ```powershell
-git add demo.py tests/test_hitl_demo_panel.py plans/SKILLS_MCP_HITL_FE_CONTRACT.md plans/HITL_DEVICE_SCOPING_FE_CHANGELOG.md
+git add demo.py tests/test_hitl_demo_panel.py docs/frontend/SKILLS_MCP_HITL_FE_CONTRACT.md docs/frontend/HITL_DEVICE_SCOPING_FE_CHANGELOG.md
 git commit -m "docs: publish device-scoped HITL frontend contract"
 ```
 

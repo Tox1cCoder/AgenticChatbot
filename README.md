@@ -108,7 +108,7 @@ flowchart LR
   stores the text, page references, and image captions. Qdrant returns matching
   chunk IDs so the agent can look up the source material in PostgreSQL.
 - **Device tools.** The sidecar publishes its tool and skill catalogs over an
-  authenticated device session. [Custom agents](plans/CUSTOM_AGENTS_FE_CONTRACT.md)
+  authenticated device session. [Custom agents](docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md)
   use the requesting device's capabilities. If a tool is missing, the agent can
   continue with the remaining tools.
 
@@ -116,6 +116,8 @@ flowchart LR
 Protocol (MCP) servers, and skills run as an unprivileged user inside the Linux
 container. The workspace is `$HOME/workspace` and installed skills live under
 `$HOME/profile/skills`. Use the native sidecar for access to host resources.
+
+See the [documentation index](docs/README.md) for contracts, runbooks and design history.
 
 ## Native development
 
@@ -190,7 +192,7 @@ remaining command in a separate terminal.
 On Windows, keep `--reload` in the development command so Uvicorn uses an
 event loop compatible with asynchronous Psycopg connections. The demo defaults
 to `CHATBOT_API_BASE_URL=http://127.0.0.1:8100`. For Windows Desktop Commander
-in workspace mode, follow the [sandbox setup instructions](plans/SANDBOX_FE_CONTRACT.md)
+in workspace mode, follow the [sandbox setup instructions](docs/frontend/SANDBOX_FE_CONTRACT.md)
 to configure the restricted account.
 
 ### Document parsing with MinerU
@@ -297,7 +299,7 @@ By default, cleanup retains 90 days of raw events and 730 days of minute rollups
 - **Operators** can monitor `/health/model-usage` and `/metrics/model-usage`.
 
 See the [operations runbook](docs/operations/model-usage-analytics.md) and
-[AI SDK usage contract](plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md).
+[AI SDK usage contract](docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md).
 
 <details>
 <summary>Model usage defaults and validation rules</summary>
@@ -341,7 +343,7 @@ When adjusting these values, observe the following constraints.
 ## API guide
 
 Use the [server OpenAPI documentation](http://127.0.0.1:8000/docs) for request
-and response schemas or import the [Postman collection](Chatbot%20API.postman_collection.json)
+and response schemas or import the [Postman collection](docs/api/chatbot-api.postman_collection.json)
 for HTTP examples. The [sidecar](http://127.0.0.1:8100/docs) has its own session
 and device endpoints. The paths below target the server unless marked otherwise.
 
@@ -382,11 +384,11 @@ stream reports `response_mode_conflict`, offer the user Automatic mode.
 | Continue a paused generation | `POST /ai/continue` or `POST /messages/continue` |
 | Submit an approval decision | `POST /ai/resume-interrupt` or `POST /messages/resume-interrupt` |
 | [Fork a conversation](docs/frontend/fork-conversation.md) | `POST /conversations/{conversation_id}/fork` |
-| [Create or list task plans](docs/api-task-plans.md) | `POST` or `GET` on `/conversations/{conversation_id}/task-plans` |
+| [Create or list task plans](docs/api/task-plans.md) | `POST` or `GET` on `/conversations/{conversation_id}/task-plans` |
 
 See the [AI SDK integration guide](docs/frontend/ai-sdk-chat-handoff-2026-12-09.md)
 for request flags and error handling, the [streaming guide](docs/frontend/answer-streaming.md)
-for event ordering, and the [continuation contract](plans/CONTINUE_AI_SDK_FE_CONTRACT.md)
+for event ordering, and the [continuation contract](docs/frontend/CONTINUE_AI_SDK_FE_CONTRACT.md)
 for retries and version checks.
 
 ### Upload and search documents
@@ -446,7 +448,7 @@ the decision automatically. Restore the form for `pending`, show a manual
 status check for `resolving`, and refresh history for `resolved`. A failed
 or expired interrupt requires a new message.
 
-See the [approval settings guide](plans/SKILLS_MCP_HITL_FE_CONTRACT.md)
+See the [approval settings guide](docs/frontend/SKILLS_MCP_HITL_FE_CONTRACT.md)
 for per-tool rules and the [tool execution policy](docs/operations/tool-execution-policy.md)
 for deadlines, retries, and cancellation.
 
@@ -463,7 +465,7 @@ Render widget HTML in a sandboxed iframe. Call
 `POST /widgets/{widget_id}/connection` to obtain a short-lived token and open
 the returned WebSocket URL. To resolve an action, call
 `POST /widgets/{widget_id}/actions/{action_key}` and send the returned
-`content` through the chat stream. See the [widget integration guide](plans/live-widgets-frontend-integration.md).
+`content` through the chat stream. See the [widget integration guide](docs/frontend/live-widgets-frontend-integration.md).
 
 ## Device tools and skills
 
@@ -481,7 +483,7 @@ and republishes its catalogs after reconnecting.
   and [MCP access controls](docs/mcp-api-security.md).
 - **Local access.** Keep `CLIENT_TRUST_CHECKS_ENABLED=true`. The demo reads
   the launch token from the sidecar profile. Native clients need to follow
-  the [sidecar trust and workspace rules](plans/SANDBOX_FE_CONTRACT.md).
+  the [sidecar trust and workspace rules](docs/frontend/SANDBOX_FE_CONTRACT.md).
 - **Skill storage.** Each skill has a `SKILL.md` file with YAML front matter.
   By default, native installations use a per-user directory in the profile.
   Setting `CLIENT_SKILLS_ROOT` changes where the sidecar scans, installs,
@@ -506,7 +508,7 @@ without running setup code.
    operation's `state` even on HTTP `200`. A `catalogSyncStatus` of `pending`
    means the local installation is waiting for the server catalog to update.
 
-The [installation contract](plans/SKILL_INSTALLATION_FE_CONTRACT.md) covers
+The [installation contract](docs/frontend/SKILL_INSTALLATION_FE_CONTRACT.md) covers
 multi-skill archives, cancellation, update conflicts, and catalog versions.
 
 ## Testing

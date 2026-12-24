@@ -38,7 +38,7 @@
 | `app/services/project_service.py` | `ProjectService` — CRUD, ownership, agent set, attach/detach |
 | `app/services/project_context_service.py` | `ProjectContextService` — resolves a conversation's system instruction |
 | `app/api/projects.py` | the project router |
-| `plans/PROJECTS_FE_CONTRACT.md` | frontend contract |
+| `docs/frontend/PROJECTS_FE_CONTRACT.md` | frontend contract |
 | `tests/test_project_instruction_composition.py` | composition unit tests |
 | `tests/test_project_model.py` | model and migration shape |
 | `tests/test_project_repository.py` | repository behavior |
@@ -2172,7 +2172,7 @@ git commit -m "feat: let conversations belong to a project"
 
 **Files:**
 - Create: `app/api/projects.py`
-- Create: `plans/PROJECTS_FE_CONTRACT.md`
+- Create: `docs/frontend/PROJECTS_FE_CONTRACT.md`
 - Modify: `app/core/container.py:154-168` (wiring modules) and the provider block near `custom_agent_service`
 - Modify: `app/api/__init__.py`
 - Modify: `app/main.py:398-403`
@@ -2542,8 +2542,8 @@ Expected: all passed. A broken provider graph shows up here, not in the route te
 
 - [ ] **Step 8: Write the frontend contract**
 
-Create `plans/PROJECTS_FE_CONTRACT.md` following the structure of
-`plans/CUSTOM_AGENTS_FE_CONTRACT.md`. It must cover:
+Create `docs/frontend/PROJECTS_FE_CONTRACT.md` following the structure of
+`docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md`. It must cover:
 
 - All nine endpoints with camelCase request and response bodies, taken from the
   passing tests above rather than written from memory.
@@ -2566,7 +2566,7 @@ Create `plans/PROJECTS_FE_CONTRACT.md` following the structure of
 
 ```bash
 .venv/Scripts/python.exe -m ruff check app/api/projects.py app/api/__init__.py app/core/container.py app/main.py tests/test_projects_api.py
-git add app/api/projects.py app/api/__init__.py app/core/container.py app/main.py plans/PROJECTS_FE_CONTRACT.md tests/test_projects_api.py
+git add app/api/projects.py app/api/__init__.py app/core/container.py app/main.py docs/frontend/PROJECTS_FE_CONTRACT.md tests/test_projects_api.py
 git commit -m "feat: expose the project API and wire the container"
 ```
 

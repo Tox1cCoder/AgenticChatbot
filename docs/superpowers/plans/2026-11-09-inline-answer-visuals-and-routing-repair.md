@@ -375,7 +375,7 @@ assert message == original
 
 ### Task 9: Frontend handoff, live acceptance, and cleanup
 
-**Modify:** `plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md`, `plans/AI_SDK_FE_CONTRACT.md`, `plans/CONTINUE_AI_SDK_FE_CONTRACT.md`, `docs/frontend/answer-streaming.md`; update the status/dependency notes in the earlier visual review.
+**Modify:** `docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md`, `docs/frontend/AI_SDK_FE_CONTRACT.md`, `docs/frontend/CONTINUE_AI_SDK_FE_CONTRACT.md`, `docs/frontend/answer-streaming.md`; update the status/dependency notes in the earlier visual review.
 
 **Deliver:** One fixture set under `tests/fixtures/rich_answer_visuals/` and component/capability examples in the existing rich-item contract. Avoid another overlapping contract document.
 

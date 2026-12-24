@@ -134,7 +134,7 @@ small catalogs inline when that is cheaper and more reliable.
    avoids adding SSRF and source-authentication policy to a local code installer.
 3. **The HTTP contract is frontend-independent.** Streamlit and AI SDK clients
    use the same `/api/skills/*` behavior described in
-   `plans/SKILL_INSTALLATION_FE_CONTRACT.md`.
+   `docs/frontend/SKILL_INSTALLATION_FE_CONTRACT.md`.
 
 ## Reference-library verification boundary
 

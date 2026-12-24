@@ -3,8 +3,8 @@
 > **SUPERSEDED (2026-06-22):** This historical plan describes the structured widget system
 > (`table`/`chart`/`dashboard`/`form`/`list`, `widget_quality.py`, `quality_guidance`) that has
 > been removed. Live widgets are now HTML-only — see
-> [`docs/superpowers/specs/2026-06-22-html-only-live-widgets-design.md`](../docs/superpowers/specs/2026-06-22-html-only-live-widgets-design.md)
-> and [`live-widgets-frontend-integration.md`](live-widgets-frontend-integration.md). Kept for history only.
+> [`docs/superpowers/specs/2026-06-22-html-only-live-widgets-design.md`](../../superpowers/specs/2026-06-22-html-only-live-widgets-design.md)
+> and [`live-widgets-frontend-integration.md`](../../frontend/live-widgets-frontend-integration.md). Kept for history only.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use `superpowers:subagent-driven-development` or `superpowers:executing-plans` to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -18,11 +18,11 @@
 
 ## Current Codebase Findings
 
-- Widget creation already exists in [app/ai/mcp_servers/widgets_server.py](../app/ai/mcp_servers/widgets_server.py). Agents create live widgets through `widget_create`, `widget_update`, `widget_get_state`, and related MCP tools.
-- Runtime state already exists in [app/services/widget_runtime.py](../app/services/widget_runtime.py). It stores widget state, accepts shallow `user_state_patch` updates, and hydrates widgets over `/widgets/{id}/connect`.
+- Widget creation already exists in [app/ai/mcp_servers/widgets_server.py](../../../app/ai/mcp_servers/widgets_server.py). Agents create live widgets through `widget_create`, `widget_update`, `widget_get_state`, and related MCP tools.
+- Runtime state already exists in [app/services/widget_runtime.py](../../../app/services/widget_runtime.py). It stores widget state, accepts shallow `user_state_patch` updates, and hydrates widgets over `/widgets/{id}/connect`.
 - Inline rich response placement already exists through `rich_items` and markers such as `<!--rich:widget:<id>-->`.
 - AI SDK clients already receive transient widget records via `data-rich-items` and final records via `messageMetadata.rich_items`.
-- Streamlit already renders widgets in [demo.py](../demo.py), including table search/sort, chart type toggles, series toggles, controls, forms, lists, dashboards, HTML iframes, and WebSocket patching.
+- Streamlit already renders widgets in [demo.py](../../../demo.py), including table search/sort, chart type toggles, series toggles, controls, forms, lists, dashboards, HTML iframes, and WebSocket patching.
 - The main gaps are generation quality, a stronger state contract, chart hover values, article-like presentation, action semantics, and documentation/tests that keep AI SDK renderers aligned with Streamlit.
 
 ## Product Direction
@@ -174,7 +174,7 @@ Hard failures should prevent `widget_create` from storing a widget. Soft issues 
   - Adds chart hover value tooltips.
   - Adds action buttons for `actions`.
   - Lets action buttons resolve a chat message and then stream the response through `/messages/stream`.
-- Update `plans/live-widgets-frontend-integration.md`
+- Update `docs/frontend/live-widgets-frontend-integration.md`
   - Documents the shared state contract for AI SDK clients.
 - Update `README.md`
   - Adds the meaningful-widget contract summary and test commands.
@@ -667,7 +667,7 @@ Expected: existing Streamlit widget behavior remains green and new presentation/
 ## Task 6: Document the AI SDK Renderer Contract ✅ DONE 2026-05-28
 
 **Files:**
-- Modify: `plans/live-widgets-frontend-integration.md`
+- Modify: `docs/frontend/live-widgets-frontend-integration.md`
 - Modify: `README.md`
 
 **Verification:** Manual review — both docs updated. Cross-references between README → frontend-integration plan are linked.

@@ -1406,7 +1406,7 @@ Expected result:
 
 - [x] **Step 3: Run adjacent existing suites**
 
-> **Result:** 99 passed, 2 failed. The 2 failures (`test_deferred_tool_snapshot_round_trip_restores_aliases_and_client_scope`, `test_execute_agent_tool_calls_persists_deferred_snapshot_to_state_context`) are documented baseline failures in `plans/rag_fix.md` lines 70-71 and are unrelated to this work.
+> **Result:** 99 passed, 2 failed. The 2 failures (`test_deferred_tool_snapshot_round_trip_restores_aliases_and_client_scope`, `test_execute_agent_tool_calls_persists_deferred_snapshot_to_state_context`) are documented baseline failures in `docs/archive/plans/rag_fix.md` lines 70-71 and are unrelated to this work.
 
 Run:
 
@@ -1417,7 +1417,7 @@ python -m pytest tests\test_graph_tool_budget.py tests\test_client_tool_scope.py
 Expected result:
 
 - No new failures from this plan.
-- If the two deferred client-tool snapshot failures remain, their failure messages must match the baseline already recorded in `plans/rag_fix.md`.
+- If the two deferred client-tool snapshot failures remain, their failure messages must match the baseline already recorded in `docs/archive/plans/rag_fix.md`.
 
 - [x] **Step 4: Compile changed Python files**
 

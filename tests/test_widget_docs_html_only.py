@@ -16,22 +16,22 @@ def _read(rel: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# plans/AI_SDK_FE_CONTRACT.md
+# docs/frontend/AI_SDK_FE_CONTRACT.md
 # ---------------------------------------------------------------------------
 def test_ai_sdk_contract_live_widget_examples_use_html():
-    doc = _read("plans/AI_SDK_FE_CONTRACT.md")
+    doc = _read("docs/frontend/AI_SDK_FE_CONTRACT.md")
     assert "widget_type" not in doc
 
 
 def test_ai_sdk_contract_documents_html_state_and_iframe():
-    doc = _read("plans/AI_SDK_FE_CONTRACT.md")
+    doc = _read("docs/frontend/AI_SDK_FE_CONTRACT.md")
     assert "sandboxed iframe" in doc
     assert "state.html" in doc
     assert '"height": 620' in doc
 
 
 def test_ai_sdk_contract_clarifies_image_and_canvas_channels():
-    doc = _read("plans/AI_SDK_FE_CONTRACT.md")
+    doc = _read("docs/frontend/AI_SDK_FE_CONTRACT.md")
     assert "exclusively as `file` parts" not in doc
     assert "Selected images are represented twice" not in doc
     assert "Rich-capable AI SDK and Streamlit clients render selected" in doc
@@ -42,22 +42,22 @@ def test_ai_sdk_contract_clarifies_image_and_canvas_channels():
 
 
 def test_ai_sdk_contract_documents_embedded_rich_markers():
-    doc = _read("plans/AI_SDK_FE_CONTRACT.md")
+    doc = _read("docs/frontend/AI_SDK_FE_CONTRACT.md")
     assert "standalone line or embedded in prose" in doc
     assert "Split content on rich markers outside code" in doc
 
 
 # ---------------------------------------------------------------------------
-# plans/live-widgets-frontend-integration.md
+# docs/frontend/live-widgets-frontend-integration.md
 # ---------------------------------------------------------------------------
 def test_frontend_integration_doc_is_html_only():
-    doc = _read("plans/live-widgets-frontend-integration.md")
+    doc = _read("docs/frontend/live-widgets-frontend-integration.md")
     assert "widget_type" not in doc
     assert "sandboxed iframe" in doc
 
 
 def test_frontend_integration_doc_drops_structured_view_state():
-    doc = _read("plans/live-widgets-frontend-integration.md")
+    doc = _read("docs/frontend/live-widgets-frontend-integration.md")
     assert "table_ui" not in doc
     assert "chart_ui" not in doc
 

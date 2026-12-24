@@ -15,7 +15,7 @@ inside Celery, or add client-side MCP/skill job execution.
 
 ## Relationship to Interactive Tool Policy
 
-This is the follow-up to `plans/tool-execution-policy.md`. The interactive policy
+This is the follow-up to `docs/archive/plans/tool-execution-policy.md`. The interactive policy
 remains responsible for the short enqueue/status/result/cancel tool calls. The
 background worker does not bypass that policy; it is a separate, durable
 execution environment with its own adapter-declared worker timeout, retry, and

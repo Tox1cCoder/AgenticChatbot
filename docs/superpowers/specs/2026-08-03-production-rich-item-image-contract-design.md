@@ -281,13 +281,13 @@ Streaming completion and history continue to use the same rich-response view.
 ### Frontend documentation
 
 Implementation will create one concise sendable contract at
-`plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md`. It will contain the capability request,
+`docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md`. It will contain the capability request,
 wire shapes, marker algorithm, protected fetch helper requirements, component
 lifecycle, error behavior, and acceptance checklist.
 
 `plans/AI_SDK_FE_CONTRACT_UPDATES.md` will become a short superseded notice that
 points to the new contract. Relevant contradictory image sections in
-`plans/AI_SDK_FE_CONTRACT.md` and `docs/frontend/rich-image-rendering.md` will
+`docs/frontend/AI_SDK_FE_CONTRACT.md` and `docs/frontend/rich-image-rendering.md` will
 also point to the new contract instead of preserving a second normative source.
 
 ## Testing strategy

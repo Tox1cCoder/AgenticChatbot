@@ -554,7 +554,7 @@ and polling state from the previous cache boundary.
 | `507` | `SKILL_STORAGE_INSUFFICIENT` | Free local disk space, then retry. |
 
 Setup/runtime codes already documented in
-[`docs/skill-runtime.md`](../docs/skill-runtime.md) remain valid.
+[`docs/skill-runtime.md`](../skill-runtime.md) remain valid.
 
 ## TypeScript-Oriented Flow
 

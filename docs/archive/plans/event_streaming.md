@@ -160,7 +160,7 @@ Progress and design decisions recorded during execution.
 
 ### Environment facts (discovered 2026-06-09)
 - Active interpreter for tests: `C:\Python314\python.exe` (Python 3.14, user site-packages at `%APPDATA%\Python\Python314\site-packages`). The `.venv`/`.conda` dirs in the repo are not what `python` resolves to in the working shell.
-- `environment.yml` is a **separate** Python 3.11 conda freeze (`prefix: C:\Users\Vina32\anaconda3\envs\agents`). Its langchain pins were older/inconsistent than the active interpreter — the audit's "inconsistent pins" finding is literally true.
+- `environment.yml` is a **separate** Python 3.11 conda freeze (`prefix: ~\anaconda3\envs\agents`). Its langchain pins were older/inconsistent than the active interpreter — the audit's "inconsistent pins" finding is literally true.
 - pytest config: `asyncio_mode = "auto"`, `pytest-asyncio 1.3.0`.
 
 ### Task 1 findings — official v3 streaming is experimental (KEY DECISION)
@@ -194,7 +194,7 @@ Canonical mapping used by the v3 normalizer: text-delta→`message_delta`, reaso
 > **Task status:** Task 1 ✅ · Task 2 ✅ · Task 3 ✅ · Task 4 ✅ · Task 5 ✅ · Task 6 ✅ · Task 7 ✅ · Task 8 ✅ · Task 9 ✅ · Task 10 ✅ — PLAN COMPLETE (2026-06-10).
 > **Follow-up status (Live Subagent Progress):** Task 11 ✅ · Task 12 ✅ · Task 13 ✅ · Task 14 ✅ · Task 15 ✅ — FOLLOW-UP PLAN COMPLETE (2026-06-11).
 > - Final verification (2026-06-11): acceptance focused suites (subagents + both adapter contracts + activity live + graph planning/streaming/handoff + message-service subagent + demo activity/rendering) **81 passed**; full suite **1072 passed** (same single exclusion as Task 10: `tests/client_backend/test_live_server_integration.py`, needs a live server on :8000).
-> - Task 15: the contract file lives at `plans/AI_SDK_FE_CONTRACT.md` (not repo root as the plan's path implied) and the "Subagent Progress" section already existed as the plan's companion edit. Verified field-by-field against the implemented `ai_sdk_v6.py::_subagent` (phases, camelCase keys, transient flag — all match); the only change needed was flipping the "Status: planned" callout to "Status: shipped" with the out-of-scope notes (no resume-path live progress; `delta` phase reserved).
+> - Task 15: the contract file lives at `docs/frontend/AI_SDK_FE_CONTRACT.md` (not repo root as the plan's path implied) and the "Subagent Progress" section already existed as the plan's companion edit. Verified field-by-field against the implemented `ai_sdk_v6.py::_subagent` (phases, camelCase keys, transient flag — all match); the only change needed was flipping the "Status: planned" callout to "Status: shipped" with the out-of-scope notes (no resume-path live progress; `delta` phase reserved).
 > - Task 14: `_merge_live_subagent_event` added to `subagent_activity.py` (per-worker upsert keyed by `subagent.id`; start seeds summary from `task`, tool appends artifacts, end copies summary/elapsed_ms/models/error); `build_live_subagent_activity_view` routes `{"type":"subagent"}` events to it. Both demo stream loops route `subagent` events through `_upsert_stream_subagent_activity` with a "Subagents: working..." status label. New `tests/test_subagent_activity_live.py` + demo activity suite = 12 passed; `demo.py` parses; ruff clean on touched files (demo.py's 215 pre-existing errors are unchanged by this diff — verified against stashed baseline). Deviation: the plan's snippets exceeded the 100-char line limit in four places; wrapped them (no behavior change).
 > - Task 13: `internal_sse.py::legacy_event_from_v3` projects `subagent_*` → `{"type":"subagent", "phase":…, "subagent":{…}}` using the shared `SUBAGENT_PHASE_BY_EVENT`; field passthrough matches the AI SDK adapter (snake_case on this protocol). Contract suite 9 passed; ruff clean. No deviations.
 > - Task 12: `SUBAGENT_PHASE_BY_EVENT` added to `events.py` (shared by both adapters); `ai_sdk_v6.py` projects `subagent_*` → transient `data-subagent` chunks via the new `_subagent` handler. Contract suite 5 passed; ruff clean. One cosmetic deviation: the dispatch branch sits after the `complete` branch rather than after `user_message_created` (branches are mutually exclusive on `etype`, so ordering is irrelevant); the fall-through comment no longer lists `subagent_*`.
@@ -2329,12 +2329,12 @@ git commit --allow-empty -m "test: verify event streaming refactor"
 
 ### Background facts (verified 2026-06-10)
 
-- `PlanningSubagentDispatcher.dispatch` runs workers concurrently via `asyncio.gather` ([planning_subagents.py:501](../app/ai/planning_subagents.py#L501)); each `run_one` emits `subagent_start` → per-artifact `subagent_tool_execution_end` → `subagent_end` into the sink.
-- `SubagentEventSink` is queue-backed; the live sink is resolved from a weakref registry via a state-carried token ([subagents.py](../app/services/event_streaming/subagents.py)). The streaming generator owns the only strong reference.
-- `execute_request_stream` creates+registers the sink and currently drains it between graph events ([graph.py:4624-4633](../app/ai/graph.py#L4624-L4633)). `resume_with_decisions_stream` uses no sink ([graph.py:4399-4404](../app/ai/graph.py#L4399-L4404)).
-- `_map_v3_stream_event` already maps canonical `subagent_*` events to legacy public dicts ([graph.py:4068-4084](../app/ai/graph.py#L4068-L4084)).
-- AI SDK adapter drops `subagent_*` ([ai_sdk_v6.py:241-242](../app/services/event_streaming/ai_sdk_v6.py#L241-L242)); internal SSE adapter drops them at `return None` ([internal_sse.py:106](../app/services/event_streaming/internal_sse.py#L106)).
-- The Streamlit demo's live view is currently driven by the `dispatch_subagents` **tool** start/end ([subagent_activity.py:305-371](../app/ui/subagent_activity.py#L305-L371)), so it jumps from "N pending" to "N done" with no per-worker progress. The demo already calls `_upsert_stream_subagent_activity(event)` for `node_complete` events ([demo.py:8017-8021](../demo.py#L8017-L8021), [demo.py:8650-8653](../demo.py#L8650-L8653)).
+- `PlanningSubagentDispatcher.dispatch` runs workers concurrently via `asyncio.gather` ([planning_subagents.py:501](../../../app/ai/planning_subagents.py#L501)); each `run_one` emits `subagent_start` → per-artifact `subagent_tool_execution_end` → `subagent_end` into the sink.
+- `SubagentEventSink` is queue-backed; the live sink is resolved from a weakref registry via a state-carried token ([subagents.py](../../../app/services/event_streaming/subagents.py)). The streaming generator owns the only strong reference.
+- `execute_request_stream` creates+registers the sink and currently drains it between graph events ([graph.py:4624-4633](../../../app/ai/graph.py#L4624-L4633)). `resume_with_decisions_stream` uses no sink ([graph.py:4399-4404](../../../app/ai/graph.py#L4399-L4404)).
+- `_map_v3_stream_event` already maps canonical `subagent_*` events to legacy public dicts ([graph.py:4068-4084](../../../app/ai/graph.py#L4068-L4084)).
+- AI SDK adapter drops `subagent_*` ([ai_sdk_v6.py:241-242](../../../app/services/event_streaming/ai_sdk_v6.py#L241-L242)); internal SSE adapter drops them at `return None` ([internal_sse.py:106](../../../app/services/event_streaming/internal_sse.py#L106)).
+- The Streamlit demo's live view is currently driven by the `dispatch_subagents` **tool** start/end ([subagent_activity.py:305-371](../../../app/ui/subagent_activity.py#L305-L371)), so it jumps from "N pending" to "N done" with no per-worker progress. The demo already calls `_upsert_stream_subagent_activity(event)` for `node_complete` events ([demo.py:8017-8021](../../../demo.py#L8017-L8021), [demo.py:8650-8653](../../../demo.py#L8650-L8653)).
 
 ### Scope decisions
 
@@ -2519,7 +2519,7 @@ from ..services.event_streaming.subagents import (
 )
 ```
 
-Replace the drain loop at [graph.py:4624-4633](../app/ai/graph.py#L4624-L4633):
+Replace the drain loop at [graph.py:4624-4633](../../../app/ai/graph.py#L4624-L4633):
 
 ```python
                 async for event in iter_v3_events_from_graph(
@@ -2929,7 +2929,7 @@ Expected: PASS.
 
 - [x] **Step 5: Route `subagent` events into both demo stream loops**
 
-In `demo.py`, add a branch immediately after the streaming-loop `node_complete` handler at [demo.py:8017-8021](../demo.py#L8017-L8021):
+In `demo.py`, add a branch immediately after the streaming-loop `node_complete` handler at [demo.py:8017-8021](../../../demo.py#L8017-L8021):
 
 ```python
             if event_type == "subagent":
@@ -2939,7 +2939,7 @@ In `demo.py`, add a branch immediately after the streaming-loop `node_complete` 
                 continue
 ```
 
-And after the resume-loop `node_complete` handler at [demo.py:8650-8653](../demo.py#L8650-L8653):
+And after the resume-loop `node_complete` handler at [demo.py:8650-8653](../../../demo.py#L8650-L8653):
 
 ```python
                         elif event_type == "subagent":

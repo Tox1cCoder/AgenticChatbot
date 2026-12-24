@@ -216,7 +216,7 @@ Test the immediate first child turn before the worker finishes as well as after 
 
 ### Task 5: Add the demo action and frontend handoff contract
 
-**Files:** modify `demo.py`; create `app/ui/conversation_fork.py`, `tests/test_demo_conversation_fork.py`, `docs/frontend/fork-conversation.md`; update `Chatbot API.postman_collection.json` and relevant README API documentation.
+**Files:** modify `demo.py`; create `app/ui/conversation_fork.py`, `tests/test_demo_conversation_fork.py`, `docs/frontend/fork-conversation.md`; update `docs/api/chatbot-api.postman_collection.json` and relevant README API documentation.
 
 - [ ] Put pure request/action-state helpers in the small UI module; avoid growing `demo.py` with repository or cloning logic.
 - [ ] Add “Fork conversation” beside a persisted assistant reply. Hide it for user rows and clear pending/interrupt placeholders; server validation remains authoritative for completed continued replies and stale state.
@@ -328,7 +328,7 @@ $forkReviewTests = @(
 .venv/Scripts/python.exe -m alembic heads
 ```
 
-Result: **305 passed, 25 skipped in 20.00s**, exit code 0. All 25 skips were database-backed conversation-search cases requiring `TEST_DATABASE_URL`. Migration head: **`9b132832d676`**. Only this plan was edited during the review; the pre-existing modification to `plans/SANDBOX_FE_CONTRACT.md` was left untouched.
+Result: **305 passed, 25 skipped in 20.00s**, exit code 0. All 25 skips were database-backed conversation-search cases requiring `TEST_DATABASE_URL`. Migration head: **`9b132832d676`**. Only this plan was edited during the review; the pre-existing modification to `docs/frontend/SANDBOX_FE_CONTRACT.md` was left untouched.
 
 ## 9. Implementation results (2026-10-09)
 

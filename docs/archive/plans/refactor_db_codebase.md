@@ -15,7 +15,7 @@
 - Full refactor permission is granted, including schema and API changes, when they are production-ready.
 - Database schema changes are allowed.
 - Legacy/redundant functions should be deleted, not wrapped indefinitely.
-- API changes must update `plans/AI_SDK_FE_CONTRACT.md`.
+- API changes must update `docs/frontend/AI_SDK_FE_CONTRACT.md`.
 - Because the authoritative database source was unclear, this plan uses all three available sources: SQLAlchemy models, Alembic history, and the reachable local PostgreSQL database.
 - No frontend contract change is planned in the recommended path. The AI SDK and Streamlit SSE wire formats should remain compatible.
 
@@ -136,7 +136,7 @@ Modify:
   - `app/models/tool_result_blob.py`
   - `app/models/user.py`
   - `app/models/user_memory.py`
-- `plans/AI_SDK_FE_CONTRACT.md` only if stream event names, endpoint paths, metadata shape, or terminal sequences change.
+- `docs/frontend/AI_SDK_FE_CONTRACT.md` only if stream event names, endpoint paths, metadata shape, or terminal sequences change.
 
 ## Task 1: Add Schema Drift Safety Tests
 
@@ -810,7 +810,7 @@ Run:
 .\.venv\Scripts\python.exe -m pytest tests/test_graph_streaming_tool_events.py tests/test_graph_handoff_streaming.py tests/test_internal_sse_stream_contract.py tests/test_ai_sdk_v6_stream_contract.py tests/test_graph_stream_projection.py -q
 ```
 
-Expected: PASS. Do not update `plans/AI_SDK_FE_CONTRACT.md` in this task because the public AI SDK stream must remain unchanged.
+Expected: PASS. Do not update `docs/frontend/AI_SDK_FE_CONTRACT.md` in this task because the public AI SDK stream must remain unchanged.
 
 ## Task 8: Extract Graph Topology And Node Domains
 
@@ -980,7 +980,7 @@ Expected: PASS.
 
 **Files:**
 
-- Modify: `plans/AI_SDK_FE_CONTRACT.md` only if behavior changes
+- Modify: `docs/frontend/AI_SDK_FE_CONTRACT.md` only if behavior changes
 - Modify: `README.md` for database/checkpoint ownership updates
 
 - [x] **Step 1: Confirm no AI SDK stream change**
@@ -993,9 +993,9 @@ Run:
 
 Expected: PASS.
 
-- [x] **Step 2: Update `plans/AI_SDK_FE_CONTRACT.md` only for contract changes**
+- [x] **Step 2: Update `docs/frontend/AI_SDK_FE_CONTRACT.md` only for contract changes**
 
-If implementation changes endpoint paths, event names, terminal stream order, metadata keys, resume behavior, or rich item delivery, update the matching sections in `plans/AI_SDK_FE_CONTRACT.md` in the same task as the code change.
+If implementation changes endpoint paths, event names, terminal stream order, metadata keys, resume behavior, or rich item delivery, update the matching sections in `docs/frontend/AI_SDK_FE_CONTRACT.md` in the same task as the code change.
 
 No update is required if all stream tests pass unchanged and the event catalog remains the same.
 
@@ -1100,7 +1100,7 @@ _Records deviations, judgment calls, and clarifications made during implementati
   - Verified: ruff clean; plan's repo suite 46/46; broad repository/service sweep 172 passed. The 1 failure (`test_live_server_integration.py::test_live_conversation_task_plan_and_alias_routes`) is a pre-existing **environmental** live-server test (`ConnectionRefusedError` to :8000, no server running) — not a Task 9 regression (pure Python strategy changes cannot raise a network error).
 - **Task 10** (controller-implemented):
   - Step 1: AI SDK contract suite (`test_ai_sdk_v6_stream_contract`, `test_ai_sdk_assistant_ui_compat`, `test_ai_sdk_context_window`, `test_rich_response_streaming`) 39/39 pass → the public AI SDK / SSE wire format is unchanged by Tasks 6-8.
-  - Step 2: `plans/AI_SDK_FE_CONTRACT.md` intentionally NOT updated — no endpoint/event-name/terminal-order/metadata/resume/rich-item change (per the plan's conditional).
+  - Step 2: `docs/frontend/AI_SDK_FE_CONTRACT.md` intentionally NOT updated — no endpoint/event-name/terminal-order/metadata/resume/rich-item change (per the plan's conditional).
   - Step 3: README `## Database Migrations` section updated with schema-ownership + cleanup notes (Alembic owns app tables; LangGraph owns checkpoint tables; migrations are the only schema-mutation path / no `create_all` at startup; `conversation_device_bindings` dropped for user-based ownership; retention via `CheckpointRetentionService` + Celery beat). Also replaced the stale "28 revisions tracked" count (actual revision files = 37) with a non-brittle "single head, currently v1w2x3y4z5a6".
 
 ### Final Verification Results (2026-07-08)

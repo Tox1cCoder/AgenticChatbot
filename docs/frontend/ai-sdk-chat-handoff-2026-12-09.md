@@ -130,4 +130,4 @@ Backend wire fixtures passed with the `ai@6.0.0` parser for direct and sidecar r
 4. Stop or interrupt a turn during research. Confirm that the temporary line disappears when the stream settles and that resuming uses the original turn.
 5. Select a model with a documented level such as Gemini 4 Neon. Confirm that `xhigh` is selectable, saves through `PATCH /model-config`, and can be cleared with `null`.
 
-Further details are in the [answer streaming contract](answer-streaming.md), [AI SDK event catalog](../../plans/AI_SDK_FE_CONTRACT.md), and [reasoning settings contract](../../plans/REASONING_LEVEL_FE_CONTRACT.md).
+Further details are in the [answer streaming contract](answer-streaming.md), [AI SDK event catalog](AI_SDK_FE_CONTRACT.md), and [reasoning settings contract](REASONING_LEVEL_FE_CONTRACT.md).

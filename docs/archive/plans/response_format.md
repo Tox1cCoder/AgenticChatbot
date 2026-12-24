@@ -444,7 +444,7 @@ Rules:
 - `client_backend/api/messages.py` - no transformation expected; add/adjust tests only if the proxy needs an explicit pass-through assertion.
 - `demo.py` - ordered body rendering in history and live streams, inline widget policy, escaped citation rendering, reviewed canvas boundary, non-image append fallback, and removal of the appended image gallery for v1 messages.
 - `README.md` - document marker syntax, registry/event contract, image visibility, and client rendering responsibilities.
-- `plans/mcp-ui-frontend-intergration.md` and `plans/live-widgets-frontend-integration.md` - append migration notes pointing frontend consumers to `rich_items` as the placement contract while retaining old metadata fallback.
+- `docs/archive/plans/mcp-ui-frontend-intergration.md` and `docs/frontend/live-widgets-frontend-integration.md` - append migration notes pointing frontend consumers to `rich_items` as the placement contract while retaining old metadata fallback.
 
 ### Existing tests to extend
 
@@ -1421,8 +1421,8 @@ git commit -m "feat: progressively render inline rich response blocks"
 **Implementation notes:**
 
 - `README.md`: added a top-level "Inline Rich Response (v1)" section between "Streaming, SSE & WebSocket Endpoints" and "OpenAPI & Postman". Documents marker syntax, stable ID conventions, per-message metadata shape, display policies, capability negotiation flag (`inline_rich_response_v1` snake/camel), transient `data-rich-items` events, client renderer algorithm, and migration rules. Also updated the streaming table to mention `rich_items` (canonical SSE) and `data-rich-items` (AI SDK).
-- `plans/mcp-ui-frontend-intergration.md`: appended a "Migration note (2026-05-25): inline rich response v1" section explaining that MCP `tool_render` payloads now ride inside `rich_items[].payload.render` for capable clients with id `tool:<tool_call_id>`.
-- `plans/live-widgets-frontend-integration.md`: appended the same migration note specialized for live widgets — id `widget:<widget_id>`, inline-or-append policy, repeat-marker rule (mount once, others render an open/focus control).
+- `docs/archive/plans/mcp-ui-frontend-intergration.md`: appended a "Migration note (2026-05-25): inline rich response v1" section explaining that MCP `tool_render` payloads now ride inside `rich_items[].payload.render` for capable clients with id `tool:<tool_call_id>`.
+- `docs/frontend/live-widgets-frontend-integration.md`: appended the same migration note specialized for live widgets — id `widget:<widget_id>`, inline-or-append policy, repeat-marker rule (mount once, others render an open/focus control).
 - Tests: regression on `tests/test_ai_sdk_context_window.py` and `tests/client_backend/test_sse_keepalive.py` → 9 passed.
 
 **Design decisions:**
@@ -1470,7 +1470,7 @@ Expected: all tests pass. → 9 passed.
 - [ ] **Step 5: Commit** (skipped per user policy)
 
 ```bash
-git add README.md plans/mcp-ui-frontend-intergration.md plans/live-widgets-frontend-integration.md tests/test_ai_sdk_context_window.py tests/client_backend/test_sse_keepalive.py
+git add README.md docs/archive/plans/mcp-ui-frontend-intergration.md docs/frontend/live-widgets-frontend-integration.md tests/test_ai_sdk_context_window.py tests/client_backend/test_sse_keepalive.py
 git commit -m "docs: publish inline rich response rendering contract"
 ```
 
@@ -1515,8 +1515,8 @@ Modified:
 - `app/services/stream_events.py`
 - `demo.py`
 - `README.md`
-- `plans/mcp-ui-frontend-intergration.md`
-- `plans/live-widgets-frontend-integration.md`
+- `docs/archive/plans/mcp-ui-frontend-intergration.md`
+- `docs/frontend/live-widgets-frontend-integration.md`
 
 **Cross-task deferred work (consolidated from per-task "Known gaps"):**
 

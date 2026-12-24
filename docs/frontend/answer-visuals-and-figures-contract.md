@@ -6,7 +6,7 @@ these features: a client receives them only after it advertises the flags below,
 so keep the flags off until the frontend passes section 8.
 
 This document adds two item families to the existing rich-item contract
-(`plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md`). Everything in that contract still
+(`docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md`). Everything in that contract still
 applies: `<!--rich:<id>-->` markers in the assistant text, the `rich_items`
 registry in message metadata, protected image loading, and terminal
 reconciliation.

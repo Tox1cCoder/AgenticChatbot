@@ -409,7 +409,7 @@ The inline rich response v1 contract (`response_format.md`) extends widget deliv
   4. For repeated markers of the same widget id, mount the live WebSocket connection at most once; later occurrences should render a focus/open control rather than a second live mount.
 - Non-opt-in clients receive only the existing `live_widgets[]` shape — no marker text — so no migration is forced on legacy implementations.
 
-See [`README.md`](../README.md) → "Inline Rich Response (v1)" for the full contract.
+See [`README.md`](../../README.md) → "Inline Rich Response (v1)" for the full contract.
 
 ## 10. HTML widget state contract (2026-06-22)
 

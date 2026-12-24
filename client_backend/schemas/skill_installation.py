@@ -4,7 +4,7 @@ These models are the single boundary between two naming conventions that both
 have to hold: the service layer speaks snake_case Python dicts
 (``SkillBundleInstaller.preview()`` and ``.install()`` predate this feature and
 are consumed by path-based callers), while the browser contract in
-``plans/SKILL_INSTALLATION_FE_CONTRACT.md`` is camelCase.
+``docs/frontend/SKILL_INSTALLATION_FE_CONTRACT.md`` is camelCase.
 
 Crossing that boundary needs typed fields, not a passthrough ``dict``. A
 Pydantic ``alias_generator`` renames declared model fields; it does not touch the

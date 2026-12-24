@@ -21,7 +21,7 @@
 - Provide totals, input/output split, hourly/daily trends, request count, success/error/cancelled rate, estimate coverage, and provider/model/operation/agent/conversation breakdowns.
 - Add both a dedicated Streamlit **Usage** tab and a compact conversation-usage panel.
 - Keep one context gauge. For shared-context models use `total_tokens / context_window_tokens`; for models with separate input/output limits use `max(input_tokens / max_input_tokens, output_tokens / max_output_tokens)`. Show the split, both applicable ratios, limit type, and usage source in its tooltip.
-- Preserve existing AI SDK chat endpoints and stream framing. Add authenticated analytics endpoints and document them in `plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`.
+- Preserve existing AI SDK chat endpoints and stream framing. Add authenticated analytics endpoints and document them in `docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`.
 
 ## 2. Current-Code Findings and Root Causes
 
@@ -175,7 +175,7 @@ New focused units:
 - `app/api/model_usage.py` — authenticated user routes.
 - `app/observability/model_usage.py` — bounded-cardinality operational metrics.
 - `app/workers/model_usage.py` — failed-write retry, reconciliation, and retention tasks.
-- `plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md` — concise frontend handoff.
+- `docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md` — concise frontend handoff.
 
 Existing files are modified only where they own call execution, identity propagation, router wiring, metadata, proxying, or UI.
 
@@ -1082,7 +1082,7 @@ git commit -m "feat: proxy usage analytics through sidecar"
 **Files:**
 - Modify: `app/api/ai_sdk.py`
 - Modify: `app/services/event_streaming/ai_sdk_projection.py`
-- Create: `plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`
+- Create: `docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`
 - Test: `tests/test_model_usage_ai_sdk_contract.py`
 - Test: `tests/test_ai_sdk_v6_stream_contract.py`
 
@@ -1114,7 +1114,7 @@ Expected: all tests pass.
 - [x] **Step 5: Commit**
 
 ```bash
-git add app/api/ai_sdk.py app/services/event_streaming/ai_sdk_projection.py plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md tests/test_model_usage_ai_sdk_contract.py tests/test_ai_sdk_v6_stream_contract.py
+git add app/api/ai_sdk.py app/services/event_streaming/ai_sdk_projection.py docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md tests/test_model_usage_ai_sdk_contract.py tests/test_ai_sdk_v6_stream_contract.py
 git commit -m "docs: define frontend usage analytics contract"
 ```
 
@@ -1235,7 +1235,7 @@ git commit -m "feat: operate model usage retention"
 **Files:**
 - Modify: `README.md`
 - Create: `docs/operations/model-usage-analytics.md`
-- Modify: `Chatbot API.postman_collection.json`
+- Modify: `docs/api/chatbot-api.postman_collection.json`
 - Test: `tests/test_model_usage_docs.py`
 
 - [x] **Step 1: Write a failing documentation contract test**
@@ -1328,7 +1328,7 @@ git commit -m "docs: operate per-user model usage analytics"
 - `/usage/*` endpoints never accept arbitrary user identity and pass cross-user isolation tests.
 - Existing `/api/chat/{conversationId}` and `/ai/chat/{conversationId}` clients continue to work unchanged.
 - Streamlit renders the account dashboard, compact conversation panel, corrected gauge, and graceful empty/error states.
-- `plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md` is sufficient for the frontend team to implement the same UI without reading backend code.
+- `docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md` is sufficient for the frontend team to implement the same UI without reading backend code.
 - Full pytest, Ruff, and migration smoke checks pass.
 
 ## 8. Rollout and Rollback

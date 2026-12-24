@@ -550,8 +550,8 @@ git commit -m "fix: own usage context at stream source boundary"
 **Files:**
 - Modify: `app/ai/prompts.py`
 - Modify: `README.md`
-- Modify: `plans/live-widgets-frontend-integration.md`
-- Modify: `plans/AI_SDK_FE_CONTRACT.md`
+- Modify: `docs/frontend/live-widgets-frontend-integration.md`
+- Modify: `docs/frontend/AI_SDK_FE_CONTRACT.md`
 - Modify: `tests/test_widget_docs_html_only.py`
 - Modify: `tests/test_rich_response_prompt_inventory.py`
 - Modify: other tests returned by `rg -l "widget_type" tests`
@@ -597,8 +597,8 @@ unrelated static widget format.
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add app/ai/prompts.py README.md plans/live-widgets-frontend-integration.md `
-  plans/AI_SDK_FE_CONTRACT.md tests/test_widget_docs_html_only.py `
+git add app/ai/prompts.py README.md docs/frontend/live-widgets-frontend-integration.md `
+  docs/frontend/AI_SDK_FE_CONTRACT.md tests/test_widget_docs_html_only.py `
   tests/test_rich_response_prompt_inventory.py
 git commit -m "docs: publish typeless interaction contract"
 ```

@@ -13,8 +13,8 @@
 ## Spec Kit Inputs
 
 - Design specification: `docs/superpowers/specs/2026-07-23-custom-agent-device-capability-resolution-design.md`
-- Existing frontend contract: `plans/CUSTOM_AGENTS_FE_CONTRACT.md`
-- Existing device/HITL contract: `plans/SKILLS_MCP_HITL_FE_CONTRACT.md`
+- Existing frontend contract: `docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md`
+- Existing device/HITL contract: `docs/frontend/SKILLS_MCP_HITL_FE_CONTRACT.md`
 - Existing reconnect behavior: `tests/test_custom_agent_client_tool_resync.py`
 - Existing device isolation: `tests/test_multi_sidecar_hardening.py`, `tests/test_client_tool_isolation.py`, `tests/test_hitl_settings_device_isolation.py`
 
@@ -193,7 +193,7 @@ Example degraded response:
 - `tests/test_hitl_settings_device_isolation.py`: same-server-name device policy isolation.
 - `tests/test_hitl_turn_policy_injection.py`, `tests/test_hitl_gate_policy.py`: adjacent verification that the selected device policy reaches the execution gate.
 - `tests/test_skill_device_isolation.py`: same-user client skill isolation.
-- `plans/CUSTOM_AGENTS_FE_CONTRACT.md`: frontend state, cache, matching, and warnings.
+- `docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md`: frontend state, cache, matching, and warnings.
 - `README.md`: concise account-wide intent/device-local execution behavior.
 
 ## Dependency Graph
@@ -1791,7 +1791,7 @@ git commit -m "feat: rebind portable custom agent capabilities"
 - Verify: `client_backend/api/proxy.py`
 - Modify: `tests/test_demo_custom_agents.py`
 - Modify: `demo.py:1211-1248,1310-1444,1736-1965`
-- Modify: `plans/CUSTOM_AGENTS_FE_CONTRACT.md`
+- Modify: `docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md`
 - Modify: `README.md`
 
 - [x] **Step 1: Lock sidecar stamping for every contextual read**
@@ -2008,7 +2008,7 @@ status, payload = _custom_agent_request(
 
 - [x] **Step 6: Update the frontend contract**
 
-Document these exact rules in `plans/CUSTOM_AGENTS_FE_CONTRACT.md`:
+Document these exact rules in `docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md`:
 
 ```text
 - Cache options by returned deviceSnapshot, not user ID alone.
@@ -2035,7 +2035,7 @@ Expected: tests pass and both modules compile.
 - [x] **Step 8: Commit**
 
 ```powershell
-git add demo.py tests/test_demo_custom_agents.py tests/client_backend/test_custom_agents_proxy.py plans/CUSTOM_AGENTS_FE_CONTRACT.md README.md
+git add demo.py tests/test_demo_custom_agents.py tests/client_backend/test_custom_agents_proxy.py docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md README.md
 git commit -m "feat: show degraded custom agent capabilities"
 ```
 
@@ -2188,7 +2188,7 @@ git commit -m "test: lock skill and HITL device isolation"
 
 **Files:**
 - Verify all files listed in the Source Map
-- Update only if verification reveals stale wording: `plans/CUSTOM_AGENTS_FE_CONTRACT.md`, `README.md`
+- Update only if verification reveals stale wording: `docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md`, `README.md`
 
 - [x] **Step 1: Run the complete feature matrix**
 
@@ -2219,7 +2219,7 @@ Expected: every command exits 0.
 - [x] **Step 4: Perform a contract consistency scan**
 
 ```powershell
-rg -n "deviceSnapshot|availability|degraded|device_unavailable|server_name, qualified_tool_id|serverName, qualifiedToolId|custom_agent_warnings" app client_backend demo.py plans/CUSTOM_AGENTS_FE_CONTRACT.md README.md tests
+rg -n "deviceSnapshot|availability|degraded|device_unavailable|server_name, qualified_tool_id|serverName, qualifiedToolId|custom_agent_warnings" app client_backend demo.py docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md README.md tests
 ```
 
 Confirm all of the following from the output:
@@ -2236,7 +2236,7 @@ Confirm all of the following from the output:
 If documentation changed during verification:
 
 ```powershell
-git add plans/CUSTOM_AGENTS_FE_CONTRACT.md README.md
+git add docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md README.md
 git commit -m "docs: finalize custom agent device capability contract"
 ```
 

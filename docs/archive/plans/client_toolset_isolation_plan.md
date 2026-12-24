@@ -4,7 +4,7 @@
 
 **Goal:** Skills become client-owned only (server-skills runtime hard-removed), the server MCP config shrinks to the global-default allowlist (time, tavily, widgets), and `demo.py` becomes a UI for the local sidecar with full dev feature parity.
 
-**Spec:** `plans/client_toolset_isolation.md` (approved 2026-06-11). Predecessor: `plans/client_invocation.md` (v1).
+**Spec:** `docs/archive/plans/client_toolset_isolation.md` (approved 2026-06-11). Predecessor: `docs/archive/plans/client_invocation.md` (v1).
 
 **Architecture:** Three independent workstreams. (A) Delete the server-skills exposure path (`skill_resolver._list_server_skills` → `skills_tool` server branch → `skills_registry`) so `list_resolved_skills` only ever reads the originating device's synced skill catalog. (B) Trim `app/ai/mcp_config.json` to global defaults and lock the policy with a test. (C) Point `demo.py` at the sidecar (`client_backend`, port 8100), authenticating with the sidecar's local session token; the proxy stamps device identity (v1 Layer 1), so the demo never handles tools/devices itself.
 
@@ -530,26 +530,26 @@ git commit -m "feat: demo.py authenticates and chats through the local sidecar (
 
 **Files:**
 - Modify: `README.md` (Skills row ~line 55, Skills section ~lines 673-676, dev-run docs)
-- Modify: `plans/client_toolset_isolation.md` (NFR-2 snapshot wording)
+- Modify: `docs/archive/plans/client_toolset_isolation.md` (NFR-2 snapshot wording)
 
 - [ ] **Step 1: README — Skills table row (~line 55)**
 
 Replace the row's text with:
 
-> **Skills** | Markdown-defined skills with YAML frontmatter, owned by each client device. The sidecar scans `CLIENT_SKILLS_ROOTS`, syncs a per-device catalog to the server, and serves skill content over the runtime bridge ([`client_backend/services/local_skills_registry.py`](../client_backend/services/local_skills_registry.py)). The server has no skills of its own.
+> **Skills** | Markdown-defined skills with YAML frontmatter, owned by each client device. The sidecar scans `CLIENT_SKILLS_ROOTS`, syncs a per-device catalog to the server, and serves skill content over the runtime bridge ([`client_backend/services/local_skills_registry.py`](../../../client_backend/services/local_skills_registry.py)). The server has no skills of its own.
 
 - [ ] **Step 2: README — Skills architecture section (~lines 673-676)**
 
 Replace the Server/Client bullet list with:
 
-> - **Client (only source of skills)** — [`LocalSkillsRegistry`](../client_backend/services/local_skills_registry.py), scanning `CLIENT_SKILLS_ROOTS`; synced per-device to the server and resolved at chat time by [`skill_resolver.py`](../app/ai/skill_resolver.py) strictly for the originating device.
+> - **Client (only source of skills)** — [`LocalSkillsRegistry`](../../../client_backend/services/local_skills_registry.py), scanning `CLIENT_SKILLS_ROOTS`; synced per-device to the server and resolved at chat time by [`skill_resolver.py`](../../../app/ai/skill_resolver.py) strictly for the originating device.
 > - To serve this repo's `skills/` folder during development, add its absolute path to the local sidecar's `CLIENT_SKILLS_ROOTS`.
 
 - [ ] **Step 3: README — add the global-tools contract + dev run setup**
 
 In the MCP section, add:
 
-> **Global default tools.** Enabled servers in [`app/ai/mcp_config.json`](../app/ai/mcp_config.json) are by definition global-default tools, visible to every client (currently `time`, `tavily`, `widgets` — enforced by `tests/test_mcp_global_allowlist.py`). Anything machine-specific (e.g. desktop-commander, excel) belongs in a sidecar's local MCP config (`<profile>/mcp/mcp_config.json`, same `mcpServers` JSON shape), where it becomes a device-scoped `client__` tool.
+> **Global default tools.** Enabled servers in [`app/ai/mcp_config.json`](../../../app/ai/mcp_config.json) are by definition global-default tools, visible to every client (currently `time`, `tavily`, `widgets` — enforced by `tests/test_mcp_global_allowlist.py`). Anything machine-specific (e.g. desktop-commander, excel) belongs in a sidecar's local MCP config (`<profile>/mcp/mcp_config.json`, same `mcpServers` JSON shape), where it becomes a device-scoped `client__` tool.
 
 In the development/run docs (where the demo is described), document the three-process dev setup:
 
@@ -557,7 +557,7 @@ In the development/run docs (where the demo is described), document the three-pr
 > 2. Sidecar: port 8100 with `CLIENT_SKILLS_ROOTS` pointing at `<repo>/skills` — reuse the start command already documented in the README's Client Runtime Bridge section (verify it there; do not invent a new one).
 > 3. Demo UI: `streamlit run demo.py` (talks to the sidecar via `CHATBOT_API_BASE_URL`, default `http://127.0.0.1:8100`).
 
-- [ ] **Step 4: Spec amendment (`plans/client_toolset_isolation.md`)**
+- [ ] **Step 4: Spec amendment (`docs/archive/plans/client_toolset_isolation.md`)**
 
 Implementation research corrected one spec assumption. In §2.1, replace:
 
@@ -574,7 +574,7 @@ In §3, replace the NFR-2 bullet ("restoring a checkpoint/snapshot containing se
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add README.md plans/client_toolset_isolation.md
+git add README.md docs/archive/plans/client_toolset_isolation.md
 git commit -m "docs: client-owned skills, global-tool contract, sidecar dev setup"
 ```
 

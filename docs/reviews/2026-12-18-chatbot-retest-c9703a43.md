@@ -79,4 +79,4 @@ These cases used test doubles. They identify risks without demonstrating an actu
 
 The live replay used Python 3.11.14. The suite excluded opt-in live-provider tests and skipped some server, image, archive and platform checks. Streamlit controls, PDF parsing, other live providers and real attendance actions were outside the replay. Temporary services, uploads and the test database were cleaned up. Synthetic accounts, conversations and usage records remain in development.
 
-[Earlier comparison, original console excerpts and full prompt log](./chatbot-simulation-2026-12-18.md)
+[Earlier comparison, original console excerpts and full prompt log](2026-12-18-chatbot-simulation.md)

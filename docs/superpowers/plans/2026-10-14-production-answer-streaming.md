@@ -97,13 +97,13 @@ Custom error metadata and any required draft cleanup precede `error`, because so
 | `client_backend/api/messages.py`, `client_backend/services/server_api.py` | Proxy frame parity, upstream EOF classification, cancellation and backpressure |
 | `app/core/config.py`, `client_backend/core/config.py` | Explicit maximum event size for each public streaming boundary |
 | New `tests/ai_sdk_wire/` | Locked real-SDK parser/consumer tests and generated SSE fixtures |
-| `plans/AI_SDK_FE_CONTRACT.md`, new `docs/frontend/answer-streaming.md`, `README.md` | Normative contract corrections, implementable FE handoff, short integration overview |
+| `docs/frontend/AI_SDK_FE_CONTRACT.md`, new `docs/frontend/answer-streaming.md`, `README.md` | Normative contract corrections, implementable FE handoff, short integration overview |
 | New `app/observability/streaming.py` | Bounded-cardinality stream metrics |
 | External frontend repository | Reconciliation, UX, Stop/recovery, browser tests; frontend developer owns implementation |
 
 ## Task 1: Make the AI SDK wire protocol valid
 
-**Files:** Modify `app/services/event_streaming/ai_sdk_v6.py`, `client_backend/api/messages.py`, `plans/AI_SDK_FE_CONTRACT.md`; extend `tests/test_ai_sdk_v6_stream_contract.py`, `tests/client_backend/test_sse_keepalive.py`; create `tests/ai_sdk_wire/package.json`, `package-lock.json`, `wire.test.mjs`, `tests/test_ai_sdk_wire_fixtures.py`.
+**Files:** Modify `app/services/event_streaming/ai_sdk_v6.py`, `client_backend/api/messages.py`, `docs/frontend/AI_SDK_FE_CONTRACT.md`; extend `tests/test_ai_sdk_v6_stream_contract.py`, `tests/client_backend/test_sse_keepalive.py`; create `tests/ai_sdk_wire/package.json`, `package-lock.json`, `wire.test.mjs`, `tests/test_ai_sdk_wire_fixtures.py`.
 
 **Interfaces:** Keep `AISDKV6StreamAdapter.iter_sse()` returning an async iterator of framed strings. Export test-generated complete SSE streams to a temporary fixture directory provided by `AI_SDK_FIXTURE_DIR`. Add only the two custom data event shapes defined above.
 
@@ -270,7 +270,7 @@ def test_continue_schema_accepts_web_stream_capability(key):
 
 ## Task 7: Deliver the frontend integration contract and UX
 
-**Backend files:** Update `plans/AI_SDK_FE_CONTRACT.md`, `README.md`; create `docs/frontend/answer-streaming.md`. **External owner:** frontend developer; their repository paths must be identified there, not guessed in this backend repository.
+**Backend files:** Update `docs/frontend/AI_SDK_FE_CONTRACT.md`, `README.md`; create `docs/frontend/answer-streaming.md`. **External owner:** frontend developer; their repository paths must be identified there, not guessed in this backend repository.
 
 **Interfaces:** Frontend sends `streamWebAnswerV1: true` on Chat, Resume, and Continue only after it supports the existing preview/reconcile contract plus `data-stream-error` and `data-tool-render`. Reuse existing Stop and generation status APIs; no new recovery endpoint is assumed.
 

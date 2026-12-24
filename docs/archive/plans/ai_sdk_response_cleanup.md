@@ -70,4 +70,4 @@ projection code into a production-ready layering. Persisted metadata (DB) and th
   `test_rich_response_streaming.py`, `client_backend/test_sse_keepalive.py`.
 - New assertions: legacy scrub on history + stream side-channel, no `pendingToolCalls`,
   projected user-message event, guaranteed text part.
-- `plans/AI_SDK_FE_CONTRACT.md` updated with a breaking-changes changelog.
+- `docs/frontend/AI_SDK_FE_CONTRACT.md` updated with a breaking-changes changelog.

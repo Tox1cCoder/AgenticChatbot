@@ -45,10 +45,10 @@ The examples supplied by the user mostly need compact static presentation: an or
 | Chart and table tool renders | `app/ai/tool_result_rendering.py:_infer_render_type`, `demo.py:_render_table_tool_result`, `demo.py:_render_chart_tool_result` | Charts and tables are not missing wholesale. The new family must earn its scope through stricter content semantics, evidence, fallback, and compact presentation. |
 | Ordered placement in Markdown | `app/ui/rich_response.py:330` | Existing `<!--rich:<id>-->` references provide the insertion points needed for article-like answers. |
 | Incremental rich events | `app/services/event_streaming/ai_sdk_v6.py:773` | Safe non-image items can already travel as `data-rich-items` upserts. |
-| Final registry reconciliation | `app/ui/rich_response.py:403`, `plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md` | Final metadata replaces transient state. Stream and history must converge. |
+| Final registry reconciliation | `app/ui/rich_response.py:403`, `docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md` | Final metadata replaces transient state. Stream and history must converge. |
 | Images presented to the answering model | `app/ai/web_research/model_context.py:25`, `app/ai/web_research/service.py:886` | A vision-capable answer model receives candidate labels and actual preview pixels. |
 | Source and image token resolution | `app/ai/web_research/grounding.py` | `[[source:S#]]` and `[[image:I#]]` resolve against the current turn rather than arbitrary model-generated URLs. |
-| Protected media delivery | `plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md:232` | The frontend contract already describes authenticated loading and media lifecycle. |
+| Protected media delivery | `docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md:232` | The frontend contract already describes authenticated loading and media lifecycle. |
 | HTML micro-apps and separate canvas | `app/ai/mcp_servers/widgets_server.py:111`, `app/ai/agents/canvas_agent.py` | Interactive and standalone artifacts have existing paths. |
 
 ## Findings
@@ -279,7 +279,7 @@ The following current behaviors matter to this symptom:
 
 **Modify:** `app/api/ai_sdk.py`, `app/schemas/message.py`, `app/schemas/workflow.py`, `app/schemas/generation.py`, `app/ai/schemas.py`, `app/ai/tool_context.py`, `app/services/ai_service.py`, `app/services/message_service.py`, `app/services/event_streaming/ai_sdk_projection.py`, and `app/services/event_streaming/ai_sdk_v6.py`.
 
-**Docs/tests:** `plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md`, `docs/frontend/answer-streaming.md`, `tests/test_ai_sdk_resume_continue_capabilities.py`, `tests/test_ai_sdk_assistant_ui_compat.py`, `tests/test_ai_sdk_v6_stream_contract.py`, `tests/test_rich_response_streaming.py`, and the existing `tests/ai_sdk_wire` fixtures.
+**Docs/tests:** `docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md`, `docs/frontend/answer-streaming.md`, `tests/test_ai_sdk_resume_continue_capabilities.py`, `tests/test_ai_sdk_assistant_ui_compat.py`, `tests/test_ai_sdk_v6_stream_contract.py`, `tests/test_rich_response_streaming.py`, and the existing `tests/ai_sdk_wire` fixtures.
 
 **Interface:** the existing message projector receives the effective base/static/figure capabilities and returns a projected copy. Streaming adapters consume the same projected descriptors/fallbacks, without mutating the canonical message.
 

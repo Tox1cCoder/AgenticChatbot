@@ -72,7 +72,7 @@ As a user of Planning mode, I want generated or modified task plans to be checke
 ## References Checked
 
 - LangChain DeepAgents rubric docs: `https://docs.langchain.com/oss/python/deepagents/rubric`
-- Existing implementation plan style: `plans/plan_2.md`, `plans/subagents.md`, `plans/tool_search_v2.md`
+- Existing implementation plan style: `docs/archive/plans/plan_2.md`, `docs/archive/plans/subagents.md`, `docs/archive/plans/tool_search_v2.md`
 - Current Planning mode docs: `README.md` Planning Mode & Task Plans section
 
 DeepAgents rubric behavior to mirror:

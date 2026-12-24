@@ -29,7 +29,8 @@ from app.services.model_usage_service import (
     USAGE_DASHBOARD_DEFAULT_DAYS,
 )
 
-CONTRACT_PATH = Path(__file__).resolve().parents[1] / "plans" / "TOKEN_USAGE_AI_SDK_FE_CONTRACT.md"
+ROOT = Path(__file__).resolve().parents[1]
+CONTRACT_PATH = ROOT / "docs" / "frontend" / "TOKEN_USAGE_AI_SDK_FE_CONTRACT.md"
 
 
 def _contract() -> str:

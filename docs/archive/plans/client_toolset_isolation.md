@@ -1,9 +1,9 @@
 # Per-Client Toolset Isolation v2 — Skills, Global Tools, Streamlit Client
 
 **Branch:** `Thai-Postgre-FastAPI`
-**Status:** Implemented 2026-06-11 (see plans/client_toolset_isolation_plan.md execution log); UI smoke walkthrough pending owner
+**Status:** Implemented 2026-06-11 (see docs/archive/plans/client_toolset_isolation_plan.md execution log); UI smoke walkthrough pending owner
 **Date:** 2026-06-11
-**Predecessor:** `plans/client_invocation.md` (v1 — device-scoped client *runtime tool* isolation, completed 2026-06-11)
+**Predecessor:** `docs/archive/plans/client_invocation.md` (v1 — device-scoped client *runtime tool* isolation, completed 2026-06-11)
 
 ---
 

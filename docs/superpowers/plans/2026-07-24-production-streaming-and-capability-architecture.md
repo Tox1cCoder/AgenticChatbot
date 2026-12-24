@@ -35,10 +35,10 @@ UI Message Stream, pytest, Ruff.
 - Existing Custom Agent capability design:
   `docs/superpowers/specs/2026-07-23-custom-agent-device-capability-resolution-design.md`
 - Existing frontend contracts:
-  `plans/AI_SDK_FE_CONTRACT.md`,
+  `docs/frontend/AI_SDK_FE_CONTRACT.md`,
   `plans/AI_SDK_FE_CONTRACT_UPDATES.md`,
-  `plans/SKILLS_MCP_HITL_FE_CONTRACT.md`,
-  `plans/CUSTOM_AGENTS_FE_CONTRACT.md`
+  `docs/frontend/SKILLS_MCP_HITL_FE_CONTRACT.md`,
+  `docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md`
 - Official protocol references:
   [AI SDK transient data parts](https://ai-sdk.dev/docs/ai-sdk-ui/streaming-data),
   [Claude Code MCP scopes](https://docs.anthropic.com/en/docs/claude-code/mcp)
@@ -532,10 +532,10 @@ returns `503 MCP_SERVER_UNAVAILABLE` with a sanitized diagnostic ID.
 - `client_backend/services/local_skills_registry.py`
 - `demo.py`
 - `README.md`
-- `plans/AI_SDK_FE_CONTRACT.md`
+- `docs/frontend/AI_SDK_FE_CONTRACT.md`
 - `plans/AI_SDK_FE_CONTRACT_UPDATES.md`
-- `plans/SKILLS_MCP_HITL_FE_CONTRACT.md`
-- `plans/CUSTOM_AGENTS_FE_CONTRACT.md`
+- `docs/frontend/SKILLS_MCP_HITL_FE_CONTRACT.md`
+- `docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md`
 
 ### Migrate/deprecate
 
@@ -724,7 +724,7 @@ sidecar media read, resume preview, and any query-loss path found.
 - Modify: `demo.py`
 - Modify: `tests/client_backend/test_image_stream_proxy.py`
 - Modify: `tests/test_demo_image_reference_rendering.py`
-- Modify: `plans/AI_SDK_FE_CONTRACT.md`
+- Modify: `docs/frontend/AI_SDK_FE_CONTRACT.md`
 - Modify: `plans/AI_SDK_FE_CONTRACT_UPDATES.md`
 
 - [x] Add `GET /chat-images/{image_id}` and `/api/chat-images/{image_id}` to the
@@ -976,7 +976,7 @@ MCP phase gate:
 - Modify: `tests/test_custom_agents_service.py`
 - Modify: `tests/test_custom_agents_api.py`
 - Modify: `tests/test_custom_agents_tools.py`
-- Modify: `plans/CUSTOM_AGENTS_FE_CONTRACT.md`
+- Modify: `docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md`
 
 - [ ] Add additive `capability_refs_v2` JSONB containing only stable
   `capability_id`, kind, and optional display metadata.
@@ -1006,7 +1006,7 @@ MCP phase gate:
 - Modify: `tests/test_skill_device_isolation.py`
 - Modify: `tests/test_hitl_settings_device_isolation.py`
 - Modify: `tests/test_hitl_turn_policy_injection.py`
-- Modify: `plans/SKILLS_MCP_HITL_FE_CONTRACT.md`
+- Modify: `docs/frontend/SKILLS_MCP_HITL_FE_CONTRACT.md`
 - Modify: `README.md`
 
 - [ ] Declare device-local skills as the only active skill source in schemas and
@@ -1217,7 +1217,7 @@ has converted or quarantined every legacy row.
 - Modify: `app/services/custom_agent_capability_resolver.py:88-90`
 - Modify: `demo.py:1317-1337,2081-2089` (migrate `serverDefaultTools` consumers to the
   canonical `capabilities` tree)
-- Modify: `plans/CUSTOM_AGENTS_FE_CONTRACT.md`
+- Modify: `docs/frontend/CUSTOM_AGENTS_FE_CONTRACT.md`
 - Modify: `tests/test_custom_agents_service.py`, `tests/test_custom_agents_api.py`,
   `tests/test_custom_agent_capability_resolver.py`
 

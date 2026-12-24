@@ -14,10 +14,10 @@
 
 ### Problem statement
 
-1. **Images silently dropped.** Image rich items are `inline_only` ([app/core/rich_response.py:185](../app/core/rich_response.py)): if the model doesn't write a `<!--rich:<id>-->` marker, the image candidate is discarded at finalization ([app/core/response_constants.py:261](../app/core/response_constants.py)). Tavily search returns images with descriptions, but answers frequently appear text-only.
-2. **Model claims it cannot send images.** No base system prompt ([app/ai/prompts.py](../app/ai/prompts.py)) states the image-display capability. Marker guidance arrives only conditionally (flag on + capability advertised + candidates already present), so before/without a search the model believes it has no image channel. Additionally `inline_rich_response_enabled` defaults to `False` ([app/core/config.py:971](../app/core/config.py)), disabling the entire pipeline unless overridden by env.
+1. **Images silently dropped.** Image rich items are `inline_only` ([app/core/rich_response.py:185](../../../app/core/rich_response.py)): if the model doesn't write a `<!--rich:<id>-->` marker, the image candidate is discarded at finalization ([app/core/response_constants.py:261](../../../app/core/response_constants.py)). Tavily search returns images with descriptions, but answers frequently appear text-only.
+2. **Model claims it cannot send images.** No base system prompt ([app/ai/prompts.py](../../../app/ai/prompts.py)) states the image-display capability. Marker guidance arrives only conditionally (flag on + capability advertised + candidates already present), so before/without a search the model believes it has no image channel. Additionally `inline_rich_response_enabled` defaults to `False` ([app/core/config.py:971](../../../app/core/config.py)), disabling the entire pipeline unless overridden by env.
 3. **Widgets bunch at the end.** Unreferenced widgets fall back to append-after-body, not near the supporting paragraph.
-4. **Files created in repo.** Tool outputs >16k chars are written to `data/tool_result_blobs/<conversation_id>/<blob_id>.txt` ([app/services/tool_result_blob_service.py:43-47](../app/services/tool_result_blob_service.py)), polluting the working tree (untracked dirs in `git status`).
+4. **Files created in repo.** Tool outputs >16k chars are written to `data/tool_result_blobs/<conversation_id>/<blob_id>.txt` ([app/services/tool_result_blob_service.py:43-47](../../../app/services/tool_result_blob_service.py)), polluting the working tree (untracked dirs in `git status`).
 
 ### Functional requirements
 
@@ -35,7 +35,7 @@
 ### Non-goals
 
 - No new LLM calls for placement or captioning.
-- No changes to the AI-SDK stream protocol or the frontend contract (`plans/AI_SDK_FE_CONTRACT.md`).
+- No changes to the AI-SDK stream protocol or the frontend contract (`docs/frontend/AI_SDK_FE_CONTRACT.md`).
 - No image relevance ML/embedding scoring — keyword overlap only.
 - No migration of existing on-disk blob files into Postgres (legacy read fallback covers them).
 - No change to the widget runtime, Redis store, or WebSocket APIs.
@@ -99,7 +99,7 @@
 
 ## Part 3 — Implementation plan
 
-Run all commands from the repo root: `c:\Users\ADMIN\Documents\Code Practice\Sample Chatbot`. Use the project venv (`.venv`) — on Git Bash: `.venv/Scripts/python`. `python -m pytest` below means `.venv/Scripts/python -m pytest`.
+Run all commands from the repo root: `~\Documents\Code Practice\Sample Chatbot`. Use the project venv (`.venv`) — on Git Bash: `.venv/Scripts/python`. `python -m pytest` below means `.venv/Scripts/python -m pytest`.
 
 ### Task 1: Auto-placement settings
 

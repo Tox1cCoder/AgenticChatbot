@@ -94,7 +94,7 @@ Code will be removed when it is demonstrably unreachable, unused, duplicated wit
 
 ## Frontend Contract
 
-The existing `plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md` will be updated rather than duplicated. It will include:
+The existing `docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md` will be updated rather than duplicated. It will include:
 
 - Dashboard, conversation, and `GET /usage/capabilities` request and response contracts.
 - Exact TypeScript types and nullable/unknown-state semantics.
@@ -105,7 +105,7 @@ The existing `plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md` will be updated rather th
 - Confirmation that no new SSE event is required.
 - A frontend implementation and acceptance checklist.
 
-`plans/AI_SDK_FE_CONTRACT.md` will link to this focused contract so the frontend team has a single discoverable source for token-usage UI behavior.
+`docs/frontend/AI_SDK_FE_CONTRACT.md` will link to this focused contract so the frontend team has a single discoverable source for token-usage UI behavior.
 
 ## Compatibility and API Behavior
 

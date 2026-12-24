@@ -141,7 +141,7 @@ The frontend must:
 - discard legacy account-wide cached HITL data after deployment.
 
 The self-contained frontend handoff is written to
-`plans/HITL_DEVICE_SCOPING_FE_CHANGELOG.md`.
+`docs/frontend/HITL_DEVICE_SCOPING_FE_CHANGELOG.md`.
 
 ## Testing
 

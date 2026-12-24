@@ -420,7 +420,7 @@ the place conversations are administered.
 
 ## Frontend contract
 
-`plans/PROJECTS_FE_CONTRACT.md`, following `CUSTOM_AGENTS_FE_CONTRACT.md`:
+`docs/frontend/PROJECTS_FE_CONTRACT.md`, following `CUSTOM_AGENTS_FE_CONTRACT.md`:
 endpoints with camelCase request and response bodies, the error contract (403
 `PROJECT_FORBIDDEN` for cross-user access, 404 `PROJECT_NOT_FOUND` for missing
 or soft-deleted, 404 `PROJECT_CONVERSATION_NOT_FOUND` for a wrong-project

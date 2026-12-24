@@ -27,7 +27,7 @@
   6. otherwise → **NOT** gated.
 - **Back-compat** — keep `enable_human_in_the_loop` (master), keep `hitl_tools_require_approval` (now the global default floor at step 5), keep decision types `accept/edit/reject/respond`, keep `/resume-interrupt`. Existing `tests/test_hitl_config.py` and `tests/test_client_tool_isolation.py::test_client_tools_follow_explicit_hitl_allowlist` MUST keep passing unchanged.
 - **Checkpoint-safety** — the policy lives in graph `context` as a plain JSON-serializable dict (`{"master_enabled": bool, "servers": {str: bool}, "tools": {str: bool}, "global_tools": [str]}`). No dataclasses/objects in graph state.
-- **Additive sidecar contract** — new sidecar routes are additive only; do not change existing route signatures (FR-5 of `plans/client_toolset_isolation.md`).
+- **Additive sidecar contract** — new sidecar routes are additive only; do not change existing route signatures (FR-5 of `docs/archive/plans/client_toolset_isolation.md`).
 - **Naming (verbatim):** client tool name = `client__<server>__<tool>`; `qualified_tool_id` = `"<server>::<tool>"`; client-tool prefix constant `CLIENT_TOOL_PREFIX = "client__"`.
 - **Do not touch** `client_backend/services/local_skills_registry.py`, `shared/skills/front_matter.py`, or the `client_runtime_tools`/`deferred_tool_state` v1 isolation internals beyond reading them.
 
@@ -2006,7 +2006,7 @@ git commit -m "feat(hitl): demo MCP panel toggles approval per-server and per-to
 
 **Files:**
 - Modify: `README.md` (HITL section)
-- Append: `plans/HITL-refactor.md` (this file — execution log)
+- Append: `docs/archive/plans/HITL-refactor.md` (this file — execution log)
 
 - [x] **Step 1: README — document the new contract**
 

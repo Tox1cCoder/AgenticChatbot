@@ -4,7 +4,7 @@ Skill management is driven by a browser that has to branch on *what went wrong*:
 re-preview a stale hash, cancel another upload to free quota, keep polling after a
 too-late cancel. Branching on prose is not possible, so every failure leaves this
 layer as a stable ``code`` plus a ``retryable`` hint, in the envelope published in
-``plans/SKILL_INSTALLATION_FE_CONTRACT.md``.
+``docs/frontend/SKILL_INSTALLATION_FE_CONTRACT.md``.
 
 Two rules hold here. Every code in :data:`SKILL_ERROR_STATUS` is documented in
 that contract -- a route may not invent one, and the contract test in

@@ -91,8 +91,8 @@
 - `tests/test_production_readiness_contract.py` — documented endpoint/error coverage.
 - `README.md` — browser ZIP workflow and sidecar endpoints.
 - `docs/skill-runtime.md` — archive/install lifecycle and error table.
-- `plans/SKILLS_MCP_HITL_FE_CONTRACT.md` — link to the dedicated upload contract.
-- `plans/SKILL_INSTALLATION_FE_CONTRACT.md` — keep examples synchronized with implemented schemas.
+- `docs/frontend/SKILLS_MCP_HITL_FE_CONTRACT.md` — link to the dedicated upload contract.
+- `docs/frontend/SKILL_INSTALLATION_FE_CONTRACT.md` — keep examples synchronized with implemented schemas.
 
 ---
 
@@ -1336,7 +1336,7 @@ equals `/skills`, or starts with `/api/skills`. Map only safe normalized fields
 into the skill envelope.
 
 `skill_errors.py` owns the one authoritative code-to-status table. Every code
-here is already published in `plans/SKILL_INSTALLATION_FE_CONTRACT.md:466-481`,
+here is already published in `docs/frontend/SKILL_INSTALLATION_FE_CONTRACT.md:466-481`,
 so no route may invent a code outside it:
 
 | Code | Status | Raised by |
@@ -1838,8 +1838,8 @@ git commit -m "test: verify installed skills in device-bound AI SDK chat"
 **Files:**
 - Modify: `README.md:798-838,1177-1178`
 - Modify: `docs/skill-runtime.md`
-- Modify: `plans/SKILLS_MCP_HITL_FE_CONTRACT.md`
-- Modify: `plans/SKILL_INSTALLATION_FE_CONTRACT.md`
+- Modify: `docs/frontend/SKILLS_MCP_HITL_FE_CONTRACT.md`
+- Modify: `docs/frontend/SKILL_INSTALLATION_FE_CONTRACT.md`
 - Modify: `tests/test_production_readiness_contract.py`
 - Modify: `tests/test_skills_architecture.py`
 
@@ -1897,7 +1897,7 @@ Document:
 - executable-code trust boundary;
 - normalized errors and recovery.
 
-Compare every JSON example in `plans/SKILL_INSTALLATION_FE_CONTRACT.md` against
+Compare every JSON example in `docs/frontend/SKILL_INSTALLATION_FE_CONTRACT.md` against
 `model_dump(mode="json", by_alias=True)` output from the final models. Remove or
 correct any field that implementation does not emit.
 
@@ -1936,7 +1936,7 @@ Expected: Ruff clean, no whitespace errors, and the full suite passes.
 - [ ] **Step 7: Commit final documentation and contract alignment**
 
 ```powershell
-git add README.md docs/skill-runtime.md plans/SKILLS_MCP_HITL_FE_CONTRACT.md plans/SKILL_INSTALLATION_FE_CONTRACT.md tests/test_production_readiness_contract.py tests/test_skills_architecture.py
+git add README.md docs/skill-runtime.md docs/frontend/SKILLS_MCP_HITL_FE_CONTRACT.md docs/frontend/SKILL_INSTALLATION_FE_CONTRACT.md tests/test_production_readiness_contract.py tests/test_skills_architecture.py
 git commit -m "docs: publish sidecar skill installation contract"
 ```
 

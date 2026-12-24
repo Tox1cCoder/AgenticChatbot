@@ -5,7 +5,7 @@ explicitly. Sections 1-2 apply to every AI SDK client. Section 3 (progressive we
 opt-in, but its reconcile part can arrive on any response (see "Reconciliation outside web
 drafts"). Sections 4-5 (Reply only, progress) are optional. Endpoints, auth and request bodies
 are otherwise unchanged. Full event catalog:
-[`plans/AI_SDK_FE_CONTRACT.md`](../../plans/AI_SDK_FE_CONTRACT.md).
+[`docs/frontend/AI_SDK_FE_CONTRACT.md`](AI_SDK_FE_CONTRACT.md).
 
 Deploy the updated local sidecar together with the updated server.
 
@@ -154,7 +154,7 @@ the same rule as above: `data.content` replaces the SDK text, and `""` is a real
 answer-visual marker (`<!--rich:visual:...-->`) that this client did not advertise
 support for. Its `content` carries the visual's Markdown fallback in place of the marker.
 Handle it exactly as above; a client that ignores it keeps a draft without the visual and
-gets the fallback on the next history load. See `plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md`
+gets the fallback on the next history load. See `docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md`
 section 2 for the flag.
 
 ## 4. Reply only (optional)

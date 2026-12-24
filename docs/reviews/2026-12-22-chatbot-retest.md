@@ -12,7 +12,7 @@
 | Rental chart | 8.74 s | 8, 14 and 6, total 28. One successful chart call. |
 | Moon landing research | 11.72 s | July 20, 1969, Armstrong and Aldrin, with a NASA link |
 
-The [37 original prompts](./chatbot-simulation-2026-12-18.md#prompt-log) were replayed on isolated local processes during development. The second replay produced **32 complete replies, three approval pauses, one intentional Stop and one expected Reply only conflict**. All 32 matched saved text with zero degraded routes. Median first text was 6.63 s and median finish was 9.94 s. The five-user run above and focused follow-ups were separate checks after fixes.
+The [37 original prompts](2026-12-18-chatbot-simulation.md#prompt-log) were replayed on isolated local processes during development. The second replay produced **32 complete replies, three approval pauses, one intentional Stop and one expected Reply only conflict**. All 32 matched saved text with zero degraded routes. Median first text was 6.63 s and median finish was 9.94 s. The five-user run above and focused follow-ups were separate checks after fixes.
 
 | Feature | Evidence |
 |---|---|

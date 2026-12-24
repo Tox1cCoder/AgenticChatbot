@@ -28,7 +28,7 @@
 - `app/api/ai_sdk.py`: history projection.
 - `demo.py`: authenticated Streamlit media resolution.
 - `app/ui/rich_response.py`: stable image-group failure rendering.
-- `plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md`: sole normative FE contract.
+- `docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md`: sole normative FE contract.
 - Focused tests under `tests/` and `tests/client_backend/`.
 
 ---
@@ -510,8 +510,8 @@ git commit -m "test: lock protected image routes in sidecar OpenAPI"
 ### Task 5: Publish one normative FE rich-item contract
 
 **Files:**
-- Create: `plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md`
-- Modify: `plans/AI_SDK_FE_CONTRACT.md:246-270, 774-835`
+- Create: `docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md`
+- Modify: `docs/frontend/AI_SDK_FE_CONTRACT.md:246-270, 774-835`
 - Replace: `plans/AI_SDK_FE_CONTRACT_UPDATES.md`
 - Replace: `docs/frontend/rich-image-rendering.md`
 
@@ -521,7 +521,7 @@ git commit -m "test: lock protected image routes in sidecar OpenAPI"
 
 - [ ] **Step 1: Create the sendable contract**
 
-Create `plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md` with these sections:
+Create `docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md` with these sections:
 
 ```markdown
 # AI SDK and Streamlit Rich-Item Contract
@@ -562,7 +562,7 @@ Use this content, correcting the relative link for each location:
 
 This document is retained only as a compatibility pointer. The sole normative
 contract for rich items, assistant images, protected media loading, Streamlit,
-and AI SDK rendering is [AI_SDK_FE_RICH_ITEM_CONTRACT.md](../../../plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md).
+and AI SDK rendering is [AI_SDK_FE_RICH_ITEM_CONTRACT.md](../../frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md).
 
 Do not implement behavior from an older revision of this file.
 ```
@@ -572,7 +572,7 @@ For `docs/frontend/rich-image-rendering.md`, use
 
 - [ ] **Step 3: Correct the general AI SDK contract**
 
-In `plans/AI_SDK_FE_CONTRACT.md`:
+In `docs/frontend/AI_SDK_FE_CONTRACT.md`:
 
 - link prominently to the new normative rich-item contract;
 - replace “represented twice” with the capability matrix;
@@ -584,7 +584,7 @@ In `plans/AI_SDK_FE_CONTRACT.md`:
 - [ ] **Step 4: Validate links and scan contradictions**
 
 ```powershell
-rg -n "represented twice|deduplicate.*file|original_image_url.*fallback" plans/AI_SDK_FE_CONTRACT.md plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md plans/AI_SDK_FE_CONTRACT_UPDATES.md docs/frontend/rich-image-rendering.md
+rg -n "represented twice|deduplicate.*file|original_image_url.*fallback" docs/frontend/AI_SDK_FE_CONTRACT.md docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md plans/AI_SDK_FE_CONTRACT_UPDATES.md docs/frontend/rich-image-rendering.md
 Test-Path plans\AI_SDK_FE_RICH_ITEM_CONTRACT.md
 ```
 
@@ -593,7 +593,7 @@ Expected: `Test-Path` prints `True`. `rg` may find explicit prohibitions, but no
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add -- plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md plans/AI_SDK_FE_CONTRACT.md plans/AI_SDK_FE_CONTRACT_UPDATES.md docs/frontend/rich-image-rendering.md
+git add -- docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md docs/frontend/AI_SDK_FE_CONTRACT.md plans/AI_SDK_FE_CONTRACT_UPDATES.md docs/frontend/rich-image-rendering.md
 git commit -m "docs: publish canonical rich-item frontend contract"
 ```
 
@@ -637,7 +637,7 @@ Expected: all four paths print and the command exits `0`. Existing duplicate-ope
 ```powershell
 git status --short
 git diff 7dba071..HEAD --stat
-rg -n "inlineRichResponseV1|AI SDK rich-capable|AI SDK compatibility|/web-images/\{id\}|/chat-images/\{id\}|URL.revokeObjectURL|Visual unavailable" plans/AI_SDK_FE_RICH_ITEM_CONTRACT.md
+rg -n "inlineRichResponseV1|AI SDK rich-capable|AI SDK compatibility|/web-images/\{id\}|/chat-images/\{id\}|URL.revokeObjectURL|Visual unavailable" docs/frontend/AI_SDK_FE_RICH_ITEM_CONTRACT.md
 ```
 
 Expected: only `superpowers-main.zip` is unrelated/untracked; every required contract term is present.

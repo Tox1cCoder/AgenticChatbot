@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
 RUNBOOK = ROOT / "docs" / "operations" / "model-usage-analytics.md"
 CLEANUP_AUDIT = ROOT / "docs" / "operations" / "model-usage-cleanup-audit.md"
-POSTMAN = ROOT / "Chatbot API.postman_collection.json"
+POSTMAN = ROOT / "docs/api/chatbot-api.postman_collection.json"
 
 MODEL_USAGE_CONTROLS = (
     "MODEL_USAGE_TRACKING_ENABLED",
@@ -92,7 +92,7 @@ def test_readme_advertises_the_complete_model_usage_contract() -> None:
     assert "730 days of minute rollups" in readme
     assert "does not calculate or track monetary cost" in readme
     assert "docs/operations/model-usage-analytics.md" in readme
-    assert "plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md" in readme
+    assert "docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md" in readme
 
 
 def test_runbook_covers_deployment_and_maintenance() -> None:
@@ -208,7 +208,7 @@ def test_runbook_covers_api_privacy_and_frontend_contracts() -> None:
         "conversation deletion removes raw events and rollups",
         "reconciliation cannot recreate deleted-conversation usage",
         "No monetary cost tracking",
-        "plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md",
+        "docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md",
     )
     for phrase in required:
         assert phrase in runbook

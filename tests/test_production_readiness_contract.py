@@ -15,6 +15,7 @@ from app.ai import agent_config
 from app.core.config import Settings
 
 ROOT = Path(__file__).resolve().parents[1]
+SKILL_INSTALLATION_CONTRACT = ROOT / "docs" / "frontend" / "SKILL_INSTALLATION_FE_CONTRACT.md"
 TRACKED_AUDIT_ROOTS = (
     ".env.example",
     "README.md",
@@ -569,7 +570,7 @@ def test_full_frozen_requirements_has_a_tracked_fresh_resolver_gate() -> None:
 def test_tracked_sources_and_docs_do_not_claim_a_document_reparse_cli() -> None:
     obsolete_cli = "reindex_" + "documents"
     violations = []
-    for path in _tracked_files("README.md", "docs", "plans", "scripts", "tests"):
+    for path in _tracked_files("README.md", "docs", "scripts", "tests"):
         if path.suffix.lower() not in {".md", ".py"}:
             continue
         if obsolete_cli in path.read_text(encoding="utf-8"):
@@ -651,7 +652,7 @@ def test_canonical_server_still_exposes_no_skill_upload_router() -> None:
 
 
 def _documented_error_codes() -> set[str]:
-    contract = (ROOT / "plans" / "SKILL_INSTALLATION_FE_CONTRACT.md").read_text(encoding="utf-8")
+    contract = SKILL_INSTALLATION_CONTRACT.read_text(encoding="utf-8")
     return set(re.findall(r"`(SKILL_[A-Z_]+|UNAUTHENTICATED)`", contract))
 
 
@@ -689,7 +690,7 @@ def test_documented_operation_phases_match_the_implementation() -> None:
 
     from client_backend.schemas.skill_installation import OperationPhase, OperationState
 
-    contract = (ROOT / "plans" / "SKILL_INSTALLATION_FE_CONTRACT.md").read_text(encoding="utf-8")
+    contract = SKILL_INSTALLATION_CONTRACT.read_text(encoding="utf-8")
     implemented_phases = set(get_args(OperationPhase))
     implemented_states = set(get_args(OperationState))
 
@@ -724,7 +725,7 @@ def test_frontend_contract_examples_use_camel_case_only() -> None:
     for model in (SkillArchivePreview, SkillUploadRecord, SkillInstallationOperationModel):
         forbidden |= {name for name in model.model_fields if "_" in name}
 
-    contract = (ROOT / "plans" / "SKILL_INSTALLATION_FE_CONTRACT.md").read_text(encoding="utf-8")
+    contract = SKILL_INSTALLATION_CONTRACT.read_text(encoding="utf-8")
     leaked = [name for name in sorted(forbidden) if f'"{name}"' in contract]
 
     assert not leaked, f"snake_case field names documented as wire fields: {leaked}"

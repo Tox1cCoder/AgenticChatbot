@@ -48,7 +48,7 @@
 | `app/ui/hitl_recovery.py` | Create | Pure error-code extraction and lifecycle-to-UI classification. |
 | `demo.py` | Modify | Perform uncached Streamlit reconciliation, lock submissions, and render terminal/reconciling UI. |
 | `client_backend/api/skills.py` | Modify | Return safe readiness/setup values in skill summaries. |
-| `plans/AI_SDK_FE_CONTRACT.md` | Modify | Give the web team the lifecycle endpoint, typed AI SDK error shape, and no-replay procedure. |
+| `docs/frontend/AI_SDK_FE_CONTRACT.md` | Modify | Give the web team the lifecycle endpoint, typed AI SDK error shape, and no-replay procedure. |
 | `README.md` | Modify | Document durable recovery and local credential boundaries. |
 | `tests/test_hitl_api.py` | Modify | Cover owner filtering, expiry, `failed`, and the public field allowlist. |
 | `tests/test_message_service_event_streaming.py` | Modify | Cover failed lifecycle transitions after a claim. |
@@ -676,7 +676,7 @@ Unrecognized errors—including expiry, device/session/catalog/tool mismatches, 
 
 **Files:**
 
-- Modify: `plans/AI_SDK_FE_CONTRACT.md:3-10,177-289,452-501`
+- Modify: `docs/frontend/AI_SDK_FE_CONTRACT.md:3-10,177-289,452-501`
 - Modify: `README.md`
 
 - [x] **Step 1: Update the frontend endpoint and error contract.**
@@ -700,7 +700,7 @@ Unrecognized errors—including expiry, device/session/catalog/tool mismatches, 
 - [x] **Step 5: Commit contract documentation.**
 
   ```powershell
-  git add plans/AI_SDK_FE_CONTRACT.md README.md
+  git add docs/frontend/AI_SDK_FE_CONTRACT.md README.md
   git commit -m "docs(hitl): define no-replay recovery for all clients"
   ```
 
@@ -820,7 +820,7 @@ Unrecognized errors—including expiry, device/session/catalog/tool mismatches, 
 - 2026-07-14 — Task 6, Step 2: Replaced ambiguous duplicate guidance with first-write-wins recovery: an interrupt-ID lock precedes POST, only `INTERRUPT_ALREADY_RESOLVED` and `INTERRUPT_CONFLICT` trigger exactly one uncached state GET, and no POST is replayed automatically. The public table now gives separate `pending`, `resolving`, `resolved`, `failed`, and `expired` actions, plus the unavailable/404 fallback. Decision: `pending` may deliberately restore the form after its one read, whereas `failed` and `expired` retain exact-ID stale-message suppression, require a new message, and can never be resumed again.
 - 2026-07-14 — Task 6, Step 3: Added README operator guidance for durable first-write-wins recovery, terminal `failed`, one manual non-polling status action, and exact-ID stale paused-message suppression. Documented local skill credentials as manually named, encrypted per-skill/per-user/per-machine values that return names only, never synchronize, and never enter chat history. Decision: distinguish internal snake-case stream metadata from the AI SDK camel-case projection without changing either wire contract.
 - 2026-07-14 — Task 6, Step 4: Ran `git diff --check` and an exact-pair consistency scan for lifecycle states, owner-filtered 404, uncached reads, snake/camel typed errors, the two-code duplicate allowlist, no automatic replay, failed/expired terminal handling, manual checks, stale suppression, and local credential isolation; every check passed. Decision: document unavailable lifecycle reads as a recovery fallback, not a sixth persisted lifecycle status.
-- 2026-07-14 — Task 6, Step 5: Re-ran the documentation consistency checks, staged only `plans/AI_SDK_FE_CONTRACT.md` and `README.md`, verified the staged diff is whitespace-clean, and committed `docs(hitl): define no-replay recovery for all clients`. Decision: leave this implementation-progress log unstaged so it remains the sole working-tree change for later task records.
+- 2026-07-14 — Task 6, Step 5: Re-ran the documentation consistency checks, staged only `docs/frontend/AI_SDK_FE_CONTRACT.md` and `README.md`, verified the staged diff is whitespace-clean, and committed `docs(hitl): define no-replay recovery for all clients`. Decision: leave this implementation-progress log unstaged so it remains the sole working-tree change for later task records.
 
 ## Plan self-review
 

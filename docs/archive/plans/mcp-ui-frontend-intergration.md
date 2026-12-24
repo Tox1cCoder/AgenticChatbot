@@ -10,7 +10,7 @@ Audience: frontend developers building a Next.js client against the AI SDK endpo
 
 | Surface | Scope | Source of truth | Covered in |
 |---|---|---|---|
-| `live_widgets` + WebSocket | Interactive, server-updated widgets (`table`, `chart`, `dashboard`, `form`, `list`, `html`) | `messageMetadata.live_widgets` + `/widgets/{id}/connection` + WS | [`live-widgets-frontend-integration.md`](live-widgets-frontend-integration.md) |
+| `live_widgets` + WebSocket | Interactive, server-updated widgets (`table`, `chart`, `dashboard`, `form`, `list`, `html`) | `messageMetadata.live_widgets` + `/widgets/{id}/connection` + WS | [`live-widgets-frontend-integration.md`](../../frontend/live-widgets-frontend-integration.md) |
 | `tool_artifacts[].render` + `tool-output-available.render` | One-shot tool results (text, tables, charts, images, MCP apps, errors, JSON fallbacks) | `messageMetadata.tool_artifacts[].render` + SSE `tool-output-available.render` | This document |
 
 They are **additive, not alternative**. A single assistant turn can produce both a live widget and several static tool renders. Route them by the rules in [§5](#5-resolving-overlap-with-live_widgets) and there is no collision.
@@ -450,7 +450,7 @@ Each step is backward-compatible: before step N, unsupported types fall through 
 ## References
 
 - [`mcp_ui_plan.md`](mcp_ui_plan.md) — backend implementation plan for the render contract
-- [`live-widgets-frontend-integration.md`](live-widgets-frontend-integration.md) — full widget mount + WebSocket contract
+- [`live-widgets-frontend-integration.md`](../../frontend/live-widgets-frontend-integration.md) — full widget mount + WebSocket contract
 - [`live-ui-plan.md`](live-ui-plan.md) — backend widget architecture and decisions
 
 ## Migration note (2026-05-25): inline rich response v1
@@ -465,4 +465,4 @@ The inline rich response v1 contract (`response_format.md`) introduces a new pla
   3. On final `data-assistant-message`, replace transient state with `messageMetadata.rich_items`.
 - The MCP `render` payload shape is unchanged; v1 wraps it inside `rich_items[].payload.render`.
 
-See [`README.md`](../README.md) → "Inline Rich Response (v1)" for the full contract.
+See [`README.md`](../../../README.md) → "Inline Rich Response (v1)" for the full contract.

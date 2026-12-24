@@ -40,7 +40,7 @@ Both backends use the same envelope:
 | `success` / `message` / `data` / `error` | Always present. |
 | `code` | Canonical server only, and only when a stable machine-readable code exists (errors). Absent otherwise — never `null` on the wire from the canonical server; the sidecar never sends it. |
 | Casing | `data` payload keys are camelCase on FE-facing endpoints (`masterEnabled`, `scopeValue`, `totalCount`, `sourceHash`). Snake-case request equivalents are accepted where documented. |
-| Sidecar install/setup errors | HTTP 4xx with `detail: {"code": "<SKILL_*>", "message": "..."}` (FastAPI detail object), not the envelope. Codes are listed in [docs/skill-runtime.md](../docs/skill-runtime.md#errors). |
+| Sidecar install/setup errors | HTTP 4xx with `detail: {"code": "<SKILL_*>", "message": "..."}` (FastAPI detail object), not the envelope. Codes are listed in [docs/skill-runtime.md](../skill-runtime.md#errors). |
 
 Endpoints that are **not** FE-facing (sidecar↔server protocol; do not build UI
 on them): `POST /client-devices/register`, `POST /client-devices/heartbeat`,

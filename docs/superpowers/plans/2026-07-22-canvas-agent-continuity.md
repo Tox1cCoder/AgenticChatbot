@@ -24,7 +24,7 @@
 - Modify `app/ai/schemas.py`: type bounded canvas routing/edit context.
 - Modify `app/core/rich_response.py` and `app/core/response_constants.py`: expose optional revision/update semantics.
 - Modify focused tests in `tests/test_canvas_agent.py`, `tests/test_history_provider.py`, `tests/test_router.py`, `tests/test_custom_agent_stickiness.py`, `tests/test_widget_runtime.py`, and `tests/test_rich_response_metadata.py`.
-- Modify `plans/AI_SDK_FE_CONTRACT.md` and `README.md`: document additive canvas revision fields.
+- Modify `docs/frontend/AI_SDK_FE_CONTRACT.md` and `README.md`: document additive canvas revision fields.
 
 ### Task 1: Durable Canvas Snapshot
 
@@ -254,7 +254,7 @@ git commit -m "fix: separate canvas edits from widget mutations"
 - Modify: `app/core/rich_response.py`
 - Modify: `app/core/response_constants.py`
 - Test: `tests/test_rich_response_metadata.py`
-- Modify: `plans/AI_SDK_FE_CONTRACT.md`
+- Modify: `docs/frontend/AI_SDK_FE_CONTRACT.md`
 - Modify: `README.md`
 
 - [ ] **Step 1: Write failing metadata tests**
@@ -286,7 +286,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```powershell
-git add app/core/rich_response.py app/core/response_constants.py tests/test_rich_response_metadata.py plans/AI_SDK_FE_CONTRACT.md README.md
+git add app/core/rich_response.py app/core/response_constants.py tests/test_rich_response_metadata.py docs/frontend/AI_SDK_FE_CONTRACT.md README.md
 git commit -m "feat: publish canvas revision metadata"
 ```
 

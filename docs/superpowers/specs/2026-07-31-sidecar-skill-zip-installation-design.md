@@ -5,7 +5,7 @@
 **Status:** Approved for planning
 
 **Owners:** Sidecar backend, Streamlit client, AI SDK frontend
-**Frontend contract:** [`plans/SKILL_INSTALLATION_FE_CONTRACT.md`](../../../plans/SKILL_INSTALLATION_FE_CONTRACT.md)
+**Frontend contract:** [`docs/frontend/SKILL_INSTALLATION_FE_CONTRACT.md`](../../frontend/SKILL_INSTALLATION_FE_CONTRACT.md)
 
 ## Problem
 
@@ -161,7 +161,7 @@ is retried.
 ## API
 
 The detailed wire contract is in
-[`plans/SKILL_INSTALLATION_FE_CONTRACT.md`](../../../plans/SKILL_INSTALLATION_FE_CONTRACT.md).
+[`docs/frontend/SKILL_INSTALLATION_FE_CONTRACT.md`](../../frontend/SKILL_INSTALLATION_FE_CONTRACT.md).
 
 ### Create and Preview an Upload
 

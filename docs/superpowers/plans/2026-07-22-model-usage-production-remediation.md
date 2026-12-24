@@ -39,8 +39,8 @@
 - `docs/operations/model-usage-analytics.md`: deployment, rollback, deletion, and reconciliation runbook.
 - `docs/operations/model-usage-cleanup-audit.md`: evidence and dispositions for dead/legacy/fallback audit candidates.
 - `README.md`: current migration head and usage documentation links.
-- `plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`: focused frontend implementation contract.
-- `plans/AI_SDK_FE_CONTRACT.md`: prominent link to the focused usage contract.
+- `docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`: focused frontend implementation contract.
+- `docs/frontend/AI_SDK_FE_CONTRACT.md`: prominent link to the focused usage contract.
 
 ### Task 1: Make conversation deletion irreversible to usage reconciliation
 
@@ -742,8 +742,8 @@ git commit -m "fix: mark image embedding token usage unavailable"
 ### Task 7: Publish the frontend usage contract and source-of-truth links
 
 **Files:**
-- Modify: `plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`
-- Modify: `plans/AI_SDK_FE_CONTRACT.md:1-25,686-756`
+- Modify: `docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`
+- Modify: `docs/frontend/AI_SDK_FE_CONTRACT.md:1-25,686-756`
 - Modify: `tests/test_model_usage_ai_sdk_contract.py`
 - Modify: `README.md:340-365`
 
@@ -808,7 +808,7 @@ Near the main contract's endpoint overview and context-window section add:
 ```markdown
 For dashboard analytics, capability discovery, refresh behavior, and the complete
 context-gauge UI contract, use
-[`TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`](../../../plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md).
+[`TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`](../../frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md).
 ```
 
 Keep the detailed usage contract in one file; do not duplicate all TypeScript types in the main AI SDK contract.
@@ -826,7 +826,7 @@ Expected: Markdown examples validate against actual Pydantic schemas and existin
 - [ ] **Step 6: Commit frontend documentation**
 
 ```powershell
-git add plans/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md plans/AI_SDK_FE_CONTRACT.md tests/test_model_usage_ai_sdk_contract.py README.md
+git add docs/frontend/TOKEN_USAGE_AI_SDK_FE_CONTRACT.md docs/frontend/AI_SDK_FE_CONTRACT.md tests/test_model_usage_ai_sdk_contract.py README.md
 git commit -m "docs: publish AI SDK usage frontend contract"
 ```
 

@@ -610,7 +610,7 @@ git commit -m "style: clear repository line-length debt"
 
 **Files:**
 - Modify: `docs/operations/tool-execution-policy.md:120-127`
-- Modify: `plans/tool-execution-policy.md:1030-1221`
+- Modify: `docs/archive/plans/tool-execution-policy.md:1030-1221`
 - Modify: `docs/superpowers/plans/2026-07-16-tool-policy-and-repository-remediation.md`
 
 - [x] **Step 1: Update the outer-timeout operations contract**
@@ -656,7 +656,7 @@ Expected: no whitespace errors; status contains only the intended documentation 
 Update the original plan's Task 9 checkbox and progress log with the exact fresh test/lint counts, then commit:
 
 ```powershell
-git add docs/operations/tool-execution-policy.md plans/tool-execution-policy.md docs/superpowers/plans/2026-07-16-tool-policy-and-repository-remediation.md
+git add docs/operations/tool-execution-policy.md docs/archive/plans/tool-execution-policy.md docs/superpowers/plans/2026-07-16-tool-policy-and-repository-remediation.md
 git commit -m "docs: record tool policy remediation verification"
 ```
 
