@@ -4,7 +4,7 @@ import ast
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
-_STREAMLIT_ENTRYPOINTS = ("demo.py", "upload_support.py")
+_STREAMLIT_ENTRYPOINTS = ("demo.py", "app/ui/upload_support.py")
 
 
 def _use_container_width_lines(path: Path) -> list[int]:

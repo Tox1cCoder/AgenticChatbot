@@ -80,12 +80,7 @@ def test_demo_py_document_uploader_accepts_multiple_files():
 
 def test_upload_callers_use_batch_endpoint():
     """Both UI entry points must POST to /documents/uploads (plural)."""
-    upload_path = _REPO_ROOT / "upload_support.py"
-    if not upload_path.exists():
-        import pytest
-
-        pytest.skip("upload_support.py not present")
-
+    upload_path = _REPO_ROOT / "app" / "ui" / "upload_support.py"
     source = upload_path.read_text(encoding="utf-8")
     assert "/documents/uploads" in source, (
         "upload_support.py must call the canonical batch endpoint /documents/uploads"

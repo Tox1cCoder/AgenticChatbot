@@ -61,7 +61,7 @@ from app.ui.subagent_activity import (
     build_live_subagent_activity_view,
     build_subagent_activity_view,
 )
-from upload_support import (
+from app.ui.upload_support import (
     delete_document,
     get_uploaded_documents,
     upload_documents,

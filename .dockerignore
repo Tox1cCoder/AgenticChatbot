@@ -6,7 +6,6 @@
 !demo_requirements.txt
 !alembic.ini
 !demo.py
-!upload_support.py
 !app/
 !app/**
 !client_backend/

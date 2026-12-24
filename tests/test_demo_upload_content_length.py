@@ -84,8 +84,8 @@ def test_the_document_upload_declares_a_content_length_matching_its_body(monkeyp
     streamlit = _StreamlitStub()
     streamlit.session_state.update(current_conversation_id="conv-1", auth_token="session")
     monkeypatch.setitem(sys.modules, "streamlit", streamlit)
-    sys.modules.pop("upload_support", None)
-    upload_support = importlib.import_module("upload_support")
+    sys.modules.pop("app.ui.upload_support", None)
+    upload_support = importlib.import_module("app.ui.upload_support")
 
     adapter = _CapturingAdapter()
     session = SidecarSession(base_url, token_reader=lambda: None)

@@ -55,8 +55,8 @@ class _RecordingSession:
 def _import_upload_support(monkeypatch, *, base_url: str):
     monkeypatch.setenv("CHATBOT_API_BASE_URL", base_url)
     monkeypatch.setitem(sys.modules, "streamlit", _StreamlitStub())
-    sys.modules.pop("upload_support", None)
-    return importlib.import_module("upload_support")
+    sys.modules.pop("app.ui.upload_support", None)
+    return importlib.import_module("app.ui.upload_support")
 
 
 def test_conversation_document_list_uses_configured_sidecar_base_url(monkeypatch):

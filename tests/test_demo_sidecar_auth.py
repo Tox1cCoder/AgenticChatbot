@@ -292,7 +292,7 @@ def test_the_logout_request_carries_the_bearer_session(monkeypatch, token_file):
 
 def test_upload_support_uses_the_sidecar_session(monkeypatch):
     _import_demo_with_ui_stubs(monkeypatch)
-    import upload_support
+    from app.ui import upload_support
     from app.ui.sidecar_session import SidecarSession
 
     assert isinstance(upload_support.get_http_session(), SidecarSession)
