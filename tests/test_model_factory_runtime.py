@@ -234,6 +234,16 @@ def test_provider_default_none_keeps_reasoning_parameters_unset(captured_openai)
     assert "reasoning" not in captured_openai
 
 
+def test_image_specialist_requests_image_output_from_gemini():
+    from dataclasses import replace
+
+    runtime = _runtime(provider="gemini", model="gemini-3-pro-image")
+    model = ModelFactory.create_model_from_runtime(replace(runtime, agent_key="image_generator"))
+    request = model._prepare_request([HumanMessage(content="Draw an owl.")])
+    assert "IMAGE" in (request["config"].response_modalities or [])
+    assert ModelFactory.create_model_from_runtime(runtime).response_modalities is None
+
+
 def test_gemini_fixed_sampling_applies_to_agent_defaults():
     from app.ai.agent_config import create_langchain_model
 

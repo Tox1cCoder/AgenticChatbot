@@ -160,6 +160,8 @@ class ModelFactory:
         runtime_kwargs = dict(kwargs)
         effort = config.reasoning_effort
         provider = config.provider.lower()
+        if provider == "gemini" and config.agent_key == "image_generator":
+            runtime_kwargs.setdefault("response_modalities", ["IMAGE", "TEXT"])
         if provider == "gemini" and effort:
             runtime_kwargs.update(gemini_reasoning_kwargs(model_id, effort))
             if effort != "none":

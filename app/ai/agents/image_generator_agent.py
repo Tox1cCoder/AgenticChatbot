@@ -83,7 +83,10 @@ class ImageGeneratorAgent(BaseAgent):
         return "image_generator_agent"
 
     def _get_base_system_prompt(self) -> str:
-        return self._get_system_prompt()
+        return """Generate or edit the requested image and return it in your response.
+Follow the user's composition, format and constraints. Use tools only for needed context.
+If generation is unavailable, explain the limitation. Never substitute a prompt or a
+description for a generated image or claim that an absent image was delivered."""
 
     def _should_harvest_inline_images(self) -> bool:
         return True
@@ -127,16 +130,6 @@ class ImageGeneratorAgent(BaseAgent):
             if len(images) >= self.max_images:
                 break
         return images
-
-    def _get_system_prompt(self) -> str:
-        return """You are an expert image generation prompt engineer.
-Your goal is to create a detailed, descriptive prompt for an image generator based on
-the user's request.
-You have access to external tools to fetch real-time context (like weather, time, news)
-if relevant to the image.
-If the user asks for "a picture of the current weather in NY", use the weather tool first.
-Once you have sufficient information, output the FINAL detailed prompt for the image generator.
-Do not output anything else, just the prompt."""
 
     async def invoke_model_with_history(
         self,
