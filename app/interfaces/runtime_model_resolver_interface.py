@@ -12,6 +12,10 @@ class IRuntimeModelResolver(ABC):
     """Resolve runtime model configuration for an agent invocation."""
 
     @abstractmethod
+    async def get_provider_snapshot(self, user_id: UUID, provider: str) -> dict[str, Any]:
+        """Return the caller's provider catalog, refreshing missing or stale entries."""
+
+    @abstractmethod
     def resolve_runtime_config(
         self,
         user_id: UUID | None,

@@ -1179,6 +1179,22 @@ class BaseAgent(ABC):
                 runtime_config.model,
             ).to_dict()
         max_input = context_window.get("max_input_tokens")
+        if max_input is None and authoritative_allowance:
+            # A cold catalog is not a zero-token budget. Resolve only the
+            # selected model's limit without changing provider or credentials.
+            user_uuid = self._parse_user_uuid(user_id)
+            if user_uuid and self.runtime_model_resolver:
+                snapshot = await self.runtime_model_resolver.get_provider_snapshot(
+                    user_uuid, runtime_config.provider
+                )
+                entry = next(
+                    (m for m in snapshot.get("models", []) if m.get("id") == runtime_config.model),
+                    None,
+                )
+                context_window = resolve_model_context_window(
+                    runtime_config.provider, runtime_config.model, catalog_metadata=entry
+                ).to_dict()
+                max_input = context_window.get("max_input_tokens")
         if max_input is None:
             return None
 
