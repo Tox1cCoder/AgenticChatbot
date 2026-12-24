@@ -814,7 +814,9 @@ def test_specialist_stack_records_usage_inside_the_fallback_loop():
 
 
 @pytest.mark.parametrize("reject_primary", [False, True])
-async def test_specialist_preflights_the_tools_each_provider_will_receive(reject_primary, monkeypatch):
+async def test_specialist_preflights_the_tools_each_provider_will_receive(
+    reject_primary, monkeypatch
+):
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "llm_max_retries", 1)

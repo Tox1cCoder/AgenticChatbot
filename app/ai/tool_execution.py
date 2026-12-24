@@ -27,8 +27,8 @@ from .client_runtime_tools import (
     get_client_tool_device_id,
     is_client_tool,
 )
-from .source_figure_tools import COMPOSE_SOURCE_FIGURE_TOOL_NAME
 from .mcp_tool_catalog import TOOL_ORIGIN_SERVER_MCP
+from .source_figure_tools import COMPOSE_SOURCE_FIGURE_TOOL_NAME
 from .tool_error_policy import (
     ToolErrorKind,
     ToolErrorSummary,

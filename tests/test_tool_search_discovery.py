@@ -91,7 +91,8 @@ async def test_three_medium_confidence_results_all_load(monkeypatch):
 
     loaded = [r["tool_name"] for r in result["results"] if r["is_loaded"]]
     assert len(loaded) == 3
-    assert {r["confidence"] for r in result["debug_scores"] if r["tool_name"] in loaded} == {"medium"}
+    scores = result["debug_scores"]
+    assert {r["confidence"] for r in scores if r["tool_name"] in loaded} == {"medium"}
     assert sum(item["is_loaded"] for item in result["results"]) == 3
     assert result["next_action"] == "call_a_loaded_tool"
     assert loaded_names(world) == sorted(loaded)

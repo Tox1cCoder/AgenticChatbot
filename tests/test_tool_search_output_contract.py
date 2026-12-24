@@ -11,13 +11,13 @@ from app.ai.client_tool_catalog import ClientToolDescriptor
 from app.ai.deferred_tool_state import DeferredToolState
 from app.ai.mcp_tool_catalog import McpToolCatalog, ToolDescriptor
 from app.ai.tool_context import ToolContext
-from tests.tool_search_fakes import FakeClientCatalog
 from app.ai.tool_search_tool import (
     ToolSearchOutput,
     _execute_tool_search,
     create_tool_search_tool,
     tool_search,
 )
+from tests.tool_search_fakes import FakeClientCatalog
 
 
 @pytest.fixture
