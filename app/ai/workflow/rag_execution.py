@@ -873,6 +873,7 @@ class ProductionRagRuntime:
                 evidence_token_counter=budget.token_counter,
                 evidence_provider=budget.provider,
                 evidence_model=budget.model,
+                allocate_id=scope.allocator.allocate if scope else None,
             )
             budget.consume(search.consumed_tokens)
             artifacts.append(search.artifact)

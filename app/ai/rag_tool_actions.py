@@ -4,13 +4,13 @@ import contextlib
 import json
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
 from langchain_core.messages import ToolMessage
 
-from app.ai.token_counter import TokenCounter
 from app.ai.tool_execution import apply_tool_output_offload, build_tool_artifact
 from app.ai.utils import make_json_safe
 from app.observability.rag import rag_metrics
@@ -344,6 +344,7 @@ async def execute_search_documents_action(
     evidence_provider: str = "gemini",
     evidence_model: str = "gemini-2.5-flash",
     evidence_token_counter: Any | None = None,
+    allocate_id: Callable[[], str] | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     """
     Execute one search_documents action.
@@ -381,6 +382,9 @@ async def execute_search_documents_action(
             evidence,
         )
 
+    candidates = []
+    repository = None
+    scope = None
     try:
         if action == DocumentAction.SCAN_ALL.value:
             if conversation_id:
@@ -430,18 +434,19 @@ async def execute_search_documents_action(
                     max_chunks=max_chunks,
                 )
                 if window:
-                    chunks = window.get("chunks", [])
-                    chunk_text = "\n\n".join(
-                        f"[Chunk {chunk['chunk_index']}]\n{chunk['content']}" for chunk in chunks
-                    )
-                    next_start = window.get("next_start_chunk")
-                    result = f"DOCUMENT CHUNKS ({document_id}):\n\n{chunk_text}"
-                    if next_start is not None:
-                        result += f"\n\n[next_start_chunk={next_start}]"
+                    # The scoped window is already bounded. Do not expand its neighbors.
+                    candidates = [
+                        {
+                            **chunk,
+                            "document_id": document_id,
+                            "metadata": {"next_start_chunk": window.get("next_start_chunk")},
+                        }
+                        for chunk in window["chunks"]
+                    ]
                     evidence["document"] = {
-                        **window,
-                        "document_id": document_id,
+                        key: value for key, value in window.items() if key != "chunks"
                     }
+                    evidence["document"]["document_id"] = document_id
                     if str(document_ref) != document_id:
                         evidence["document"]["requested_reference"] = str(document_ref)
                 else:
@@ -489,13 +494,7 @@ async def execute_search_documents_action(
                         "chunk_repository",
                         None,
                     )
-                    assembler = EvidenceAssembler(
-                        token_counter=evidence_token_counter or TokenCounter(),
-                        provider=evidence_provider,
-                        model=evidence_model,
-                        repository=repository,
-                        metrics=rag_metrics,
-                    )
+                    candidates = search_results
                     try:
                         typed_conversation_id: Any = UUID(str(conversation_id))
                     except (TypeError, ValueError, AttributeError):
@@ -504,15 +503,6 @@ async def execute_search_documents_action(
                         user_id=str(user_id),
                         conversation_id=typed_conversation_id,
                     )
-                    pack = await assembler.assemble_exact(
-                        question or str(query),
-                        search_results[:10],
-                        subquestions=subquestions,
-                        max_tokens=evidence_max_tokens,
-                        scope=scope,
-                    )
-                    result = pack.to_tool_text()
-                    evidence.update(pack.to_dict())
                     if attached_count:
                         evidence["images_attached"] = attached_count
                 else:
@@ -637,6 +627,25 @@ async def execute_search_documents_action(
                 hint="Use one of the supported document exploration actions from the tool schema.",
             )
 
+        if candidates:
+            assembler = EvidenceAssembler(
+                token_counter=evidence_token_counter,
+                provider=evidence_provider,
+                model=evidence_model,
+                repository=repository,
+                metrics=rag_metrics,
+                allocate_id=allocate_id,
+            )
+            pack = await assembler.assemble_exact(
+                question or str(tool_args.get("query") or ""),
+                candidates,
+                subquestions=subquestions,
+                max_tokens=evidence_max_tokens,
+                scope=scope,
+            )
+            evidence.update(pack.to_dict())
+            result = evidence["tool_text"]
+
     except Exception as exc:
         # Logged, not forwarded: a raw driver or vector-store message can carry
         # hosts, SQL, and internal ids the model has no use for.
@@ -678,6 +687,7 @@ async def execute_rag_search_tool_call(
     evidence_token_counter: Any,
     evidence_provider: str,
     evidence_model: str,
+    allocate_id: Callable[[], str] | None = None,
 ) -> RagSearchToolOutcome:
     """Run one ``search_documents`` call and package its result.
 
@@ -707,6 +717,7 @@ async def execute_rag_search_tool_call(
         evidence_provider=evidence_provider,
         evidence_model=evidence_model,
         evidence_token_counter=evidence_token_counter,
+        allocate_id=allocate_id,
     )
 
     parsed_error: dict[str, Any] | None = None

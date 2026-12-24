@@ -101,9 +101,7 @@ def extract_rag_artifact_views(metadata: dict[str, Any] | None) -> list[RAGArtif
         evidence = (
             artifact.get("rag_evidence") if isinstance(artifact.get("rag_evidence"), dict) else {}
         )
-        chunks = tuple(
-            _build_chunk_views(evidence.get("chunks") if isinstance(evidence, dict) else None)
-        )
+        chunks = tuple(_build_chunk_views(evidence.get("records") or evidence.get("chunks")))
         documents = tuple(
             _build_document_views(evidence.get("documents") if isinstance(evidence, dict) else None)
         )
@@ -135,8 +133,8 @@ def _format_page_label(chunk: dict[str, Any]) -> str | None:
     page_start = chunk.get("page_start")
     page_end = chunk.get("page_end")
     if page_start or page_end:
-        start = page_start if page_start is not None else "?"
-        end = page_end if page_end is not None else "?"
+        start = page_start or page_end
+        end = page_end or page_start
         if start == end:
             return f"p. {start}"
         return f"pp. {start}-{end}"
@@ -182,7 +180,7 @@ def _build_chunk_views(raw_chunks: Any) -> list[RAGChunkView]:
         chunk_views.append(
             RAGChunkView(
                 rank=rank,
-                source=_string_value(chunk.get("source") or "unknown"),
+                source=_string_value(chunk.get("filename") or chunk.get("source") or "unknown"),
                 score=score,
                 document_id=_string_value(chunk.get("document_id")).strip() or None,
                 chunk_id=_string_value(chunk.get("chunk_id")).strip() or None,

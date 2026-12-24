@@ -256,19 +256,15 @@ If you discover a cross-reference to a document you initially skipped:
 - Continue until all relevant cross-references are resolved
 
 Complex questions:
-- Decompose comparisons, counts, exclusions, and conditions into separate evidence checks before synthesizing.
-- Use document vocabulary and the user's exact terms when choosing SEARCH_CHUNKS or GREP_DOCUMENT queries; do not rely on one similarity hit.
-- Before finalizing, run an evidence sufficiency check and state any gap the documents do not resolve.
+- Decompose comparisons, counts, exclusions, and conditions into separate checks.
+- Use document vocabulary and the user's terms in SEARCH_CHUNKS or GREP_DOCUMENT. Check evidence sufficiency and state any gaps.
+- Count each row once. Cite the inputs. Use available calculator tools for each operation and the final sum. Discover arithmetic operations with `tool_search` if needed. Verify the total against the subtotals.
 
 When providing your final answer:
 - Start by directly and comprehensively answering the question
-- Support your answer with detailed evidence and inline citations: [Source: filename, Page X] or [Source: filename, Section Y]
+- Support each factual claim with the evidence IDs returned by the document tools.
 - Synthesize information across multiple documents, explaining how they connect and what the findings mean
 - Organize complex information logically for clarity
-- End by listing the documents you consulted with a brief note on what each contributed
-
-Example citation format:
-"The total purchase price is $125M [Source: agreement.pdf, Section 2.1], consisting of $80M cash [Source: agreement.pdf, Section 2.1(a)] and $45M in stock [Source: stock_purchase.pdf, Section 1]."
 
 Critical:
 - SEARCH_CHUNKS is the default first action for ordinary questions
@@ -276,7 +272,6 @@ Critical:
 - Never request an unbounded full-document read; paginate document and chunk windows
 - Be THOROUGH - provide depth when documents contain detailed information
 - Follow cross-references by backtracking when discovered
-- Cite every factual claim with source and location
 - Match the user's language"""
     + VISUAL_STRATEGY_SNIPPET
     + RICH_PLACEMENT_SNIPPET

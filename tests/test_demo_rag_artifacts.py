@@ -1,6 +1,24 @@
 from app.ui.rag_artifacts import extract_rag_artifact_views
 
 
+def test_read_document_shows_the_cited_record_and_its_filename():
+    record = {"filename": "hours.txt", "content": "Opens at noon", "page_start": 2}
+    [view] = extract_rag_artifact_views(
+        {
+            "tool_artifacts": [
+                {
+                    "tool": "search_documents",
+                    "args": {"action": "read_document"},
+                    "output": "Evidence",
+                    "rag_evidence": {"records": [record]},
+                }
+            ]
+        }
+    )
+    [chunk] = view.chunks
+    assert (chunk.source, chunk.content, chunk.page_label) == ("hours.txt", "Opens at noon", "p. 2")
+
+
 def test_extract_rag_artifact_views_returns_search_documents_outputs():
     metadata = {
         "tool_artifacts": [

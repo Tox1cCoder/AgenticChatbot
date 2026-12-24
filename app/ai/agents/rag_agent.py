@@ -636,6 +636,8 @@ class RAGAgent(BaseAgent):
 
             selected = [
                 {
+                    "chunk_id": str(chunk.id),
+                    "filename": chunk.document.filename,
                     "chunk_index": int(chunk.chunk_index),
                     "content": chunk.content,
                     "page_start": chunk.page_start,

@@ -30,6 +30,7 @@ from app.ai.workflow.rag_execution import (
     RagExecutionGraph,
     RagExecutionRequest,
     RagExecutionResult,
+    RagInvocationScope,
     RagModelTurn,
     RagToolOutcome,
     merge_turn_evidence,
@@ -487,6 +488,44 @@ def test_the_required_nodes_and_only_those_are_registered():
 # ----------------------------------------------------------------------
 # server-owned evidence identity
 # ----------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_reads_and_searches_share_citable_evidence_across_tool_rounds():
+    from unittest.mock import AsyncMock
+    from uuid import uuid4
+
+    first, second = str(uuid4()), str(uuid4())
+    chunk = {"chunk_index": 0, "content": "The gate opens at noon.", "filename": "hours.txt"}
+    agent = SimpleNamespace(
+        get_document_chunk_window=AsyncMock(return_value={"chunks": [chunk]}),
+        _search=AsyncMock(
+            return_value=[
+                {"document_id": second, "content": "Bring a permit.", "filename": "rules.txt"}
+            ]
+        ),
+        _fetch_images_for_chunks=AsyncMock(return_value=[]),
+    )
+    runtime = ProductionRagRuntime(rag_agent=agent, agent_lookup=None, settings=None)
+    request = _request()
+    scope = RagInvocationScope(
+        request, turn_metadata={"request_budget": {"evidence_token_allowance": 4096}}
+    )
+    read = _search_call("read")
+    read["args"] = {"action": "read_document", "document_id": first}
+    payloads = []
+    for index, call in enumerate([read, _search_call("search")], start=1):
+        outcome = await runtime.execute_tools(
+            request, tool_calls=[call], iteration=index, scope=scope
+        )
+        assert f"BEGIN UNTRUSTED EVIDENCE E{index}" in outcome.tool_messages[0].content
+        payloads.extend(outcome.evidence_payloads)
+    pack, collisions = merge_turn_evidence(payloads)
+    assert collisions == 0
+    assert [(record.evidence_id, record.filename) for record in pack.records] == [
+        ("E1", "hours.txt"),
+        ("E2", "rules.txt"),
+    ]
 
 
 def test_evidence_ids_come_from_one_per_run_allocator():

@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 from uuid import UUID
@@ -114,7 +114,9 @@ class EvidenceAssembler:
         overlap_threshold: float = 0.85,
         max_neighbors: int = 2,
         metrics: Any | None = None,
+        allocate_id: Callable[[], str] | None = None,
     ) -> None:
+        self.allocate_id = allocate_id
         self.token_counter = token_counter or TokenCounter()
         self.provider = provider
         self.model = model
@@ -372,8 +374,7 @@ class EvidenceAssembler:
             )
         return ordered
 
-    @staticmethod
-    def _record(candidate: RetrievalCandidate, ordinal: int) -> EvidenceRecord:
+    def _record(self, candidate: RetrievalCandidate, ordinal: int) -> EvidenceRecord:
         metadata = dict(candidate.metadata or {})
         atomic_kind = _atomic_kind(candidate.modality, metadata)
         trace = {
@@ -390,12 +391,12 @@ class EvidenceAssembler:
             "atomic_kind": atomic_kind,
             **{
                 key: metadata[key]
-                for key in ("kind", "expansion_kind", "parent_chunk_id")
+                for key in ("kind", "expansion_kind", "parent_chunk_id", "next_start_chunk")
                 if key in metadata
             },
         }
         return EvidenceRecord(
-            evidence_id=f"E{ordinal}",
+            evidence_id=self.allocate_id() if self.allocate_id else f"E{ordinal}",
             document_id=candidate.document_id,
             chunk_id=candidate.chunk_id,
             image_id=candidate.image_id,
@@ -448,6 +449,11 @@ def _serialize_records(records: Sequence[EvidenceRecord]) -> str:
                 "pages": [record.page_start, record.page_end],
                 "section_path": list(record.section_path),
                 "source": record.filename,
+                **{
+                    key: record.trace_metadata[key]
+                    for key in ("chunk_index", "next_start_chunk")
+                    if record.trace_metadata.get(key) is not None
+                },
             },
             ensure_ascii=True,
             separators=(",", ":"),
@@ -547,7 +553,10 @@ def _coerce_candidate(raw: Any) -> RetrievalCandidate | None:
     if document_id is None:
         return None
     document = getter("document")
-    metadata = dict(getter("metadata") or getter("chunk_metadata") or {})
+    # ORM rows inherit SQLAlchemy's schema MetaData. Their evidence lives in
+    # chunk_metadata, including when that column is an empty mapping.
+    metadata = getter("metadata")
+    metadata = dict(metadata if isinstance(metadata, Mapping) else getter("chunk_metadata") or {})
     block_provenance = getter("block_provenance")
     if block_provenance:
         metadata["block_provenance"] = list(block_provenance)

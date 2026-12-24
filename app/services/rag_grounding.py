@@ -80,7 +80,7 @@ REASON_UNSTRUCTURED_ANSWER = "unstructured_answer"
 
 GROUNDED_ANSWER_CITATION_INSTRUCTIONS = """
 
-GROUNDED CITATION FORMAT (REQUIRED — overrides the [Source: filename, Page X] example above):
+GROUNDED CITATION FORMAT (REQUIRED):
 - End every factual sentence with one or more evidence markers, for example [E1] or [E1][E3].
 - Cite only evidence ids that the server framed in this turn's BEGIN/END UNTRUSTED EVIDENCE blocks.
 - Never invent an evidence id, filename, page or section. The server renders source names and pages

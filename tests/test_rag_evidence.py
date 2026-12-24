@@ -450,6 +450,25 @@ def test_production_atomic_metadata_is_omitted_whole(metadata: dict) -> None:
     assert pack.truncated_count == 0
 
 
+@pytest.mark.parametrize("chunk_metadata", [{}, {"kind": "paragraph"}])
+def test_expansion_uses_chunk_data_instead_of_sqlalchemy_metadata(chunk_metadata) -> None:
+    from app.models.document import Document
+    from app.models.document_chunk import DocumentChunk
+
+    row = DocumentChunk(
+        id=UUID(int=2),
+        document_id=UUID(int=1),
+        document=Document(filename="stock.xlsx"),
+        content="Five items at six dollars each.",
+        chunk_index=1,
+        chunk_metadata=chunk_metadata,
+    )
+    pack = _assembler().assemble("stock", [row], max_tokens=1024)
+    [record] = pack.records
+    assert record.filename == "stock.xlsx"
+    assert record.trace_metadata.get("kind") == chunk_metadata.get("kind")
+
+
 def test_expansion_row_carries_production_block_provenance_atomically() -> None:
     row = SimpleNamespace(
         id=UUID(int=1),

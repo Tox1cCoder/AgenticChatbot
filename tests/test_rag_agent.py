@@ -109,6 +109,14 @@ def test_agentic_rag_forwards_run_config_to_model_invocation():
     assert captured["run_config"] is run_config
 
 
+def test_document_calculations_use_tools_and_cite_the_inputs():
+    from app.ai.prompts import AGENTIC_RAG_SYSTEM_PROMPT
+
+    prompt = AGENTIC_RAG_SYSTEM_PROMPT.lower()
+    assert "calculator" in prompt and "tool_search" in prompt
+    assert "cite the inputs" in prompt
+
+
 def test_search_tool_schema_does_not_carry_server_context():
     """server-owned context (user_id, conversation_id) must live outside the model-facing schema."""
     from app.ai.schemas import SearchDocumentsInput
@@ -381,6 +389,8 @@ def test_get_document_preview_uses_a_bounded_scoped_chunk_window():
     chunk_repo = MagicMock()
     chunk_repo.get_window_for_scope.return_value = [
         SimpleNamespace(
+            id=uuid4(),
+            document=SimpleNamespace(filename="manual.txt"),
             content="the first chunk",
             chunk_index=0,
             page_start=1,
@@ -388,6 +398,8 @@ def test_get_document_preview_uses_a_bounded_scoped_chunk_window():
             section_path=[],
         ),
         SimpleNamespace(
+            id=uuid4(),
+            document=SimpleNamespace(filename="manual.txt"),
             content="the second chunk",
             chunk_index=1,
             page_start=1,
@@ -509,6 +521,8 @@ def test_chunk_window_has_no_next_cursor_when_page_ends_at_eof():
     chunk_repo = MagicMock()
     chunk_repo.get_window_for_scope.return_value = [
         SimpleNamespace(
+            id=uuid4(),
+            document=SimpleNamespace(filename="manual.txt"),
             content=f"chunk {index}",
             chunk_index=index,
             page_start=1,
@@ -532,6 +546,9 @@ def test_chunk_window_has_no_next_cursor_when_page_ends_at_eof():
         )
 
     assert result is not None
+    assert result["chunks"][0]["filename"] == "manual.txt"
+    first_chunk = chunk_repo.get_window_for_scope.return_value[0]
+    assert result["chunks"][0]["chunk_id"] == str(first_chunk.id)
     assert result["next_start_chunk"] is None
     chunk_repo.has_chunk_after_for_scope.assert_called_once_with(
         document_id,
@@ -759,6 +776,7 @@ def test_search_documents_action_read_document_resolves_filename_reference():
                 "start_chunk": 3,
                 "max_chunks": 1,
             },
+            evidence_max_tokens=4096,
             context={},
             max_agentic_images=6,
             user_id="user-1",
@@ -1033,6 +1051,37 @@ def _build_agentic_invocation_agent():
     agent.mcp_manager = None
     agent._tools_generation_seen = -1
     return agent
+
+
+def test_cold_catalog_loads_input_limit_before_budgeting_document_evidence():
+    from unittest.mock import AsyncMock
+
+    from langchain_core.messages import HumanMessage
+
+    from app.core.runtime_modeling import ResolvedRuntimeModelConfig
+
+    agent = _build_agentic_invocation_agent()
+    user_id = uuid4()
+    model = "new-catalog-only-model"
+    snapshot = AsyncMock(return_value={"models": [{"id": model, "max_input_tokens": 32000}]})
+    agent.runtime_model_resolver = SimpleNamespace(get_provider_snapshot=snapshot)
+    runtime = ResolvedRuntimeModelConfig(
+        agent_key="rag", provider="gemini", model=model, temperature=1.0,
+        api_key=None, key_source="env", source="default",
+        context_window={"known": False, "max_input_tokens": None},
+    )
+    result = asyncio.run(
+        agent._preflight_model_request(
+            runtime,
+            system_messages=[],
+            history_messages=[],
+            current_messages=[HumanMessage(content="Read the documents.")],
+            user_id=str(user_id),
+            authoritative_allowance=True,
+        )
+    )
+    snapshot.assert_awaited_once_with(user_id, "gemini")
+    assert result is not None and 0 < result.evidence_token_allowance < 32000
 
 
 def test_rag_agent_exposes_invoke_agentic_rag_model():
