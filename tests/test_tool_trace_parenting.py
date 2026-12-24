@@ -57,14 +57,19 @@ class _Provider(BaseTool):
 
 
 @pytest.mark.asyncio
-async def test_nested_provider_is_child_of_product_tool_without_langsmith() -> None:
+@pytest.mark.parametrize("sync", [False, True])
+async def test_nested_provider_is_child_of_product_tool_without_langsmith(sync: bool) -> None:
     provider = _Provider()
 
     async def product(query: str) -> str:
         return await provider.ainvoke({"query": query})
 
+    def sync_product(query: str) -> str:
+        return provider.invoke({"query": query})
+
     tool = StructuredTool.from_function(
-        coroutine=product,
+        func=sync_product if sync else None,
+        coroutine=None if sync else product,
         name="product_tool",
         description="Calls one provider.",
     )
