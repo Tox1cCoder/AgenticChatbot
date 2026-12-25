@@ -430,8 +430,7 @@ python scripts/reindex_embeddings.py --all --continue-on-error
 Review failures and compare the new collection's point count with the number
 of indexed chunks before retiring the old collection. Consult the
 [RAG rollout runbook](docs/rag-rollout-runbook.md) before enabling optional
-retrieval features and the [scaling guide](docs/rag-scale-runbook.md) for
-larger deployments.
+retrieval features.
 
 </details>
 

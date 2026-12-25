@@ -63,9 +63,7 @@ log.md
 *.tmp
 tasksync
 
-# RAG benchmark/experiment output (scripts/benchmark_rag.py,
-# scripts/experiment_embedding_dimensions.py). These are real-run artifacts,
-# never fixtures -- they must never be committed by an unqualified `git add`.
+# Local run artifacts
 /artifacts/
 
 # Storage (user uploaded content: chat images, document images, parse

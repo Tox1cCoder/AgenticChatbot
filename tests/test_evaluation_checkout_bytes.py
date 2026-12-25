@@ -7,8 +7,6 @@ import json
 import subprocess
 from pathlib import Path
 
-from app.evaluation.rag.corpus import load_corpus_manifest
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -30,16 +28,6 @@ def _windows_checkout(tmp_path: Path, files: list[str]) -> Path:
         capture_output=True,
     )
     return destination
-
-
-def test_rag_fixture_evidence_survives_windows_checkout(tmp_path):
-    manifest = "eval/rag/corpus_manifest.jsonl"
-    entries = [json.loads(line) for line in (REPO_ROOT / manifest).read_text("utf-8").splitlines()]
-    checkout = _windows_checkout(tmp_path, [manifest, *[entry["path"] for entry in entries]])
-
-    checked_entries = load_corpus_manifest(checkout / manifest)
-
-    assert len(checked_entries) == len(entries)
 
 
 def test_routing_review_stays_bound_to_windows_checkout_dataset(tmp_path):

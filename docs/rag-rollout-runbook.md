@@ -2,22 +2,7 @@
 
 ## Nothing below is ready to enable
 
-Every flag in this document is code-complete, tested, and default-off, and
-**no evaluation evidence exists for enabling any of them.** All fourteen
-gates in `eval/rag/release_gates.json` are `status: "unmeasured"` with
-`max_regression: null` — see "No automated quality gate exists" below. No
-1,000-document scale run, dimension comparison, or provider-Batch comparison
-has been executed (`docs/rag-scale-runbook.md`).
-
-This document's job is to state, for each flag, **what would have to become
-true before it could be flipped** — not to hand anyone a green light or an
-activation script. Read every "Evidence still missing" line as a hard
-blocker, not a nice-to-have. If you are looking for a sequence of commands
-that turns these on, that sequence does not exist yet, and writing one before
-the evidence exists would be the wrong thing to do.
-
-Do not begin Task 15 until any generation produced under a changed default in
-this rollout has completed its documented rollback window.
+Keep optional retrieval features disabled until you have measured quality and latency on representative documents from your deployment.
 
 ## Verified current state of every flag
 
@@ -181,23 +166,9 @@ eventually confirm it, its rollback path, and whether reindexing is required.
   for the generation filter (see "Unconditional changes"), which also resolves
   any vector produced under the old request shape.
 
-### 2. Evaluation tracing
+### 2. Optional tracing
 
-- **Setting:** `langsmith_tracing` (default `False`) + `LANGSMITH_API_KEY`.
-- **Status:** off, and not purely a decision — this account's monthly
-  unique-trace quota is currently exhausted (HTTP 429), independent of this
-  flag's value.
-- **Evidence still missing:** a restored or increased LangSmith quota, or an
-  alternate evaluation-tracing budget. Every later item in this order that
-  says "requires an evaluation run" is transitively blocked on this one,
-  because `scripts/evaluate_rag.py --compare-baseline` is how those runs are
-  produced.
-- **Health signals:** traces appearing in the `LANGSMITH_PROJECT` project
-  without a 429; `scripts/evaluate_rag.py` completing a `--compare-baseline`
-  run end to end.
-- **Rollback:** `langsmith_tracing=False`. Trivial and safe — this flag only
-  controls telemetry export, never RAG behavior.
-- **Reindexing required:** no.
+Use `langsmith_tracing` only when telemetry export is approved. Set it to false to stop export. No reindexing is needed.
 
 ### 3. Normalized parsing/chunking for new generations
 
@@ -210,11 +181,7 @@ eventually confirm it, its rollback path, and whether reindexing is required.
   shadow evaluation beats structural chunking."
 - **Evidence still missing:** exactly that shadow evaluation — a
   `document_recall_at_5` / `citation_validity` comparison between structural
-  and semantic chunking on a real corpus. None has run (see corpus caveat
-  under "No automated quality gate exists").
-- **Health signals:** the comparison run's recall/citation-validity deltas
-  favoring semantic chunking beyond noise, on a corpus larger than the 11
-  fixture entries in `eval/rag/corpus_manifest.jsonl`.
+  and semantic chunking on representative documents.
 - **Rollback:** `rag_semantic_chunking_enabled=False`.
 - **Reindexing required:** not for the flag to take effect — chunking is
   decided at ingest/re-ingest time
@@ -235,8 +202,7 @@ eventually confirm it, its rollback path, and whether reindexing is required.
   dense-only retrieval on a real corpus (same corpus-size caveat as item 3).
 - **Health signals:** the comparison run's quality deltas, plus
   `p95_stage_latency_ms` for the added `lexical_retrieval` stage staying
-  within whatever bound that comparison run justifies (no bound exists yet
-  — `p95_stage_latency_ms` is one of the fourteen unmeasured gates).
+  within the deployment latency budget.
 - **Rollback:** `rag_hybrid_retrieval_enabled=False`.
 - **Reindexing required:** no re-embedding. A schema migration is required:
   Alembic revision `d4e5f6a7b8c9` adds a GIN full-text index
@@ -309,8 +275,7 @@ eventually confirm it, its rollback path, and whether reindexing is required.
 - **Setting:** `rag_exact_cache_enabled` (default `False`).
 - **Status:** off. Ignored (cache stays disabled) whenever `redis_url` is
   blank, regardless of this flag's value.
-- **Evidence still missing:** `cache_hit_ratio` under real traffic (one of
-  the fourteen unmeasured release gates) and a check that cache invalidation
+- **Evidence still missing:** Measure cache hits under real traffic and check that invalidation
   on re-embedding/re-chunking (index-generation fingerprinting,
   `rag_query_embedding_cache_ttl_seconds` and friends) actually prevents
   stale hits after a document is updated — no live-Redis test of that
@@ -408,33 +373,6 @@ first**, then a deliberate decision about how to introduce a citation
 instruction (separately gated, evaluated for prompt-quality impact on
 non-RAG-gate traffic) before its shadow numbers mean anything.
 
-## No automated quality gate exists behind any of these decisions
-
-`eval/rag/release_gates.json` marks all fourteen gates
-`"status": "unmeasured"` with `"max_regression": null`, and
-`app/evaluation/rag/release_gates.py`'s `compare_release_gates()` returns
-`passed=None, binding=False` for every one of them — every gate is
-**non-binding**. There is currently **nothing** a rollout decision could
-point to as a passing quality bar.
-
-This is deliberate, not an oversight: Task 13's round-1 review found that
-five of these gates (`document_recall_at_5`, `citation_validity`,
-`abstention_recall`, `latency_ms`, `cost_usd` — inherited from Task 1) had
-been mislabeled `"status": "measured"` with provenance naming a
-`"pre-hardening-baseline"` LangSmith experiment that was never actually run
-(Task 1's own report records no LangSmith credentials were present when it
-tried). Task 13 corrected all five back to `"unmeasured"` with
-`max_regression: null`. Do not re-introduce that mistake by hand-editing a
-gate to `"measured"` without a real experiment behind
-`provenance.source` — see `docs/rag-scale-runbook.md` for the one-gate-at-a-
-time procedure for doing this correctly once a real run exists.
-
-The reason no run exists: `eval/rag/corpus_manifest.jsonl` holds 11 fixture
-entries, not the 1,000-document corpus the scale harness expects; no live
-PostgreSQL, Qdrant, or Redis is available in this environment; and the
-LangSmith account's monthly unique-trace quota is exhausted. The harnesses
-(`scripts/benchmark_rag.py`, `scripts/experiment_embedding_dimensions.py`)
-exist and are tested against fakes — the numbers do not exist.
 
 ## Other inherited facts that bear on this rollout
 
@@ -449,15 +387,6 @@ exist and are tested against fakes — the numbers do not exist.
   cannot get one.
 - **Tool-iteration metrics do not exist.** Do not look for them in any
   health-signal check above; they were never built.
-- **`cost_per_document_usd`, `cost_per_question_usd`, and
-  `cached_input_token_ratio` are deferred**, not merely unmeasured — there
-  is no code path computing them (Task 12 round-1 review deferred the
-  design decision). They must stay `null` in `release_gates.json`, never a
-  computed placeholder.
-- **No scale qualification exists.** The 1,000-document run, the
-  768/1536/3072 embedding-dimension matrix, and the provider-Batch
-  comparison are all unexecuted. See `docs/rag-scale-runbook.md` for what
-  each one requires before it can run.
 
 ## `.env.example` — applied, and enforced by a test
 

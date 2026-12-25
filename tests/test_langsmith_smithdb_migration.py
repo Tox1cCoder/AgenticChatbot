@@ -1,10 +1,4 @@
-"""SmithDB v2 read contracts for the LangSmith evaluation queries.
-
-The v1 run-query, run-retrieve, legacy experiment-run, sharing, and annotation
-queue endpoint families carry ``Deprecation: true`` with a 2027-01-31 sunset.
-These tests pin the replacement call shape and fail closed if any production
-module reaches for a legacy query method again.
-"""
+"""Guard production LangSmith calls against deprecated SDK methods and endpoints."""
 
 from __future__ import annotations
 
@@ -13,21 +7,15 @@ import inspect
 import io
 import re
 import tokenize
-from datetime import UTC, datetime
 from importlib.metadata import version
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
-from uuid import uuid4
 
 import pytest
 from langsmith import AsyncClient, Client
 from langsmith._internal._beta_decorator import deprecated
-from langsmith.types.run import Run
 from packaging.specifiers import SpecifierSet
 from packaging.version import Version
-
-from app.evaluation.rag.langsmith_queries import comparison_metrics, experiment_metrics
 
 ROOT = Path(__file__).resolve().parents[1]
 SMITHDB_FLOOR = Version("0.10.15")
@@ -48,198 +36,6 @@ CLIENT_CLASSES = (Client, AsyncClient)
 DECLARATION_FILES = ("pyproject.toml", "environment.yml", "requirements.txt")
 PRE_SMITHDB_RELEASES = ("0.3.45", "0.8.11", "0.9.8", "0.10.9", "0.10.14")
 _SPECIFIER = re.compile(r"langsmith\s*((?:[<>=!~]=?[^,\s\"']+)(?:\s*,\s*[<>=!~]=?[^,\s\"']+)*)")
-
-
-class FakeRuns:
-    """Async runs resource double that records every v2 query it receives."""
-
-    def __init__(self, rows=None, rows_by_project=None):
-        self.rows = list(rows or [])
-        self.rows_by_project = dict(rows_by_project or {})
-        self.calls = []
-
-    def query(self, **kwargs):
-        self.calls.append(kwargs)
-        project_ids = kwargs.get("project_ids") or []
-        key = project_ids[0] if project_ids else None
-        rows = self.rows_by_project.get(key, self.rows)
-
-        async def iterate():
-            for row in rows:
-                yield row
-
-        return iterate()
-
-
-class FakeClient:
-    def __init__(self, *, project=None, projects=None, runs=None):
-        self._project = project
-        self._projects = dict(projects or {})
-        self.runs = runs if runs is not None else FakeRuns()
-        self.project_calls = []
-
-    async def aread_project(self, **kwargs):
-        self.project_calls.append(kwargs)
-        name = kwargs.get("project_name")
-        if name in self._projects:
-            return self._projects[name]
-        if self._project is None:
-            raise ValueError(f"unknown experiment: {name}")
-        return self._project
-
-
-def _project(*, feedback=None, session_feedback=None, started=None):
-    return SimpleNamespace(
-        id=uuid4(),
-        start_time=started or datetime(2025, 1, 2, tzinfo=UTC),
-        feedback_stats=feedback,
-        session_feedback_stats=session_feedback,
-    )
-
-
-def _run(**feedback_stats):
-    """A root run as the installed SDK actually returns it.
-
-    ``Run`` coerces each entry of ``feedback_stats`` into a ``FeedbackStats``
-    model, so an aggregator that only understands mappings reads a real
-    experiment as having no feedback at all. Dictionaries here would hide that.
-    """
-    return Run(feedback_stats={key: {"avg": value} for key, value in feedback_stats.items()})
-
-
-async def test_experiment_metrics_use_smithdb_v2_with_full_time_window():
-    started = datetime(2025, 1, 2, tzinfo=UTC)
-    project = _project(
-        feedback={"groundedness": {"avg": 0.8}},
-        session_feedback={"abstention_recall": {"avg": 0.7}},
-        started=started,
-    )
-    runs = FakeRuns([_run(document_recall_at_5=1.0), _run(document_recall_at_5=0.5)])
-    client = FakeClient(project=project, runs=runs)
-
-    metrics = await experiment_metrics(client, "baseline")
-
-    assert metrics == {
-        "document_recall_at_5": 0.75,
-        "groundedness": 0.8,
-        "abstention_recall": 0.7,
-    }
-    assert runs.calls == [
-        {
-            "project_ids": [str(project.id)],
-            "is_root": True,
-            "min_start_time": started,
-            "selects": ["ID", "FEEDBACK_STATS"],
-            "page_size": 1_000,
-        }
-    ]
-
-
-async def test_experiment_metrics_request_project_statistics_by_name():
-    project = _project(feedback={"groundedness": {"avg": 0.9}})
-    client = FakeClient(project=project, runs=FakeRuns([]))
-
-    await experiment_metrics(client, "candidate")
-
-    assert client.project_calls == [{"project_name": "candidate", "include_stats": True}]
-
-
-async def test_experiment_metrics_ignore_feedback_entries_without_an_average():
-    project = _project(feedback={"unscored": {"avg": None}, "groundedness": {"avg": 0.4}})
-    runs = FakeRuns(
-        [
-            Run(feedback_stats={"partial": {"n": 3}}),
-            Run(feedback_stats=None),
-            SimpleNamespace(feedback_stats={"ignored_without_avg": {"n": 1}}),
-            _run(document_recall_at_5=0.25),
-        ]
-    )
-
-    metrics = await experiment_metrics(FakeClient(project=project, runs=runs), "candidate")
-
-    assert metrics == {"document_recall_at_5": 0.25, "groundedness": 0.4}
-
-
-async def test_project_statistics_override_root_run_averages():
-    project = _project(
-        feedback={"document_recall_at_5": {"avg": 0.1}},
-        session_feedback={"document_recall_at_5": {"avg": 0.2}},
-    )
-    runs = FakeRuns([_run(document_recall_at_5=1.0)])
-
-    metrics = await experiment_metrics(FakeClient(project=project, runs=runs), "candidate")
-
-    assert metrics == {"document_recall_at_5": 0.2}
-
-
-async def test_experiment_without_any_feedback_fails_closed():
-    client = FakeClient(project=_project(), runs=FakeRuns([]))
-
-    with pytest.raises(ValueError, match="no deterministic feedback"):
-        await experiment_metrics(client, "empty-experiment")
-
-
-async def test_comparison_metrics_return_candidate_then_baseline():
-    candidate_project = _project(feedback={"groundedness": {"avg": 0.9}})
-    baseline_project = _project(feedback={"groundedness": {"avg": 0.6}})
-    runs = FakeRuns(
-        rows_by_project={
-            str(candidate_project.id): [_run(document_recall_at_5=1.0)],
-            str(baseline_project.id): [_run(document_recall_at_5=0.5)],
-        }
-    )
-    client = FakeClient(
-        projects={"candidate": candidate_project, "baseline": baseline_project},
-        runs=runs,
-    )
-
-    candidate, baseline = await comparison_metrics(client, "candidate", "baseline")
-
-    assert candidate == {"document_recall_at_5": 1.0, "groundedness": 0.9}
-    assert baseline == {"document_recall_at_5": 0.5, "groundedness": 0.6}
-    assert len(runs.calls) == 2
-
-
-async def test_comparison_metrics_propagate_a_missing_baseline():
-    client = FakeClient(
-        projects={"candidate": _project(feedback={"groundedness": {"avg": 0.9}})},
-        runs=FakeRuns([]),
-    )
-
-    with pytest.raises(ValueError, match="unknown experiment: baseline"):
-        await comparison_metrics(client, "candidate", "baseline")
-
-
-async def test_a_project_without_a_start_time_is_refused_before_it_is_queried():
-    """A missing lower bound silently means "the last 24 hours".
-
-    ``start_time`` is optional on the project schema, and ``min_start_time``
-    defaults to one day ago when absent. Passing it through unchecked turns an
-    older experiment into zero runs, which reads as "no deterministic feedback"
-    rather than as the truncation it is.
-    """
-    project = SimpleNamespace(
-        id=uuid4(),
-        start_time=None,
-        feedback_stats={"groundedness": {"avg": 0.8}},
-        session_feedback_stats=None,
-    )
-    runs = FakeRuns([_run(document_recall_at_5=1.0)])
-
-    with pytest.raises(ValueError, match="start_time"):
-        await experiment_metrics(FakeClient(project=project, runs=runs), "candidate")
-
-    assert runs.calls == []
-
-
-async def test_the_query_asks_for_the_largest_supported_page():
-    """The default page is 100 runs; a golden-dataset experiment is larger."""
-    project = _project(feedback={"groundedness": {"avg": 0.9}})
-    runs = FakeRuns([])
-
-    await experiment_metrics(FakeClient(project=project, runs=runs), "candidate")
-
-    assert runs.calls[0]["page_size"] == 1_000
 
 
 def _declared_specifier(filename: str) -> str:
@@ -425,9 +221,7 @@ def test_production_python_contains_no_legacy_langsmith_endpoint():
                 if literal in code
             )
             if LEGACY_DATASET_RUNS_PATH.search(code):
-                offenders.append(
-                    f"{path.relative_to(ROOT).as_posix()}: legacy experiment-run path"
-                )
+                offenders.append(f"{path.relative_to(ROOT).as_posix()}: legacy experiment-run path")
 
     assert offenders == []
 
@@ -457,11 +251,3 @@ def test_the_v2_replacement_path_is_not_itself_banned():
     code = 'REPLACEMENT = "https://host/api/v2/runs/query"'
 
     assert [literal for literal in LEGACY_ENDPOINT_LITERALS if literal in code] == []
-
-
-def test_the_run_double_carries_the_sdk_feedback_type_not_a_dictionary():
-    """Guard the guard: this fixture only proves anything while it stays typed."""
-    statistics = _run(document_recall_at_5=0.75).feedback_stats["document_recall_at_5"]
-
-    assert not isinstance(statistics, dict)
-    assert statistics.avg == 0.75

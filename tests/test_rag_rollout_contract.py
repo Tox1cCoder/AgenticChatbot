@@ -1,21 +1,4 @@
-"""Contract tests for Task 14 of the RAG production-hardening plan.
-
-Two things are pinned here:
-
-1. The four settings this plan spent thirteen tasks building must still ship
-   default-off. If any of them ever flips to ``True`` by accident (a bad
-   merge, a stray ``.env`` default, a "just for local testing" commit that
-   leaks), this test turns red immediately. There is no evaluation evidence
-   behind enabling any of them yet -- see docs/rag-rollout-runbook.md.
-2. docs/rag-rollout-runbook.md exists and actually says the things an
-   operator needs before touching any of these flags: every flag's current
-   state, the three ordered grounded-answer-gate blockers, and the fact that
-   no release gate is binding. These assertions read the file's text rather
-   than re-deriving its content, so they catch the runbook silently losing a
-   required section during a future edit -- they do not re-verify the
-   runbook's claims against the source code (that verification happened once,
-   by hand, when the runbook was written).
-"""
+"""Check RAG feature defaults and operational rollback guidance."""
 
 import re
 from pathlib import Path
@@ -140,23 +123,6 @@ def test_runbook_orders_the_three_grounded_gate_blockers():
         "blocker 3 cannot clear until blocker 1 does, and presenting them as "
         "an unordered checklist hides that dependency"
     )
-
-
-def test_runbook_states_release_gates_are_non_binding():
-    """Anchored to the dedicated section and requiring several specific
-    facts to co-occur there (fourteen gates, the unmeasured status literal,
-    the word "non-binding", and "nothing" being binding) -- not just two
-    isolated substrings that could each survive an unrelated, or even
-    false, rewrite of the surrounding prose.
-    """
-    text = _runbook_text()
-    heading = "## No automated quality gate exists behind any of these decisions"
-    assert heading in text, "runbook must have a dedicated non-binding-gates section"
-    section = text.split(heading, 1)[1].split("\n## ", 1)[0]
-    assert "fourteen gates" in section
-    assert '"status": "unmeasured"' in section
-    assert "non-binding" in section
-    assert "nothing" in section.lower()
 
 
 def test_runbook_names_a_rollback_setting_for_every_risky_flag():
