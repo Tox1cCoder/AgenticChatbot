@@ -16,7 +16,6 @@ from app.schemas.conversation import ConversationCreate, ConversationUpdate
 from app.utils.validation.pagination_validation import validate_pagination_params
 
 MATCH_SNIPPET_LENGTH = 200
-_MATCH_SNIPPET_LEAD = 60
 
 
 def _normalize_search(search: str | None) -> str:
@@ -124,7 +123,8 @@ def _attach_match_snippets(
     snippets: dict[UUID, str] = {}
     if term and conversations:
         content = func.lower(Message.content)
-        start = func.greatest(func.strpos(content, term) - _MATCH_SNIPPET_LEAD, 1)
+        lead = max(0, MATCH_SNIPPET_LENGTH - len(term)) // 2
+        start = func.greatest(func.strpos(content, term) - lead, 1)
         statement = (
             select(
                 Message.conversation_id,
@@ -136,9 +136,7 @@ def _attach_match_snippets(
                 Message.deleted_at.is_(None),
                 content.contains(term, autoescape=True),
             )
-            .order_by(
-                Message.conversation_id, Message.created_at.desc(), Message.sequence.desc()
-            )
+            .order_by(Message.conversation_id, Message.created_at.desc(), Message.sequence.desc())
         )
         snippets = {row[0]: row[1] for row in db.execute(statement)}
     for conversation in conversations:

@@ -98,6 +98,18 @@ def test_the_newest_live_match_wins(db):
     assert result.match_snippet == "budget two"
 
 
+@pytest.mark.parametrize("length", [1, 140, 141, 200])
+def test_snippet_preserves_the_full_search_term(db, length):
+    owner = _owner(db)
+    term = "b" * length
+    _conversation(db, owner, "a" * 300 + term + "c" * 300)
+
+    [result] = _search(db, owner, term)
+
+    assert term in result.match_snippet
+    assert len(result.match_snippet) <= MATCH_SNIPPET_LENGTH
+
+
 def test_a_long_message_is_cut_around_the_match(db):
     owner = _owner(db)
     _conversation(db, owner, "A" * 500 + " budget " + "B" * 500)
