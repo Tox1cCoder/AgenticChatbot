@@ -78,12 +78,9 @@ git bundle list-heads ../chatbot-before-integration-20261224.bundle
 - [ ] Verify literal % and _, locale-sensitive text, cross-owner exclusion, deleted messages, stable second pages and unchanged unfiltered results. Run `python -m pytest -q tests/test_demo_conversation_manager.py tests/client_backend/test_conversation_routes.py tests/test_demo_live_ui_state.py`. Require a dedicated PostgreSQL check of the list query before merging.
 - [ ] **Block the branch migration.** Its revision f9a0b1c2d3e4 already belongs to `app/alembic/versions/f9a0b1c2d3e4_add_web_image_references.py`. Only propose trigram indexes if representative EXPLAIN ANALYZE results justify them. Generate a fresh revision from the current Alembic head and verify a single head.
 
-### 5. Evaluate multilingual retrieval independently
+### 5. Retrieval evaluation retired on 25 December 2026
 
-- [ ] Compare `git diff HEAD...5f4cea55 -- eval/rag/fixtures eval/rag/corpus_manifest_v2.jsonl eval/rag/golden_v2.jsonl`. Review labels and spans before scoring. Retain the v2 files as a separate candidate dataset and keep review status honest.
-- [ ] In a data-only topic, validate fixture hashes, unique IDs, referenced spans and abstentions using `app/evaluation/rag/corpus.py` and `tests/test_rag_evaluation_contracts.py`. Store dataset-specific counts in the manifest. Avoid freezing one dataset's proportions into the general validator.
-- [ ] Run `python -m pytest -q tests/test_rag_evaluation_contracts.py tests/test_rag_evaluation_metrics.py tests/test_rag_release_gates.py tests/test_rag_reranker.py`. Compare current and candidate retrieval on identical reviewed examples by language, recall, ranking, abstention and p95 latency. Keep the current deployment if there is no demonstrated improvement.
-- [ ] Keep CUDA experiments separate. Require testing on target hardware, a working existing CPU path and a reviewed model configuration before changing `app/services/rag_reranker.py` or `app/core/config.py`. Leave the old RAG loop and GPU-only loader out.
+The fixed retrieval examples, scoring code and benchmark tools were removed at the owner's request. Keep production retrieval and the independent routing checks. The experimental GPU branch is archived in the local Git bundle.
 
 ## Release and rollback
 
@@ -99,3 +96,7 @@ The main checkout and all eight linked worktrees were clean before the review. B
 - Integrated: the synchronous trace test and the matching-message excerpt in conversation search, without a migration.
 - The v2 retrieval dataset stays on `rag-multilingual-gpu-hardening`. Its labels are unreviewed, point only at whole pages, and cover eight one-page translations of one text.
 - The product and its evaluation gates name no language. Datasets choose which languages they sample.
+
+## Cleanup completed on 25 December 2026
+
+All eight reviewed local branches and their remaining linked worktrees were removed after verifying the complete history in `../chatbot-before-cleanup-20261225.bundle`. Remote branches were left unchanged. The local backup includes both previously unpublished tips. The migration chain and the receipt and search tests ran against an isolated PostgreSQL database. Search snippets now fit the full query. Device commands enforce a shared output budget.
