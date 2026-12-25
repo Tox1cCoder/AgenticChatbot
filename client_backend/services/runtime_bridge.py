@@ -414,8 +414,15 @@ class RuntimeBridgeService:
             merged_detail = dict(detail or {})
             if exc.repair is not None:
                 merged_detail["repair"] = exc.repair
+            # The wire payload repeats this message in error and error_context.
+            # Reserve the remaining third for metadata and JSON framing.
+            message, truncated = cap_tool_result(
+                exc.message, max_text_bytes=RUNTIME_MAX_MESSAGE_BYTES // 3, max_media_bytes=0
+            )
+            if truncated:
+                merged_detail["truncated"] = True
             return RuntimeErrorContext(
-                message=exc.message,
+                message=message,
                 code=exc.code,
                 detail=merged_detail or None,
             )

@@ -364,6 +364,16 @@ up to 16 MiB (`RUNTIME_MAX_MESSAGE_BYTES`, matching uvicorn's `ws_max_size`
 default); tool arguments larger than that are refused before dispatch with an
 error the model can act on, instead of dropping the device's connection.
 
+Skill commands share an 8 MiB capture budget across stdout and stderr. The
+device spools larger streams to temporary files and stops the process tree
+when their combined output exceeds the budget. A size error means the command
+may already have performed work. Check its effects before retrying. For a
+large export, have the command write to a file and return a short summary.
+
+The bridge sends skill errors twice in the same WebSocket message. It limits
+each copy to a third of the frame budget after JSON escaping and marks any
+omission in the text and in `error_context.detail.truncated`.
+
 ## There is no unbounded exception any more
 
 `_DISABLE_OUTER_TIMEOUT_ALLOWLIST` is **empty**. Every interactive tool call is

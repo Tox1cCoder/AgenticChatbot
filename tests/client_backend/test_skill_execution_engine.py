@@ -478,6 +478,27 @@ async def test_windows_skill_command_is_released_only_after_job_attachment(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stdout,stderr", [(1_000_000, 0), (0, 1_000_000), (700, 325)])
+async def test_command_output_budget_is_shared_across_streams(
+    tmp_path, monkeypatch, stdout, stderr
+):
+    monkeypatch.setattr(execution_module, "MAX_OUTPUT_BYTES", 1024)
+    skill = _skill(
+        tmp_path,
+        f"import sys\nsys.stdout.write('x' * {stdout})\nsys.stderr.write('y' * {stderr})\n",
+    )
+    # A stopped child with a full pipe must finish before the cleanup timeout.
+    async with asyncio.timeout(4):
+        envelope = await _engine(skill).execute(
+            "skill::demo-skill::run_skill_command", {"argv": ["demo-cli"]}, _context()
+        )
+    assert envelope["ok"] is False
+    assert envelope["error"]["code"] == RUNTIME_ERROR
+    assert "1024 bytes" in envelope["error"]["message"]
+    assert "xxxx" not in envelope["error"]["message"]
+
+
+@pytest.mark.asyncio
 async def test_output_larger_than_one_megabyte_is_captured_completely(tmp_path):
     skill = _skill(tmp_path, "import sys\nsys.stdout.write('x' * 1_100_000)\n")
 

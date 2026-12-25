@@ -64,10 +64,10 @@ _SKILL_TERMINAL_HINT = (
 
 
 def skill_terminal_output(exception: BaseException) -> str | None:
-    """Return the complete redacted terminal error for a skill command failure.
+    """Return the redacted terminal error received from the device.
 
     Skill command failures are the one class of client-runtime errors whose raw
-    message must reach the model verbatim (uncapped-terminal-errors design).
+    message must reach the model verbatim after runtime redaction.
     Returns ``None`` unless the exception is a structured client-runtime
     failure whose ``qualified_tool_id`` has the canonical
     ``skill::<name>::run_skill_command`` shape and whose message is nonempty.

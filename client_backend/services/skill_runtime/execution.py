@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
+import io
 import json
 import math
 import os
@@ -13,9 +14,11 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from tempfile import SpooledTemporaryFile
 
 import jsonschema
 
+from app.schemas.runtime_protocol import RUNTIME_MAX_MESSAGE_BYTES
 from client_backend.core.config import client_settings
 from client_backend.core.paths import PathSecurityError, is_under_root, validate_workspace_path
 from client_backend.core.windows_job import (
@@ -48,6 +51,8 @@ from shared.skills.errors import (
 
 DEFAULT_TIMEOUT_SECONDS = 30
 MAX_TIMEOUT_SECONDS = 300
+# Successful replies carry both raw stdout and the parsed result.
+MAX_OUTPUT_BYTES = RUNTIME_MAX_MESSAGE_BYTES // 2
 
 _ENV_PASSTHROUGH_NAMES = frozenset(
     name.upper()
@@ -469,16 +474,22 @@ class SkillExecutionEngine:
                 "unable to establish the command process boundary",
             ) from exc
 
-        # No byte ceiling by design: the model-facing error must carry the
-        # complete redacted terminal output, accepting the memory and context
-        # window consequences documented in the uncapped-terminal-errors spec.
+        remaining = MAX_OUTPUT_BYTES
+
         async def read_stream(stream: asyncio.StreamReader) -> bytes:
-            chunks: list[bytes] = []
-            while True:
-                chunk = await stream.read(64 * 1024)
-                if not chunk:
-                    return b"".join(chunks)
-                chunks.append(chunk)
+            nonlocal remaining
+            with SpooledTemporaryFile(max_size=io.DEFAULT_BUFFER_SIZE) as output:
+                while chunk := await stream.read(io.DEFAULT_BUFFER_SIZE):
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise SkillRuntimeError(
+                            RUNTIME_ERROR,
+                            f"Command output exceeded {MAX_OUTPUT_BYTES} bytes. "
+                            "Request a smaller result or write the output to a file.",
+                        )
+                    output.write(chunk)
+                output.seek(0)
+                return output.read()
 
         stdout_task = asyncio.create_task(read_stream(process.stdout))
         stderr_task = asyncio.create_task(read_stream(process.stderr))
@@ -490,20 +501,16 @@ class SkillExecutionEngine:
                 gathered,
                 timeout=timeout,
             )
-        except TimeoutError as exc:
-            await SkillExecutionEngine._terminate_process_tree(process, windows_job)
+        except BaseException as exc:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
-            raise SkillRuntimeError(
-                EXECUTION_TIMEOUT,
-                f"skill command exceeded {timeout}s timeout",
-            ) from exc
-        except BaseException:
             await SkillExecutionEngine._terminate_process_tree(process, windows_job)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            if isinstance(exc, TimeoutError):
+                raise SkillRuntimeError(
+                    EXECUTION_TIMEOUT,
+                    f"skill command exceeded {timeout}s timeout",
+                ) from exc
             raise
         finally:
             if windows_job is not None:
@@ -609,8 +616,10 @@ class SkillExecutionEngine:
         if process.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
+        # After killing the tree, drain any buffered bytes. A paused full pipe
+        # can prevent wait() from completing even when the child has exited.
         with contextlib.suppress(TimeoutError, ProcessLookupError):
-            await asyncio.wait_for(process.wait(), timeout=5)
+            await asyncio.wait_for(process.communicate(), timeout=5)
 
     def _write_audit(
         self,

@@ -396,7 +396,10 @@ async def test_handle_tool_request_bounds_complete_client_execution(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_handle_tool_request_preserves_skill_terminal_error_context(monkeypatch):
+@pytest.mark.parametrize("limit", [None, 4096])
+async def test_handle_tool_request_preserves_skill_terminal_error_context(monkeypatch, limit):
+    if limit:
+        monkeypatch.setattr(runtime_bridge_module, "RUNTIME_MAX_MESSAGE_BYTES", limit)
     bridge = RuntimeBridgeService(server_client=_ServerClientStub())
     bridge._session_id = "session-123"
     bridge._tool_catalog_version = 1
@@ -435,7 +438,13 @@ async def test_handle_tool_request_preserves_skill_terminal_error_context(monkey
 
     payload = sent_payloads[0]
     assert payload.success is False
-    assert payload.error_context.message == terminal
+    if limit:
+        assert len(payload.model_dump_json().encode()) <= limit
+        assert payload.error_context.detail["truncated"] is True
+        assert "characters omitted" in payload.error_context.message
+        assert payload.error_context.message.endswith("eeee")
+    else:
+        assert payload.error_context.message == terminal
     assert payload.error_context.code == "RUNTIME_ERROR"
     assert payload.error_context.detail["qualified_tool_id"] == ("skill::demo::run_skill_command")
 
