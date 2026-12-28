@@ -272,7 +272,7 @@ replacement.
 ### Database migrations
 
 The API upgrades the application schema at startup. The single Alembic head
-is currently `c4f1a7b9d2e6`. Run `alembic heads` to inspect the revision or
+is currently `982084d26c1d`. Run `alembic heads` to inspect the revision or
 `alembic upgrade head` to migrate separately. LangGraph manages its own
 checkpoint tables in `CHECKPOINT_SCHEMA` (default `public`).
 
