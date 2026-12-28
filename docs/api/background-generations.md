@@ -327,7 +327,8 @@ POST /messages/stop
 
 `202` with `data.status` `stop_requested` means a worker still holds the job. Keep
 polling until it has ended. `200` means it is over. Stop does not undo what a tool
-has already done.
+has already done. If a write was on its way, the job has `status` `stopped` and
+`phase` `needs_review`.
 
 ## Changes that may have happened
 

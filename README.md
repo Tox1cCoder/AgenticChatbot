@@ -226,7 +226,8 @@ values in `compose.yaml` take precedence over those files.
 | Enable web and image search | Set `TAVILY_API_KEY` for web retrieval and `BRAVE_SEARCH_API_KEY` for image search. |
 | Choose models | Set `CHAT_AGENT_MODEL`, `RAG_AGENT_MODEL`, or `SEARCH_AGENT_MODEL` to Gemini model IDs that `GET /model-config/options` lists. A retired ID (for example `gemini-3-pro-preview`) is not replaced: the Models tab warns and each call fails with the provider's model-unavailable error. Use `PATCH /model-config` for per-user overrides. A message's `modelConfig` applies per agent: its own entry, then `all`, then the saved setting, then these variables. |
 | Configure routing | `ROUTE_ALL_TURNS=false` lets simple requests bypass the routing model. Leave `ROUTER_PROVIDER` unset so the router uses a provider the account has configured. Setting it pins every account to that provider: an account without it cannot route (`routing_provider_unavailable`). `ROUTER_MODEL` must be a model of that provider. |
-| Adjust worker concurrency | `CELERY_PARSE_CONCURRENCY`, `CELERY_INDEX_CONCURRENCY`, and `CELERY_WORKER_CONCURRENCY` control the parse, index, and summary workers respectively. |
+| Adjust worker concurrency | `CELERY_PARSE_CONCURRENCY`, `CELERY_INDEX_CONCURRENCY`, `CELERY_WORKER_CONCURRENCY`, and `CELERY_CHAT_CONCURRENCY` control the parse, index, summary, and chat workers respectively. |
+| Answer messages after the client disconnects | Off by default. Set `BACKGROUND_CHAT_ENABLED=true` once the chat worker and Celery Beat run. See the [operations guide](docs/operations/background-generations.md) and the [API guide](docs/api/background-generations.md). |
 | Enable LangSmith tracing | Set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`, and optionally `LANGSMITH_PROJECT`. Review the [analytics settings](#model-usage-analytics) before production use. |
 
 ### Providers and agent settings
