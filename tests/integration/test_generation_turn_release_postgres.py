@@ -22,7 +22,6 @@ import asyncio
 import contextlib
 import itertools
 import os
-import sys
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -56,6 +55,7 @@ from app.services.generation_control_bus import InMemoryGenerationControlBus
 from app.services.generation_control_service import GenerationControlService
 from app.services.generation_registry import get_generation_registry
 from app.services.message_service import MessageService
+from tests.database_isolation import run_on_psycopg_loop
 from tests.generation_control_support import FakeRepository
 
 pytestmark = pytest.mark.selector_event_loop
@@ -214,10 +214,7 @@ def pg_engines():
         )
     finally:
         engine.dispose()
-        if sys.platform == "win32":
-            asyncio.run(async_engine.dispose(), loop_factory=asyncio.SelectorEventLoop)
-        else:
-            asyncio.run(async_engine.dispose())
+        run_on_psycopg_loop(async_engine.dispose())
 
 
 @pytest.fixture(params=["indexed_double", "postgres"])

@@ -22,9 +22,7 @@ and a node that runs once against a lost reservation is not.
 
 from __future__ import annotations
 
-import asyncio
 import os
-import sys
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -61,6 +59,7 @@ from app.services.tool_execution_receipt_service import (
     NormalizedToolResult,
     ToolExecutionReceiptService,
 )
+from tests.database_isolation import run_on_psycopg_loop
 
 pytestmark = pytest.mark.selector_event_loop
 
@@ -137,10 +136,7 @@ def engines():
         yield factory, async_factory
     finally:
         engine.dispose()
-        if sys.platform == "win32":
-            asyncio.run(async_engine.dispose(), loop_factory=asyncio.SelectorEventLoop)
-        else:
-            asyncio.run(async_engine.dispose())
+        run_on_psycopg_loop(async_engine.dispose())
 
 
 class Owner(SimpleNamespace):
