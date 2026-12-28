@@ -281,7 +281,8 @@ class Device:
     def __init__(self, owner_id: UUID, *entries: dict[str, Any]) -> None:
         self.id = uuid4()
         self.owner_id = owner_id
-        self.catalog = {"tools": list(entries)}
+        #: ``None`` is a sidecar that connected and has not reported its tools yet.
+        self.catalog: dict[str, Any] | None = {"tools": list(entries)}
         self.store = InMemoryClientRuntimeStore()
         self.received: list[ToolDispatchRequest] = []
         #: Called with each request. Returns the result, or raises to go silent.
@@ -294,8 +295,14 @@ class Device:
         session = DeviceSessionRecord(
             device_id=self.id, session_id=f"session-{self._connections}", user_id=self.owner_id
         )
-        session.update_tool_catalog(self.catalog)
+        if self.catalog is not None:
+            session.update_tool_catalog(self.catalog)
         await self.store.put_session(session)
+
+    async def report(self, *entries: dict[str, Any]) -> None:
+        """List its tools under the connection it has."""
+        self.catalog = {"tools": list(entries)}
+        await self.store.update_tool_catalog(self.id, self.catalog)
 
     async def disconnect(self) -> None:
         await self.store.fail_pending_requests(self.id, "Client disconnected")

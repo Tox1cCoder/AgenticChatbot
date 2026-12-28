@@ -84,7 +84,7 @@ class LoadedToolsMiddleware(AgentMiddleware):
 
     async def abefore_model(self, state: Any, runtime: Any = None) -> dict[str, Any] | None:
         self._scope.restore_loaded_tools(state)
-        return {"loaded_tools": self._scope.loaded_tools()}
+        return {"loaded_tools": self._scope.loaded_tools(state)}
 
 
 def with_approvals(message: AIMessage, decisions: Any, approved: list[dict[str, Any]]) -> AIMessage:
@@ -144,6 +144,7 @@ class BackgroundToolGate:
         tool_map = await self._scope.tool_map()
         if self._needs_device(call, tool_map.get(name)):
             await self._wait_for_device(call)
+            self._scope.restore_loaded_tools(state)
             if self._is_outdated(tool_map.get(name)):
                 self._scope.rebind(list(await self._tool_factory() or []))
                 tool_map = await self._scope.tool_map()
@@ -188,12 +189,21 @@ class BackgroundToolGate:
         )
 
     async def _wait_for_device(self, call: dict[str, Any]) -> None:
-        """Return once the device is connected, pausing the turn if it stays away."""
+        """Return once the device is connected, pausing the turn if it stays away.
+
+        A sidecar connects first and reports its tools a moment later, so that
+        report is waited for as well. One that never comes is no reason to pause:
+        the device is there, and the call fails with what is known.
+        """
         deadline = asyncio.get_running_loop().time() + _DEVICE_GRACE_SECONDS
-        while self._scope.device_session() is None:
+        while (session := self._scope.device_session()) is None or (
+            not session.tool_catalog_version
+        ):
             if asyncio.get_running_loop().time() < deadline:
                 await asyncio.sleep(_DEVICE_POLL_SECONDS)
                 continue
+            if session is not None:
+                return
             # In a loop, because an answered interrupt returns the same answer
             # each time this call is replayed, whether or not a device is there.
             interrupt(device_pause(self._scope.device_id, call))

@@ -33,6 +33,7 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from app.ai.client_runtime_tools import get_active_client_runtime_session
+from app.ai.client_tool_catalog import get_client_tool_catalog
 from app.ai.context_overflow import is_context_overflow_error
 from app.ai.deferred_tool_inventory import strip_deferred_tool_inventory
 from app.ai.deferred_tool_state import get_deferred_tool_state
@@ -237,6 +238,7 @@ class SpecialistToolScope:
         self.web_research_session = web_research_session
         self._image_store = image_store
         self._restored_tools = False
+        self._followed_session: str | None = None
         self._tool_map: dict[str, Any] | None = None
         self._bound: dict[str, Any] = {}
         self._loading_calls: dict[str, asyncio.Event] = {}
@@ -396,17 +398,55 @@ class SpecialistToolScope:
             "user_id": self.user_id,
         }
 
-    def loaded_tools(self) -> dict[str, Any]:
-        """The tools found by search so far, in a form a checkpoint can hold."""
-        return make_json_safe(get_deferred_tool_state().snapshot(**self._loaded_tools_scope()))
+    def loaded_tools(self, state: Any = None) -> dict[str, Any]:
+        """The tools found by search so far, in a form a checkpoint can hold.
+
+        Those of a device that is away are taken from ``state``: with no
+        connection there is nowhere else to read them from.
+        """
+        scope = self._loaded_tools_scope()
+        snapshot = make_json_safe(get_deferred_tool_state().snapshot(**scope))
+        if scope["session_id"] is None:
+            snapshot["client_tools"] = _saved_loaded_tools(state).get("client_tools") or []
+        return snapshot
 
     def restore_loaded_tools(self, state: Any) -> None:
-        """Load what an earlier process had loaded. Does nothing the second time."""
-        snapshot = state.get("loaded_tools") if isinstance(state, Mapping) else None
-        if self._restored_tools or not snapshot:
+        """Load what an earlier process had loaded, for the device's present connection."""
+        snapshot = _saved_loaded_tools(state)
+        if not snapshot:
             return
-        self._restored_tools = True
-        get_deferred_tool_state().restore(snapshot=snapshot, **self._loaded_tools_scope())
+        if not self._restored_tools:
+            self._restored_tools = True
+            get_deferred_tool_state().restore(snapshot=snapshot, **self._loaded_tools_scope())
+        self._follow_device(snapshot)
+
+    def _follow_device(self, snapshot: Mapping[str, Any]) -> None:
+        """Find the device's tools again after it reconnected, once per connection.
+
+        A reconnect renames every capability of the device, so what was loaded
+        under the old connection no longer names anything. This repeats the search
+        that found it, by server and name on the same device. It approves nothing:
+        an approval names the connection it was given for.
+        """
+        session = self.device_session()
+        if session is None or not session.tool_catalog_version:
+            return
+        if session.session_id == self._followed_session:
+            return
+        self._followed_session = session.session_id
+        catalog = get_client_tool_catalog(self.device_id, self.user_id)
+        found = [
+            catalog.get_tool(str(entry.get("tool_name")), str(entry.get("server_name")))
+            for entry in snapshot.get("client_tools") or []
+            if entry.get("device_id") == str(self.device_id)
+            and entry.get("session_id") != session.session_id
+        ]
+        references = [tool for tool in found if tool is not None]
+        if references:
+            get_deferred_tool_state().autoload_client_tools(
+                references=references, **self._loaded_tools_scope()
+            )
+            self._tool_map = None
 
     async def store_images(self, images: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """``images`` by reference where they could be stored, so a record can hold them."""
@@ -461,6 +501,11 @@ class SpecialistToolScope:
             logical_turn_id=self.turn_id,
             web_research_session=self.web_research_session,
         )
+
+
+def _saved_loaded_tools(state: Any) -> Mapping[str, Any]:
+    saved = state.get("loaded_tools") if isinstance(state, Mapping) else None
+    return saved if isinstance(saved, Mapping) else {}
 
 
 class RuntimeModelMiddleware(AgentMiddleware):
