@@ -393,6 +393,8 @@ class FlaggingWorkerRuntime:
             status="completed",
             content=f"result for {task.task_id}",
             mutation_outcome_unknown=task.task_id in self._unknown,
+            model_calls=1,
+            tool_calls=0,
         )
 
 

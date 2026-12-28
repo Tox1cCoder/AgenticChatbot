@@ -17,7 +17,7 @@ import pytest
 from app.core.config import settings
 from app.models.generation import GenerationStatus, WorkOperation
 from app.repositories.background_lease import MAX_ACTIVE_SECONDS, LeaseLost
-from app.schemas.generation import BackgroundJob, BackgroundLease
+from app.schemas.generation import BackgroundJob, BackgroundLease, TurnUsage
 from app.services import client_runtime_store
 from app.services.background_runner import BackgroundRunner, RunnerTiming, TurnFailed
 from app.services.client_runtime_store import InMemoryClientRuntimeStore
@@ -54,6 +54,7 @@ class ScriptedLeases:
             checkpoint_thread_id="thread",
             reserved_reply_id=uuid4(),
             operation=WorkOperation.START,
+            usage=TurnUsage(max_model_calls=10, max_tool_calls=10),
         )
 
     async def arenew(self, lease):

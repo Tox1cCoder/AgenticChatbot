@@ -24,6 +24,7 @@ from ...core.runtime_modeling import (
     RuntimeFallbackConfig,
     select_request_override,
 )
+from ...core.turn_budget import TurnBudgetSpent
 from ...interfaces.runtime_model_resolver_interface import IRuntimeModelResolver
 from ...observability.conversation_compaction import conversation_compaction_metrics
 from ...observability.model_usage import usage_user_hash
@@ -1737,6 +1738,8 @@ class BaseAgent(ABC):
                 conversation_id=conversation_id,
                 error=e.code,
             )
+        except TurnBudgetSpent:
+            raise  # The caller decides what the last call is for.
         except Exception as e:
             if is_provider_stream_interrupted(e):
                 # Part of the answer already streamed. An apology here would be

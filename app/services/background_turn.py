@@ -27,6 +27,7 @@ from app.ai.workflow.background_tools import DeviceWait
 from app.core.background_context import acting_under, after_settlement
 from app.core.config import settings
 from app.core.exceptions import CustomHTTPException
+from app.core.turn_budget import TurnBudget, spending
 from app.models.enums import PlanLifecycle
 from app.models.generation import GenerationStatus, WorkOperation
 from app.repositories.background_settlement import (
@@ -88,7 +89,8 @@ class BackgroundTurnExecutor:
         question = await self._messages.repository.aget_by_id(UUID(job.logical_turn_id))
         if question is None:
             raise TurnFailed("message_missing")
-        with acting_under(job.lease):
+        budget = TurnBudget(job.usage, partial(self._repository.acharge, job.lease))
+        with acting_under(job.lease), spending(budget):
             state, response = await self._advance(job, question)
             staged: list[StagedImage] = []
             try:
@@ -111,7 +113,7 @@ class BackgroundTurnExecutor:
             answer = AcceptedAnswer.open(job)
         except AnswerUnusable as exc:
             raise TurnFailed("decision_unusable") from exc
-        if job.operation is WorkOperation.CONTINUE:
+        if not starts:
             self._remember_research(job)
         try:
             return await self._ai.advance_turn(
@@ -134,7 +136,7 @@ class BackgroundTurnExecutor:
 
     @staticmethod
     def _remember_research(job: BackgroundJob) -> None:
-        """Restore what earlier epochs searched for, so this one does not repeat it."""
+        """Restore what was searched for before the pause, so it is not repeated."""
         if job.research_accounting is None:
             return
         try:
@@ -145,6 +147,11 @@ class BackgroundTurnExecutor:
             )
         except research_budget.ResearchAccountingUnreadable as exc:
             raise TurnFailed("research_accounting_unreadable") from exc
+
+    def _researched(self, job: BackgroundJob) -> dict[str, Any] | None:
+        return self._messages._research_accounting_snapshot(
+            job.logical_turn_id, job.conversation_id
+        )
 
     async def _require_same_world(self, job: BackgroundJob) -> None:
         """End a turn that may not go on: its agent is gone, or a write is unaccounted for.
@@ -282,6 +289,7 @@ class BackgroundTurnExecutor:
                 interrupt_ids=state.approval.interrupt_ids,
                 record=self._messages._interrupt_record_fields(interrupt),
             ),
+            research_accounting=self._researched(job),
             attach=partial(self._record_plan, job, None, PlanLifecycle.paused, False),
         )
 
@@ -298,6 +306,7 @@ class BackgroundTurnExecutor:
             active_agent_id=state.values.get("active_agent_id"),
             checkpoint_id=state.checkpoint_id,
             pause=DeviceReconnect(interrupt_ids=state.device.interrupt_ids),
+            research_accounting=self._researched(job),
             attach=partial(self._record_plan, job, None, PlanLifecycle.paused, False),
         )
 
@@ -328,10 +337,8 @@ class BackgroundTurnExecutor:
             pause=ContinuationOffer(
                 execution_epoch=state.continuation.execution_epoch,
                 execution_budget=payload["budget"] or None,
-                research_accounting=self._messages._research_accounting_snapshot(
-                    job.logical_turn_id, job.conversation_id
-                ),
             ),
+            research_accounting=self._researched(job),
             attach=partial(self._select_web_images, job),
         )
 
@@ -365,6 +372,10 @@ class BackgroundTurnExecutor:
                 logical_turn_id=job.logical_turn_id,
                 execution_epoch=job.lease.epoch,
             )
+        budget = state.values.get("execution_budget") or {}
+        spent = budget if budget.get("exhausted_by") else None
+        if spent is not None:
+            metadata.update(partial=True, exhausted_by=spent["exhausted_by"])
         conversation = await self._conversation(job)
         todos = (response.metadata or {}).get("todos")
         plan = partial(
@@ -388,6 +399,7 @@ class BackgroundTurnExecutor:
             metadata=metadata,
             active_agent_id=response.agent_id or None,
             checkpoint_id=state.checkpoint_id,
+            spent_budget=spent,
             attach=attach,
         )
 

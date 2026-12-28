@@ -33,6 +33,7 @@ from app.ai.workflow.contracts import (
 )
 from app.ai.workflow.errors import workflow_error
 from app.core.rich_response import parse_inline_rich_references
+from app.core.turn_budget import current_turn_budget
 from app.observability.routing import get_routing_metrics_recorder
 
 logger = logging.getLogger(__name__)
@@ -474,6 +475,10 @@ def _is_continuable(state: dict[str, Any], settings: Any | None) -> bool:
         # An unreadable budget is not a reason to strand the turn; finalizing
         # keeps the validated answer the user can already see.
         logger.warning("Unreadable execution budget; finalizing instead of pausing")
+        return False
+    turn = current_turn_budget()
+    if turn is not None and turn.usage.depleted:
+        logger.info("Turn spent its whole budget; not offering a continuation")
         return False
     if not accountant.can_begin_epoch:
         logger.info(

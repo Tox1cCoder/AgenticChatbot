@@ -7,6 +7,7 @@ from langchain_core.messages import BaseMessage
 from langchain_core.messages import HumanMessage as LCHumanMessage
 
 from ...core.config import settings
+from ...core.turn_budget import TurnBudgetSpent, charge_model_attempt
 from ...interfaces.runtime_model_resolver_interface import IRuntimeModelResolver
 from ...usage import begin_usage_operation, bind_usage_context, current_usage_context
 from ...usage.recorder import classify_error, classify_status
@@ -210,6 +211,8 @@ description for a generated image or claim that an absent image was delivered.""
                 original_prompt,
                 source_images=source_images,
             )
+        except TurnBudgetSpent:
+            raise  # Not a failure to work around: the turn has to end with its answer.
         except Exception as e:
             logger.error("Image generation failed: %s", e, exc_info=True)
             return response
@@ -323,6 +326,7 @@ description for a generated image or claim that an absent image was delivered.""
             source_images=list(source_images or []),
         )
 
+        await charge_model_attempt()
         if self.recorder is None:
             return await self._consume_image_stream(provider, request, original_prompt, handle=None)
 

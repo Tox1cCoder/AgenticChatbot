@@ -426,7 +426,9 @@ async def test_a_worker_cancelled_while_saving_still_saves_all_of_it(chat):
             await go_on.wait()
             return await settle(lease, reply)
 
-        process.executor._repository = SimpleNamespace(asettle=slowly)
+        process.executor._repository = SimpleNamespace(
+            asettle=slowly, acharge=chat.repository.acharge
+        )
         job = await chat.repository.aload(await chat.repository.aclaim(generation_id))
         run = asyncio.create_task(process.executor(job))
         await saving.wait()

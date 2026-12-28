@@ -168,6 +168,51 @@ class BackgroundLease(BaseModel):
     epoch: int
 
 
+class TurnUsage(BaseModel):
+    """What a background turn has spent, and what it may spend in all its epochs."""
+
+    model_config = ConfigDict(frozen=True)
+
+    model_calls: int = Field(default=0, ge=0)
+    tool_calls: int = Field(default=0, ge=0)
+    epoch_model_calls: int = Field(default=0, ge=0)
+    epoch_tool_calls: int = Field(default=0, ge=0)
+    #: Fixed when the turn is accepted. Continue does not raise them.
+    max_model_calls: int = Field(ge=1)
+    max_tool_calls: int = Field(ge=0)
+
+    @property
+    def model_calls_left(self) -> int:
+        return max(0, self.max_model_calls - self.model_calls)
+
+    @property
+    def tool_calls_left(self) -> int:
+        return max(0, self.max_tool_calls - self.tool_calls)
+
+    @property
+    def depleted(self) -> bool:
+        """Whether another epoch could do no more than write the same answer again."""
+        return self.model_calls_left < 2 or self.tool_calls_left < 1
+
+    def spend(self, model_calls: int, tool_calls: int, *, keep: int = 0) -> TurnUsage | None:
+        """The usage after this charge, or ``None`` when there is no room for it."""
+        if model_calls and self.model_calls_left - model_calls < keep:
+            return None
+        if self.tool_calls_left < tool_calls:
+            return None
+        return self.model_copy(
+            update={
+                "model_calls": self.model_calls + model_calls,
+                "tool_calls": self.tool_calls + tool_calls,
+                "epoch_model_calls": self.epoch_model_calls + model_calls,
+                "epoch_tool_calls": self.epoch_tool_calls + tool_calls,
+            }
+        )
+
+    def next_epoch(self) -> TurnUsage:
+        return self.model_copy(update={"epoch_model_calls": 0, "epoch_tool_calls": 0})
+
+
 class BackgroundJob(BaseModel):
     """What the owner of a lease has to run."""
 
@@ -187,6 +232,7 @@ class BackgroundJob(BaseModel):
     research_accounting: dict[str, Any] | None = None
     #: Ciphertext of the answer to the pause this operation resumes from.
     pending_decision: str | None = Field(default=None, repr=False)
+    usage: TurnUsage
 
     @classmethod
     def from_rows(cls, lease: BackgroundLease, generation: Any, work: Any) -> BackgroundJob:
@@ -204,6 +250,7 @@ class BackgroundJob(BaseModel):
             active_agent_id=generation.active_agent_id,
             research_accounting=generation.research_accounting,
             pending_decision=work.pending_decision,
+            usage=TurnUsage.model_validate(work.usage_counters),
         )
 
 

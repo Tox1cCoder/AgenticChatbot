@@ -38,15 +38,23 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langgraph.config import get_config
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import TypedDict
 
+from app.ai.workflow.contracts import WorkerScopeMode, with_stated_scope
 from app.ai.workflow.execution_budget import (
+    OUT_OF_CALLS_TEXT,
     ExecutionBudgetAccountant,
     ExecutionBudgetLimits,
     ExecutionBudgetState,
+    WorkerAllowance,
 )
 from app.core.background_context import current_lease
+from app.core.turn_budget import (
+    TurnBudgetSpent,
+    current_turn_budget,
+    writing_the_answer,
+)
 from app.observability.routing import get_routing_metrics_recorder
 from app.services.rag_grounding import (
     EvidencePack,
@@ -150,7 +158,10 @@ class RagExecutionRequest(BaseModel):
     persona: str | None = None
     model_request: dict[str, Any] | None = None
     history: list[Any] = Field(default_factory=list)
+    scope_mode: WorkerScopeMode = "inherit"
     allowed_tool_ids: tuple[str, ...] = ()
+    #: A worker's share of its parent's budget.
+    allowance: WorkerAllowance | None = None
     hitl_policy: dict[str, Any] = Field(default_factory=dict)
     attachments: list[Any] = Field(default_factory=list)
     mode: RagMode = "public"
@@ -167,6 +178,15 @@ class RagExecutionRequest(BaseModel):
     logical_turn_id: str | None = None
     # What a write's receipt is recorded under.
     thread_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_unmarked_scope(cls, data: Any) -> Any:
+        return with_stated_scope(data)
+
+    @property
+    def has_no_tools(self) -> bool:
+        return self.scope_mode != "inherit" and not self.allowed_tool_ids
 
 
 class RagModelTurn(BaseModel):
@@ -249,6 +269,9 @@ class RagInvocationScope:
     #: round reads them so a provider fallback is not metered against the
     #: provider that failed.
     turn_metadata: dict[str, Any] = field(default_factory=dict)
+    #: What this run has used so far. Kept here as well as in the graph's state,
+    #: which is lost with a run that fails.
+    budget: ExecutionBudgetState | None = None
 
 
 def _empty_evidence_pack() -> EvidencePack:
@@ -383,9 +406,16 @@ class RagExecutionGraph:
                     carried = ExecutionBudgetState.model_validate(raw)
                 except Exception:
                     logger.warning("Ignored an unreadable carried RAG execution budget")
-        return ExecutionBudgetAccountant(
-            limits=ExecutionBudgetLimits.from_settings(self._settings), state=carried
+        scope = self._scope()
+        accountant = ExecutionBudgetAccountant(
+            limits=ExecutionBudgetLimits.from_settings(self._settings),
+            state=carried,
+            allowance=_request_of(state, scope).allowance,
+            turn=current_turn_budget(),
         )
+        if scope is not None:
+            scope.budget = accountant.state
+        return accountant
 
     @property
     def max_tool_iterations(self) -> int:
@@ -465,19 +495,7 @@ class RagExecutionGraph:
         """One model turn. Tool calls and a final answer are different things."""
         scope = self._scope()
         accountant = self._accountant(state)
-        decision = accountant.note_model_call()
-        turn = await self._runtime.model_turn(
-            _request_of(state, scope),
-            messages=list(state.get("messages") or []),
-            evidence=_evidence_of(state),
-            scope=scope,
-            # The RAG agent already has this seam: it maps to ``disable_tools``
-            # on the model binding, so the reserved answer call cannot ask for
-            # another retrieval however the prompt reads.
-            force_final=decision.tools_suppressed
-            or bool(state.get("mutation_outcome_unknown")),
-        )
-        turn = _as_model_turn(turn)
+        turn = await self._model_turn(state, scope, accountant)
 
         message = AIMessage(
             content=turn.text,
@@ -487,6 +505,41 @@ class RagExecutionGraph:
         if not turn.tool_calls:
             update["answer"] = turn.answer if turn.answer is not None else GroundedAnswer()
         return update
+
+    async def _model_turn(
+        self,
+        state: RagExecutionState,
+        scope: RagInvocationScope | None,
+        accountant: ExecutionBudgetAccountant,
+    ) -> RagModelTurn:
+        """The model's turn, or the server's own statement when no call is left.
+
+        A retry can find that the turn has only its last call left. That one is for
+        the answer, so the same step is then taken again as the answer. When that
+        is refused as well there is nothing left, and the next look says so.
+        """
+        request = _request_of(state, scope)
+        while (decision := accountant.note_model_call()).allowed:
+            # The RAG agent already has this seam: it maps to ``disable_tools``
+            # on the model binding, so the reserved answer call cannot ask for
+            # another retrieval however the prompt reads.
+            final = decision.tools_suppressed or bool(state.get("mutation_outcome_unknown"))
+            try:
+                with writing_the_answer(final and accountant.writes_the_answer):
+                    return _as_model_turn(
+                        await self._runtime.model_turn(
+                            request,
+                            messages=list(state.get("messages") or []),
+                            evidence=_evidence_of(state),
+                            scope=scope,
+                            force_final=final or request.has_no_tools,
+                        )
+                    )
+            except TurnBudgetSpent:
+                accountant.force_answer("model_calls")
+        return RagModelTurn(
+            text=OUT_OF_CALLS_TEXT, answer=GroundedAnswer(raw_text=OUT_OF_CALLS_TEXT)
+        )
 
     def _after_model(self, state: RagExecutionState) -> str:
         """Route on the model's own last message, not on a counter.
@@ -535,7 +588,7 @@ class RagExecutionGraph:
         accountant = self._accountant(state)
         affordable: list[dict[str, Any]] = []
         for call in tool_calls:
-            if accountant.note_tool_call().allowed:
+            if (await accountant.spend_tool_call()).allowed:
                 affordable.append(call)
             else:
                 # Paired, not dropped. A transcript with an unanswered tool call
@@ -1049,13 +1102,14 @@ def _split_out_of_scope_calls(
 ) -> tuple[list[dict[str, Any]], list[ToolMessage]]:
     """Separate calls inside ``request.allowed_tool_ids`` from paired refusals.
 
-    Empty means "this agent's own scope", as it does for specialist workers
-    (``specialists._worker_tool_scope``); a non-empty set is a real narrowing.
+    An inherited scope is the agent's own, as it is for specialist workers
+    (``specialists._worker_tool_scope``); any other mode is a real narrowing.
     Matching is by call name, like ``WorkerToolScopeMiddleware``'s refusal.
     """
-    allowed = frozenset(str(tool_id) for tool_id in request.allowed_tool_ids or ())
-    if not allowed:
+    if request.scope_mode == "inherit":
         return calls, []
+    listed = request.allowed_tool_ids if request.scope_mode == "allowlist" else ()
+    allowed = frozenset(str(tool_id) for tool_id in listed)
     permitted: list[dict[str, Any]] = []
     refused: list[ToolMessage] = []
     for call in calls:

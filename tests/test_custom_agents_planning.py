@@ -21,6 +21,7 @@ import pytest
 
 from app.ai.graph import MultiAgentWorkflow
 from app.ai.workflow.contracts import WorkerTask
+from app.ai.workflow.execution_budget import WorkerAllowance
 from app.ai.workflow.inventory import AgentDescriptor, RoutingInventory
 from app.ai.workflow.planning_execution import (
     InvalidPlanningDispatch,
@@ -124,6 +125,7 @@ def _validate(agent_id: str, *, custom_ids=(), attached: bool = True):
             parent_context_max_chars=12000,
         ),
         resolve_allowed_tools=lambda _agent_id, _state: (),
+        available=WorkerAllowance(model_calls=100, tool_calls=100),
     )
 
 

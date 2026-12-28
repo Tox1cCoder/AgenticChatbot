@@ -18,7 +18,9 @@ from uuid import UUID
 
 from app.ai.utils import build_interrupt_resume_payload
 from app.ai.workflow.contracts import WorkflowRoutingException
+from app.ai.workflow.execution_budget import ExecutionBudgetLimits
 from app.ai.workflow.state import build_checkpoint_thread_id
+from app.core.config import settings
 from app.core.exceptions import (
     AttachmentNotFoundError,
     AuthorizationException,
@@ -45,7 +47,7 @@ from app.repositories.background_generation import (
     ConversationMissing,
     NewSubmission,
 )
-from app.schemas.generation import GenerationSnapshot
+from app.schemas.generation import GenerationSnapshot, TurnUsage
 from app.schemas.message import (
     BackgroundContinueRequest,
     BackgroundResumeRequest,
@@ -102,6 +104,14 @@ def _turn_options(request: BackgroundSubmit) -> dict[str, Any]:
         "answer_visuals_v1": request.answer_visuals_v1,
         "source_figures_v1": request.source_figures_v1,
     }
+
+
+def _turn_allowance() -> TurnUsage:
+    """What the whole turn may spend: one interactive epoch's worth, once."""
+    limits = ExecutionBudgetLimits.from_settings(settings)
+    return TurnUsage(
+        max_model_calls=limits.soft_model_calls, max_tool_calls=limits.soft_tool_calls
+    )
 
 
 def submission_digest(request: BackgroundSubmit) -> str:
@@ -414,6 +424,7 @@ class BackgroundGenerationService:
                 str(request.conversation_id), str(message["id"])
             ),
             options=_turn_options(request),
+            usage=_turn_allowance(),
             attachments=attachments,
         )
 

@@ -38,7 +38,7 @@ from app.repositories.generation import (
     read_snapshot,
 )
 from app.repositories.session_transport import RepositorySessionMixin
-from app.schemas.generation import CreateGeneration, GenerationSnapshot
+from app.schemas.generation import CreateGeneration, GenerationSnapshot, TurnUsage
 from app.services.chat_image_service import ChatImageStorageService, StagedImage
 
 __all__ = [
@@ -72,6 +72,7 @@ class NewSubmission:
     message: dict[str, Any]
     checkpoint_thread_id: str
     options: dict[str, Any]
+    usage: TurnUsage
     attachments: Sequence[dict[str, Any] | StagedImage] = field(default_factory=tuple)
 
 
@@ -174,6 +175,7 @@ class BackgroundGenerationRepository(
                 generation_id=row.id,
                 operation=WorkOperation.START.value,
                 options=submission.options,
+                usage_counters=submission.usage.model_dump(),
                 attachments=attachments or None,
                 expected_head_message_id=message.id,
                 next_dispatch_at=func.clock_timestamp(),

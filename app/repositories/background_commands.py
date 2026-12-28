@@ -45,7 +45,7 @@ from app.repositories.background_settlement import (
 from app.repositories.conversation_compaction import ConversationCompactionRepository
 from app.repositories.generation import read_snapshot
 from app.repositories.hitl_interrupt import HITLInterruptRepository
-from app.schemas.generation import GenerationSnapshot
+from app.schemas.generation import GenerationSnapshot, TurnUsage
 from app.services.generation_control_service import (
     ContinuationUnavailable,
     GenerationNotFound,
@@ -198,7 +198,8 @@ class BackgroundCommands:
                 and held.work.pause_reason == BUDGET_PAUSE_REASON
                 and generation.continuation_available
             )
-            if not offered or generation.continuation_id != continuation_id:
+            usage = TurnUsage.model_validate(held.work.usage_counters)
+            if not offered or generation.continuation_id != continuation_id or usage.depleted:
                 raise ContinuationUnavailable(
                     generation.continuation_block_reason or "this generation cannot be continued",
                     detail={"status": generation.status.value},
@@ -209,6 +210,7 @@ class BackgroundCommands:
             generation.continuation_available = False
             generation.continuation_id = None
             generation.execution_budget = None
+            held.work.usage_counters = usage.next_epoch().model_dump()
             self._queue(session, held, GenerationStatus.CONTINUING, WorkOperation.CONTINUE)
 
         return await self._acommand(command, GenerationCommandAction.CONTINUE, apply)

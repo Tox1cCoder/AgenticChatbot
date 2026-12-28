@@ -307,6 +307,8 @@ class RecordingWorkerRuntime:
             agent_id=task.agent_id,
             status="completed",
             content=f"result for {task.task_id}",
+            model_calls=1,
+            tool_calls=0,
         )
 
     async def _mutate(self, task) -> None:

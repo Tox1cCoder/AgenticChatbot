@@ -13,10 +13,10 @@ keeps ``contracts`` loadable from every workflow component without a cycle.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from langchain_core.messages import AnyMessage
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from app.ai.schemas import AgentResponse
 
@@ -35,9 +35,11 @@ __all__ = [
     "TransitionSource",
     "TurnIdentity",
     "WorkerResult",
+    "WorkerScopeMode",
     "WorkerStatus",
     "WorkerTask",
     "WorkerTaskProposal",
+    "with_stated_scope",
     "WorkflowError",
     "WorkflowErrorCode",
     "WorkflowRoutingException",
@@ -105,6 +107,18 @@ WORKFLOW_ERROR_CODES: tuple[WorkflowErrorCode, ...] = (
 #: pauses for a Continue decision; a delegated worker reports what it has and
 #: lets its parent decide (R1).
 WorkerStatus = Literal["completed", "partial", "failed"]
+WorkerScopeMode = Literal["inherit", "allowlist", "none"]
+
+
+def with_stated_scope(data: Any) -> Any:
+    """``data`` with its ``scope_mode``, where only a list of tools was given.
+
+    Before the mode was stored, a list of tools was a restriction to them. Read as
+    an inherited scope, it would give a worker every tool of its agent.
+    """
+    if isinstance(data, dict) and "scope_mode" not in data and data.get("allowed_tool_ids"):
+        return {**data, "scope_mode": "allowlist"}
+    return data
 
 
 class RoutingDecision(BaseModel):
@@ -240,9 +254,21 @@ class WorkerTask(BaseModel):
     objective: str = Field(min_length=1, max_length=4000)
     agent_id: str = Field(min_length=1, max_length=160)
     parent_context: dict[str, JsonValue] = Field(default_factory=dict)
+    #: ``inherit``: the agent's own tools. ``allowlist``: only ``allowed_tool_ids``.
+    #: ``none``: no tools, which an empty list alone could not say.
+    scope_mode: WorkerScopeMode = "inherit"
     allowed_tool_ids: tuple[str, ...] = ()
+    #: The worker's share of the parent's budget. ``None`` in tasks checkpointed
+    #: before shares existed; those keep the budget they were started with.
+    max_model_calls: int | None = Field(default=None, ge=1)
+    max_tool_calls: int | None = Field(default=None, ge=0)
     model_request: dict[str, JsonValue] | None = None
     related_todo_ids: tuple[str, ...] = ()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_unmarked_scope(cls, data: Any) -> Any:
+        return with_stated_scope(data)
 
 
 class WorkerResult(BaseModel):
@@ -274,6 +300,9 @@ class WorkerResult(BaseModel):
     #: Defaulted so a result checkpointed before the field existed reads as
     #: decided, which is what it was reported as at the time.
     mutation_outcome_unknown: bool = False
+    #: Calls this worker made. ``None`` when it ended without saying.
+    model_calls: int | None = Field(default=None, ge=0)
+    tool_calls: int | None = Field(default=None, ge=0)
 
 
 class PlanningDispatch(BaseModel):

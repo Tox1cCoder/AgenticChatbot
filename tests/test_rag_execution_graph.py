@@ -24,6 +24,7 @@ from langgraph.errors import GraphBubbleUp
 from langgraph.graph import START, StateGraph
 
 from app.ai.checkpoint import _build_checkpoint_serializer
+from app.ai.workflow.execution_budget import OUT_OF_CALLS_TEXT, WorkerAllowance
 from app.ai.workflow.rag_execution import (
     EvidenceIdAllocator,
     ProductionRagRuntime,
@@ -35,7 +36,9 @@ from app.ai.workflow.rag_execution import (
     RagToolOutcome,
     merge_turn_evidence,
 )
+from app.core.turn_budget import charge_model_attempt, spending
 from app.services.rag_grounding import GroundedAnswer, GroundedAnswerGate, GroundedClaim
+from tests.turn_budget_support import Account
 
 
 def _gate(min_coverage: float = 0.5) -> GroundedAnswerGate:
@@ -877,6 +880,101 @@ async def test_an_empty_scope_means_the_agents_own_scope_not_no_tools():
     await _graph(runtime).ainvoke(_request(mode="worker"))
 
     assert [call["id"] for call in runtime.tool_calls_executed] == ["call-1", "call-2"]
+
+
+async def test_a_rag_worker_without_tools_answers_at_once_and_runs_none():
+    runtime = ScriptedRagRuntime(turns=_out_of_scope_then_answer())
+
+    await _graph(runtime).ainvoke(_request(mode="worker", scope_mode="none"))
+
+    assert runtime.tool_calls_executed == []
+    assert all(runtime.force_final_flags)
+
+
+async def test_a_rag_worker_ends_within_its_share():
+    runtime = ScriptedRagRuntime(turns=[RagModelTurn(tool_calls=(_search_call(),))])
+    share = WorkerAllowance(model_calls=2, tool_calls=5)
+
+    result = await _graph(runtime).ainvoke(_request(mode="worker", allowance=share))
+
+    assert runtime.force_final_flags == [False, True]
+    assert result.execution_budget["model_calls"] == 2
+
+
+async def test_a_rag_worker_runs_no_more_tools_than_its_share():
+    round_of_two = RagModelTurn(tool_calls=(_search_call("a"), _search_call("b")))
+    runtime = ScriptedRagRuntime(turns=[round_of_two, RagModelTurn(text="done")])
+    share = WorkerAllowance(model_calls=9, tool_calls=1)
+
+    result = await _graph(runtime).ainvoke(_request(mode="worker", allowance=share))
+
+    assert [call["id"] for call in runtime.tool_calls_executed] == ["a"]
+    assert result.execution_budget["tool_calls"] == 1
+    assert runtime.force_final_flags == [False, True]
+
+
+def _charging(runtime, *, attempts):
+    """The runtime, making this many provider attempts at each step."""
+    answer = runtime.model_turn
+
+    async def model_turn(*args, **kwargs):
+        for _ in range(attempts.pop(0)):
+            await charge_model_attempt()
+        return await answer(*args, **kwargs)
+
+    runtime.model_turn = model_turn
+    return runtime
+
+
+async def test_a_rag_turn_answers_with_the_last_call_of_the_turn():
+    account = Account(model_calls=2)
+    turn = RagModelTurn(text="An answer.", answer=_answer(text="An answer."))
+    runtime = ScriptedRagRuntime(turns=[turn])
+    with spending(account.budget):
+        result = await _graph(_charging(runtime, attempts=[3, 1])).ainvoke(_request())
+    assert result.content == "An answer."
+    assert runtime.force_final_flags == [True]
+    assert account.usage.model_calls == 2
+
+
+async def test_a_rag_turn_with_no_call_left_says_so():
+    account = Account(model_calls=2)
+    runtime = ScriptedRagRuntime(turns=[RagModelTurn(text="An answer.")])
+    with spending(account.budget):
+        result = await _graph(_charging(runtime, attempts=[3, 2])).ainvoke(_request())
+    assert result.content == OUT_OF_CALLS_TEXT
+    assert runtime.model_calls == 0
+
+
+async def test_a_rag_worker_does_not_take_the_call_kept_for_its_parent():
+    account = Account(model_calls=2)
+    runtime = ScriptedRagRuntime(turns=[RagModelTurn(text="An answer.")])
+    request = _request(mode="worker", allowance=WorkerAllowance(model_calls=1, tool_calls=1))
+    with spending(account.budget):
+        result = await _graph(_charging(runtime, attempts=[2])).ainvoke(request)
+    assert result.content == OUT_OF_CALLS_TEXT
+    assert account.usage.model_calls == 1
+
+
+async def test_the_tools_of_a_rag_run_are_charged_to_the_turn():
+    account = Account(model_calls=9, tool_calls=1)
+    round_of_two = RagModelTurn(tool_calls=(_search_call("a"), _search_call("b")))
+    runtime = ScriptedRagRuntime(turns=[round_of_two, RagModelTurn(text="done")])
+    with spending(account.budget):
+        await _graph(runtime).ainvoke(_request())
+    assert [call["id"] for call in runtime.tool_calls_executed] == ["a"]
+    assert account.usage.tool_calls == 1
+
+
+async def test_a_rag_run_that_fails_leaves_what_it_used_behind():
+    runtime = ScriptedRagRuntime(
+        turns=[RagModelTurn(tool_calls=(_search_call(),))], tool_error=RuntimeError("down")
+    )
+    request = _request()
+    scope = RagInvocationScope(request=request)
+    with pytest.raises(RuntimeError):
+        await _graph(runtime).ainvoke(request, scope=scope)
+    assert (scope.budget.model_calls, scope.budget.tool_calls) == (1, 1)
 
 
 async def test_the_rag_model_is_only_offered_tools_inside_the_scope():

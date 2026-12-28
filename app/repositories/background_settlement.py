@@ -54,6 +54,7 @@ __all__ = [
 
 COMPLETED_REASON = "completed"
 CONTINUED_REASON = "continued"
+BUDGET_SPENT_REASON = "turn_budget_exhausted"
 
 STOPPED_TEXT = "This task was stopped before it finished."
 FAILED_TEXT = "This task ended before it finished."
@@ -93,7 +94,6 @@ class ContinuationOffer:
     #: The graph's epoch, not the row's: it advances on its own as well.
     execution_epoch: int
     execution_budget: Mapping[str, Any] | None = None
-    research_accounting: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -112,6 +112,10 @@ class TurnReply:
     active_agent_id: str | None = None
     checkpoint_id: str | None = None
     pause: ApprovalRequest | ContinuationOffer | DeviceReconnect | None = None
+    #: The budget that cut this answer short, when going on is not possible.
+    spent_budget: Mapping[str, Any] | None = None
+    #: What the turn has searched for, for the process that goes on with it.
+    research_accounting: Mapping[str, Any] | None = None
     #: Writes the rows this answer refers to, and may complete the metadata.
     #: Runs inside the settlement, once the job is known to be this worker's.
     attach: Callable[[Session, dict[str, Any]], None] = field(default=_nothing)
@@ -186,6 +190,8 @@ def publish(
 
     generation.assistant_message_id = message_id
     generation.active_agent_id = reply.active_agent_id or generation.active_agent_id
+    if reply.research_accounting is not None:
+        generation.research_accounting = reply.research_accounting
     _clear_pending(generation, work)
     # The turn got past the question it was given an answer to.
     HITLInterruptRepository.close_in_session(
@@ -226,8 +232,9 @@ def publish(
         generation.continuation_id = uuid.uuid4()
         generation.execution_epoch = reply.pause.execution_epoch
         generation.execution_budget = reply.pause.execution_budget
-        if reply.pause.research_accounting is not None:
-            generation.research_accounting = reply.pause.research_accounting
+    elif reply.spent_budget is not None:
+        generation.execution_budget = reply.spent_budget
+        end(held, GenerationStatus.COMPLETED_PARTIAL, BUDGET_SPENT_REASON)
     elif generation.execution_epoch > 0:
         end(held, GenerationStatus.COMPLETED_PARTIAL, CONTINUED_REASON)
     else:

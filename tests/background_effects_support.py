@@ -30,11 +30,13 @@ from app.ai.workflow.specialists import (
     SpecialistDefinition,
     SpecialistFactory,
     SpecialistRequest,
+    _outcome_budget,
     build_worker_request,
 )
 from app.ai.workflow.state import WorkflowState
 from app.schemas.runtime_protocol import ToolDispatchRequest, ToolDispatchResult
 from app.services.client_runtime_store import DeviceSessionRecord, InMemoryClientRuntimeStore
+from tests.turn_budget_support import usage_recorder
 
 NO_APPROVAL = {"master_enabled": False}
 
@@ -66,6 +68,9 @@ class Specialist:
     images: Any = None
     #: Run it as a Planning worker instead of as the turn's own specialist.
     as_worker: bool = False
+    #: The model and tool calls its parent gave that worker, and what it reported.
+    share: tuple[int, int] | None = None
+    result: Any = None
     #: Called after the specialist is done, before the graph can save that.
     after: Callable[[], None] = lambda: None
     #: Called with the number of each step before the model takes it. May raise.
@@ -127,16 +132,22 @@ def specialist_graph(script: Specialist, saver: Any, *, receipts: Any) -> Any:
         if script.as_worker:
             task = _worker_task(script)
             result = await factory.invoke_worker(_worker_request(task, state, script), task=task)
+            script.result = result
             script.after()
             return {"response": _worker_answer(result)}
         outcome = await factory.invoke(_request(state, script))
         script.after()
+        budget = _outcome_budget(outcome)
         outcome.response.metadata = {
             **(outcome.response.metadata or {}),
             "tool_artifacts": list(outcome.provenance.artifacts),
             "tool_images": list(outcome.provenance.images),
         }
-        return {"response": outcome.response, "execution_phase": "completed"}
+        return {
+            "response": outcome.response,
+            "execution_phase": "completed",
+            "execution_budget": budget,
+        }
 
     graph = StateGraph(WorkflowState)
     graph.add_node("chat_agent", run)
@@ -172,7 +183,7 @@ def _factory(script: Specialist, receipts: Any) -> SpecialistFactory:
         model_factory=SimpleNamespace(
             create_model_from_runtime=lambda config, **kw: _StepModel(specialist=script)
         ),
-        usage_recorder=None,
+        usage_recorder=usage_recorder(),
         settings=SimpleNamespace(
             generation_hard_model_calls_per_epoch=12,
             generation_soft_model_calls_per_epoch=11,
@@ -209,6 +220,7 @@ def _request(state: Any, script: Specialist) -> SpecialistRequest:
 
 def _worker_task(script: Specialist) -> WorkerTask:
     names = [tool.name for tool in script.tools(None)]
+    model_calls, tool_calls = script.share or (None, None)
     return WorkerTask(
         dispatch_id="dispatch-1",
         task_id="w1",
@@ -217,6 +229,8 @@ def _worker_task(script: Specialist) -> WorkerTask:
         objective="Do it.",
         parent_context={},
         allowed_tool_ids=tuple(names),
+        max_model_calls=model_calls,
+        max_tool_calls=tool_calls,
         model_request=None,
     )
 

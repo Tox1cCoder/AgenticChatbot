@@ -42,7 +42,7 @@ from app.repositories.background_settlement import (
 )
 from app.repositories.conversation_compaction import ConversationCompactionRepository
 from app.repositories.hitl_interrupt import HITLInterruptRepository
-from app.schemas.generation import BackgroundJob, BackgroundLease
+from app.schemas.generation import BackgroundJob, BackgroundLease, TurnUsage
 
 __all__ = [
     "DEADLINE_REASON",
@@ -198,6 +198,27 @@ class BackgroundLeases:
             _extend(held)
             session.commit()
             return True
+
+        return await self._arun(work)
+
+    async def acharge(
+        self, lease: BackgroundLease, model_calls: int, tool_calls: int, keep: int
+    ) -> tuple[bool, TurnUsage]:
+        """Take calls from the turn's budget before they are made.
+
+        Committed on its own: a call that was made stays charged, whatever becomes
+        of the worker. ``keep`` is how many model calls have to be left afterwards.
+        """
+
+        def work(session: Session) -> tuple[bool, TurnUsage]:
+            held = require_lease(session, lease)
+            usage = TurnUsage.model_validate(held.work.usage_counters)
+            charged = usage.spend(model_calls, tool_calls, keep=keep)
+            if charged is None:
+                return False, usage
+            held.work.usage_counters = charged.model_dump()
+            session.commit()
+            return True, charged
 
         return await self._arun(work)
 
