@@ -142,6 +142,12 @@ def test_a_long_message_is_cut_around_the_match(db):
         ("погода", "Какая ПОГОДА завтра"),
         ("ПОГОДА", "Какая погода завтра"),
         ("αθηνα", "ΑΘΗΝΑ"),
+        # A sigma has two lower-case forms, and which one depends on its place.
+        ("ΟΔΟΣ", "Η οδος είναι κλειστή"),
+        ("οδος", "Η ΟΔΟΣ ΕΙΝΑΙ ΚΛΕΙΣΤΗ"),
+        ("ΟΔΟΣ", "ΟΔΟΣΑ"),
+        ("istanbul", "İSTANBUL"),
+        ("İSTANBUL", "istanbul"),
         ("天気", "明日の天気を教えて"),
         ("الطقس", "كيف الطقس غدا"),
     ],
@@ -206,7 +212,7 @@ def test_a_deleted_conversation_is_not_found(db):
 
 
 @pytest.mark.parametrize("before", ["İ" * 300, "İa" * 250, "ẞİ" + "x" * 400])
-def test_letters_that_grow_when_folded_do_not_move_the_excerpt(db, before):
+def test_letters_that_could_grow_when_folded_do_not_move_the_excerpt(db, before):
     """In some locales a lower-case "İ" is two characters long."""
     owner = _owner(db)
     text = f"{before} the budget {'z' * 400}"
@@ -220,7 +226,17 @@ def test_letters_that_grow_when_folded_do_not_move_the_excerpt(db, before):
     assert 60 < result.match_snippet.index("budget") < 140
 
 
-def test_a_term_that_grows_when_folded_is_found(db):
+def test_an_excerpt_of_a_very_long_message_is_cut_at_once(db):
+    owner = _owner(db)
+    _conversation(db, owner, "İstanbul " + "x" * 200_000 + " budget")
+    db.execute(text("SET LOCAL statement_timeout = '3s'"))
+
+    [result] = _search(db, owner, "budget")
+
+    assert result.match_snippet.endswith("x budget")
+
+
+def test_a_term_that_could_grow_when_folded_is_found(db):
     owner = _owner(db)
     _conversation(db, owner, "x" * 300 + " İSTANBUL " + "y" * 300)
 

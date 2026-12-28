@@ -4,6 +4,9 @@
 letter outside ASCII alone. Naming a Unicode collation gives the same answer on
 every server. Text and term are folded by the same expression: Python and
 PostgreSQL disagree about letters such as "İ", so Python folds neither.
+
+Folding never changes the length of a text, so a position in the folded text is
+the position in the original.
 """
 
 from __future__ import annotations
@@ -12,7 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 from weakref import WeakKeyDictionary
 
-from sqlalchemy import Engine, Integer, case, cast, collate, func, literal, select, text
+from sqlalchemy import Engine, Integer, collate, func, literal, select, text
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import SearchConfigurationError
@@ -29,7 +32,11 @@ _chosen: WeakKeyDictionary[Engine, str | None] = WeakKeyDictionary()
 
 
 def _fold(value: Any, collation: str | None) -> Any:
-    return func.lower(value if collation is None else collate(value, collation))
+    # "İ" is the one letter whose lower case can be two characters long.
+    dotted = func.translate(value, "İ", "i")
+    lower = func.lower(dotted if collation is None else collate(dotted, collation))
+    # The two lower-case sigmas are one letter, written by its place in the word.
+    return func.translate(lower, "ς", "σ")
 
 
 def search_collation(db: Session) -> str | None:
@@ -82,23 +89,4 @@ class FoldedSearch:
         """``length`` characters of the original text with the term in the middle."""
         spare = length - func.char_length(self.term, type_=Integer)
         lead = func.greatest(spare, 0, type_=Integer) // 2
-        return func.substr(column, func.greatest(self._start(column) - lead, 1), length)
-
-    def _start(self, column: Any) -> Any:
-        """``position`` counted in the original text.
-
-        Folding can lengthen a text (ICU turns "İ" into two characters). Only then
-        is it worth adding up what each character became.
-        """
-        position = self.position(column)
-        characters = func.unnest(func.string_to_array(column, None))
-        letters = characters.table_valued(
-            "letter", with_ordinality="place", name="letters"
-        ).render_derived()
-        folded_length = func.char_length(self.fold(letters.c.letter))
-        ends = select(
-            func.sum(folded_length).over(order_by=letters.c.place).label("folded_end")
-        ).subquery("ends")
-        whole_letters = select(cast(func.count(), Integer)).where(ends.c.folded_end < position)
-        same_length = func.char_length(self.fold(column)) == func.char_length(column)
-        return case((same_length, position), else_=whole_letters.scalar_subquery() + 1)
+        return func.substr(column, func.greatest(self.position(column) - lead, 1), length)
