@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+from app.observability.background import count_refused_write
 from app.repositories.background_lease import LEASE_SECONDS, LeaseLost
 from app.schemas.generation import BackgroundJob, BackgroundLease
 from app.utils.cancellation import await_to_completion
@@ -95,6 +96,7 @@ class BackgroundRunner:
     async def _run_claimed(self, lease: BackgroundLease, claimed_at: float) -> str:
         failure: str | None = "unsettled"
         follow_up = None
+        refused = False
         try:
             job = await self._repository.aload(lease)
             work = await self._work_with_heartbeat(job, claimed_at)
@@ -104,7 +106,7 @@ class BackgroundRunner:
             causes = _leaves(error)
             # A write refused for its lease ends like a cancellation: by a Stop,
             # the deadline, or another worker.
-            cancelled = any(isinstance(cause, LeaseLost) for cause in causes)
+            cancelled = refused = any(isinstance(cause, LeaseLost) for cause in causes)
             if not cancelled:
                 failure = next(
                     (cause.reason for cause in causes if isinstance(cause, TurnFailed)),
@@ -125,6 +127,8 @@ class BackgroundRunner:
         # Cancelled with nothing on record to explain it, or already someone
         # else's. Only the first of those still has a lease to give back.
         handed_back = await self._repository.arelinquish(lease)
+        if refused and not handed_back:
+            count_refused_write()
         return "relinquished" if handed_back else "lease_lost"
 
     async def _finish(

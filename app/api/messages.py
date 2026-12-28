@@ -11,6 +11,7 @@ from fastapi.responses import StreamingResponse
 from app.core.dependency_injection import AppAutoInjector
 from app.core.exceptions import CustomHTTPException
 from app.interfaces.message_service_interface import IMessageService
+from app.observability.background import count_conflict
 from app.schemas.generation import GenerationSnapshot
 from app.schemas.message import (
     BackgroundCapabilities,
@@ -311,7 +312,8 @@ async def submit_background_message(
     ``idempotencyKey`` returns the same job, finished or not; the same key with
     other inputs is a ``409``.
     """
-    snapshot = await background_service.submit(user_id=user_id, request=submission)
+    with _refusals_as_http():
+        snapshot = await background_service.submit(user_id=user_id, request=submission)
     return ApiResponse(
         success=True, message="Accepted for background work", data=_background_job(snapshot)
     )
@@ -357,17 +359,21 @@ async def list_background_messages(
 
 @contextlib.contextmanager
 def _refusals_as_http() -> Iterator[None]:
-    """Give a refused lifecycle command its status: 404 for no such job, 409 otherwise."""
+    """Give a refused send or command its status: 404 for no such job, 409 otherwise."""
     try:
         yield
+    except CustomHTTPException as exc:
+        if exc.status_code == status.HTTP_409_CONFLICT:
+            count_conflict(exc.error_code)
+        raise
     except GenerationNotFound as exc:
         raise CustomHTTPException(
             status_code=404, detail="Generation not found.", error_code="GENERATION_NOT_FOUND"
         ) from exc
     except GenerationControlError as exc:
-        raise CustomHTTPException(
-            status_code=409, detail=str(exc), error_code=exc.detail.get("reason") or exc.code
-        ) from exc
+        code = exc.detail.get("reason") or exc.code
+        count_conflict(code)
+        raise CustomHTTPException(status_code=409, detail=str(exc), error_code=code) from exc
 
 
 @router.post(

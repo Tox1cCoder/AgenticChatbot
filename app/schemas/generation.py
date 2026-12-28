@@ -88,16 +88,25 @@ def _lease_is_live(work: Any, now: datetime | None) -> bool:
     return expires_at is not None and expires_at > (now or datetime.now(UTC))
 
 
-def _phase(row: Any, work: Any, *, background: bool, now: datetime | None) -> GenerationPhase:
+def background_phase(
+    status: GenerationStatus, block_reason: str | None, *, leased: bool
+) -> GenerationPhase:
     """Read the phase off stored facts. A missing socket is never one of them."""
-    reason = getattr(row, "continuation_block_reason", None)
-    if row.status in TERMINAL_STATUSES:
-        return "needs_review" if background and reason == REVIEW_BLOCK_REASON else "finished"
-    if row.status is GenerationStatus.CONTINUABLE:
-        return _PAUSE_PHASES.get(reason, "waiting_to_continue")
-    if background and not _lease_is_live(work, now):
-        return "queued"
-    return "working"
+    if status in TERMINAL_STATUSES:
+        return "needs_review" if block_reason == REVIEW_BLOCK_REASON else "finished"
+    if status is GenerationStatus.CONTINUABLE:
+        return _PAUSE_PHASES.get(block_reason, "waiting_to_continue")
+    return "working" if leased else "queued"
+
+
+def _phase(row: Any, work: Any, *, background: bool, now: datetime | None) -> GenerationPhase:
+    """An interactive turn has no lease, and no phase for a review."""
+    phase = background_phase(
+        row.status,
+        getattr(row, "continuation_block_reason", None),
+        leased=not background or _lease_is_live(work, now),
+    )
+    return "finished" if phase == "needs_review" and not background else phase
 
 
 class GenerationSnapshot(BaseModel):

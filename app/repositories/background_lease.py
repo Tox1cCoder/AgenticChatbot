@@ -13,7 +13,8 @@ Celery may deliver an id twice, late, or never. Delivery only suggests looking;
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from collections import Counter
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -27,6 +28,7 @@ from app.models.generation import (
     GenerationWork,
 )
 from app.models.hitl_interrupt import HITLInterruptStatus
+from app.observability.background import BackgroundLoad, count_recovery
 from app.repositories.background_settlement import (
     FAILED_TEXT,
     STOPPED_TEXT,
@@ -42,7 +44,7 @@ from app.repositories.background_settlement import (
 )
 from app.repositories.conversation_compaction import ConversationCompactionRepository
 from app.repositories.hitl_interrupt import HITLInterruptRepository
-from app.schemas.generation import BackgroundJob, BackgroundLease, TurnUsage
+from app.schemas.generation import BackgroundJob, BackgroundLease, TurnUsage, background_phase
 
 __all__ = [
     "DEADLINE_REASON",
@@ -153,7 +155,8 @@ class BackgroundLeases:
                 session.commit()
                 return None
             generation, job = held.generation, held.work
-            if job.lease_token is not None:
+            takeover = job.lease_token is not None
+            if takeover:
                 job.recovery_count += 1
             if job.deadline_at is None:
                 job.deadline_at = held.now + timedelta(seconds=MAX_ACTIVE_SECONDS)
@@ -168,6 +171,8 @@ class BackgroundLeases:
                 epoch=generation.execution_epoch,
             )
             session.commit()
+            if takeover:
+                count_recovery()
             return lease
 
         return await self._arun(work)
@@ -306,6 +311,41 @@ class BackgroundLeases:
 
         return await self._arun(work)
 
+    def measure(self) -> BackgroundLoad:
+        """How much work there is and how long it has waited, for an operator."""
+
+        def work(session: Session) -> BackgroundLoad:
+            now = session.execute(select(func.clock_timestamp())).scalar_one()
+            running = Generation.status.in_(ACTIVE_STATUSES)
+            expired = running & (GenerationWork.lease_expires_at <= now)
+            leased = func.coalesce(GenerationWork.lease_expires_at > now, False)
+            waiting = running & GenerationWork.lease_token.is_(None)
+            groups = session.execute(
+                select(
+                    Generation.status,
+                    Generation.continuation_block_reason,
+                    leased,
+                    func.count(),
+                    func.min(Generation.updated_at).filter(waiting),
+                    func.count().filter(expired),
+                    func.min(GenerationWork.lease_expires_at).filter(expired),
+                )
+                .join(GenerationWork, GenerationWork.generation_id == Generation.id)
+                .group_by(Generation.status, Generation.continuation_block_reason, leased)
+            ).all()
+            jobs: Counter[str] = Counter()
+            for status, reason, held, count, *_ in groups:
+                jobs[background_phase(status, reason, leased=held)] += count
+            del jobs["finished"]
+            return BackgroundLoad(
+                queue_age_seconds=max((_age(now, row[4]) for row in groups), default=0.0),
+                expired_leases=sum(row[5] for row in groups),
+                expired_lease_age_seconds=max((_age(now, row[6]) for row in groups), default=0.0),
+                jobs=dict(jobs),
+            )
+
+        return self._run(work)
+
     def defer_due(self, limit: int) -> list[uuid.UUID]:
         """Reserve due jobs for one scan and name them.
 
@@ -333,6 +373,10 @@ class BackgroundLeases:
             return list(due)
 
         return self._run(work)
+
+
+def _age(now: datetime, since: datetime | None) -> float:
+    return max(0.0, (now - since).total_seconds()) if since is not None else 0.0
 
 
 def _is_claimable(held: LockedJob) -> bool:

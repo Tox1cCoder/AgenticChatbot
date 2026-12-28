@@ -14,6 +14,7 @@ from collections.abc import Callable
 from contextlib import AsyncExitStack
 
 from app.core.config import settings
+from app.observability.background import close_event_tally, open_event_tally
 from app.services.background_runner import BackgroundRunner
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,8 @@ async def open_background_jobs(
     # The parent may have used this pool. Its sockets came along with the fork
     # and are still the parent's, so they are forgotten here, not closed.
     get_engine().dispose(close=False)
+    resources.callback(close_event_tally)
+    open_event_tally(settings.redis_url or settings.celery_broker_url)
     resources.push_async_callback(dispose_async_engine)
     await asyncio.to_thread(resolve_server_secrets)
 

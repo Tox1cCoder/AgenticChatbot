@@ -20,7 +20,12 @@ from app.api.messages import router as messages_router
 from app.core.auth import get_current_user_id
 from app.core.config import Settings
 from app.core.container import Container, setup_auto_injection
-from app.core.exceptions import BackgroundUnavailableError, ResourceNotFoundException
+from app.core.exceptions import (
+    BackgroundUnavailableError,
+    ConversationTurnConflictError,
+    IdempotencyKeyConflictError,
+    ResourceNotFoundException,
+)
 from app.models.enums import MessageRole
 from app.models.generation import GenerationStatus
 from app.schemas.generation import GenerationSnapshot
@@ -400,3 +405,44 @@ def test_a_client_can_ask_whether_new_work_is_taken(origin, request, jobs, accep
 
 def test_background_chat_ships_switched_off():
     assert Settings.model_fields["background_chat_enabled"].default is False
+
+
+# --- what an operator sees ----------------------------------------------------------
+
+
+@COMMANDS
+def test_a_refused_command_is_counted_by_its_code(server, jobs, monkeypatch, name, body):
+    counted: list[str] = []
+    monkeypatch.setattr("app.api.messages.count_conflict", counted.append)
+    jobs.error = StaleCommand("the job has moved on")
+    server.post(f"/messages/background/{GENERATION_ID}/{name}", json=body)
+    jobs.error = IllegalTransition("newer messages", detail={"reason": "conversation_moved_on"})
+    server.post(f"/messages/background/{GENERATION_ID}/{name}", json=body)
+    jobs.error = IdempotencyKeyConflictError()
+    server.post(f"/messages/background/{GENERATION_ID}/{name}", json=body)
+    jobs.error = GenerationNotFound("no such job")
+    server.post(f"/messages/background/{GENERATION_ID}/{name}", json=body)
+    jobs.error = None
+    server.post(f"/messages/background/{GENERATION_ID}/{name}", json=body)
+
+    assert counted == ["stale_command", "conversation_moved_on", "idempotency_key_conflict"]
+
+
+def test_a_refused_send_is_counted_by_its_code(server, jobs, monkeypatch):
+    counted: list[str] = []
+    monkeypatch.setattr("app.api.messages.count_conflict", counted.append)
+    jobs.error = ConversationTurnConflictError()
+
+    assert server.post("/messages/background", json=REQUEST).status_code == 409
+
+    assert counted == ["conversation_turn_conflict"]
+
+
+def test_a_send_refused_for_another_reason_is_no_conflict(server, jobs, monkeypatch):
+    counted: list[str] = []
+    monkeypatch.setattr("app.api.messages.count_conflict", counted.append)
+    jobs.error = BackgroundUnavailableError()
+
+    assert server.post("/messages/background", json=REQUEST).status_code == 503
+
+    assert counted == []

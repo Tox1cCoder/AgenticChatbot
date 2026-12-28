@@ -50,8 +50,9 @@ def chat(engines, tmp_path):
         yield opened
 
 
-async def _accepted(chat: DurableChat):
-    snapshot = await chat.service().submit(user_id=chat.owner_id, request=chat.submission())
+async def _accepted(chat: DurableChat, **submission):
+    request = chat.submission(**submission)
+    snapshot = await chat.service().submit(user_id=chat.owner_id, request=request)
     chat.published.clear()
     return snapshot.generation_id
 
@@ -446,3 +447,69 @@ async def test_the_process_reaper_never_touches_a_background_job(chat, caplog):
     await terminalize_own_generations(chat.generations)
 
     assert chat.generation(generation_id).status is GenerationStatus.RUNNING
+
+
+# --- what an operator sees ----------------------------------------------------------
+
+
+async def test_the_load_names_the_oldest_wait_and_the_oldest_lost_lease(chat):
+    before = chat.repository.measure()
+    generation_id = await _accepted(chat)
+    accepted_at = chat.database_now() - timedelta(minutes=10)
+    chat.set(Generation, generation_id, updated_at=accepted_at)
+
+    waiting = chat.repository.measure()
+    assert waiting.jobs["queued"] == before.jobs.get("queued", 0) + 1
+    assert waiting.queue_age_seconds == pytest.approx(max(600, before.queue_age_seconds), abs=30)
+
+    assert await chat.repository.aclaim(generation_id) is not None
+    chat.set(Generation, generation_id, updated_at=accepted_at)
+    working = chat.repository.measure()
+    assert working.jobs["working"] == before.jobs.get("working", 0) + 1
+    assert working.queue_age_seconds == pytest.approx(before.queue_age_seconds, abs=30)
+    assert working.expired_leases == before.expired_leases
+
+    past = chat.database_now() - timedelta(seconds=90)
+    chat.set(GenerationWork, generation_id, lease_expires_at=past, next_dispatch_at=past)
+    lost = chat.repository.measure()
+    assert lost.expired_leases == before.expired_leases + 1
+    oldest = max(90, before.expired_lease_age_seconds)
+    assert lost.expired_lease_age_seconds == pytest.approx(oldest, abs=30)
+
+
+async def test_the_load_leaves_out_what_is_over_except_open_reviews(chat):
+    before = chat.repository.measure().jobs
+    done = await _accepted(chat)
+    chat.set(Generation, done, status=GenerationStatus.COMPLETED)
+    chat.set(GenerationWork, done, next_dispatch_at=None)
+    unsure = await _accepted(chat, idempotencyKey="another-send")
+    assert unsure != done
+    chat.set(
+        Generation,
+        unsure,
+        status=GenerationStatus.COMPLETED_PARTIAL,
+        continuation_block_reason="mutation_outcome_unknown",
+    )
+    chat.set(GenerationWork, unsure, next_dispatch_at=None)
+
+    after = chat.repository.measure().jobs
+    assert "finished" not in after
+
+    assert after.pop("needs_review") == before.pop("needs_review", 0) + 1
+    assert after == before
+
+
+async def test_only_a_takeover_counts_as_a_recovery(chat, monkeypatch):
+    recoveries = []
+    monkeypatch.setattr(
+        "app.repositories.background_lease.count_recovery", lambda: recoveries.append(1)
+    )
+    generation_id = await _accepted(chat)
+    lease = await chat.repository.aclaim(generation_id)
+    await chat.repository.arelinquish(lease)
+    await chat.repository.aclaim(generation_id)
+    assert recoveries == []
+
+    _expire(chat, generation_id)
+    assert await chat.repository.aclaim(generation_id) is not None
+    assert recoveries == [1]

@@ -45,6 +45,7 @@ from app.core.container import (
 from app.core.server_secrets import resolve_server_secrets
 from app.database.migrations import upgrade_database
 from app.database.session import SessionLocal, get_engine
+from app.observability.background import close_event_tally, open_event_tally
 from app.services.client_device_service import periodic_session_cleanup_task
 from app.services.client_runtime_store import close_client_runtime_store
 from app.utils.exception_handler import register_exception_handlers
@@ -336,6 +337,7 @@ async def lifespan(app: FastAPI):
     _log_widget_runtime_status()
     _ensure_qdrant_collection()
     await _subscribe_generation_stop_signals()
+    open_event_tally(settings.redis_url or settings.celery_broker_url)
     if settings.enable_client_runtime_bridge:
         _client_runtime_cleanup_task = asyncio.create_task(
             periodic_session_cleanup_task(
@@ -349,6 +351,7 @@ async def lifespan(app: FastAPI):
     # streaming when the process was told to leave would otherwise block its
     # conversation until the next startup swept it.
     await _terminalize_own_generations()
+    await asyncio.to_thread(close_event_tally)
     if _client_runtime_cleanup_task is not None:
         _client_runtime_cleanup_task.cancel()
         with suppress(asyncio.CancelledError):
