@@ -14,6 +14,7 @@ duplicate, and reporting failure would risk denying an effect that happened.
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -22,11 +23,14 @@ import pytest
 from app.models.tool_execution_receipt import ReceiptStatus
 from app.services.tool_execution_receipt_service import (
     MutationExecutionScope,
+    MutationNotAdmitted,
     MutationOutcomeUnknown,
+    MutationRejected,
     NormalizedToolResult,
     ReceiptRecord,
     ToolExecutionReceiptService,
     execution_key,
+    operation_digest,
 )
 
 USER_ID = UUID("11111111-1111-1111-1111-111111111111")
@@ -45,6 +49,7 @@ def _scope(**overrides) -> MutationExecutionScope:
         "conversation_id": CONVERSATION_ID,
         "turn_id": "turn-1",
         "provider_idempotency": False,
+        "operation_digest": operation_digest(tool_id="mcp::write", arguments={"n": 1}),
     }
     payload.update(overrides)
     return MutationExecutionScope(**payload)
@@ -55,6 +60,7 @@ class FakeReceiptRepository:
 
     def __init__(self):
         self.status: ReceiptStatus | None = None
+        self.error_code: str | None = None
         self.completed_result: dict | None = None
         self.provider_receipt_id: str | None = None
         self.reserved: list[str] = []
@@ -77,8 +83,10 @@ class FakeReceiptRepository:
             self.status = ReceiptStatus.RESERVED
             return ReceiptRecord(execution_key=key, status=ReceiptStatus.RESERVED, fresh=True)
         if not self._owns(scope):
-            # Another user's receipt is not this caller's to observe or reuse.
+            raise MutationNotAdmitted("not_owned")
+        if self.status is ReceiptStatus.FAILED and self.error_code == "rejected_before_effect":
             self.reserved.append(key)
+            self.status = ReceiptStatus.RESERVED
             return ReceiptRecord(execution_key=key, status=ReceiptStatus.RESERVED, fresh=True)
         return ReceiptRecord(
             execution_key=key,
@@ -100,25 +108,42 @@ class FakeReceiptRepository:
         scope: MutationExecutionScope,
         result: dict | None,
         provider_receipt_id: str | None,
-    ):
+    ) -> bool:
         if not self._may_transition(scope):
-            return
+            return False
         self.completed.append((key, result))
         self.status = ReceiptStatus.COMPLETED
         self.completed_result = result
         self.provider_receipt_id = provider_receipt_id
+        return True
 
-    async def afail(self, *, key: str, scope: MutationExecutionScope, error_code: str) -> None:
+    async def afail(
+        self,
+        *,
+        key: str,
+        scope: MutationExecutionScope,
+        error_code: str,
+        result: dict | None = None,
+    ) -> bool:
         if not self._may_transition(scope):
-            return
+            return False
         self.failed.append((key, error_code))
         self.status = ReceiptStatus.FAILED
+        self.error_code = error_code
+        self.completed_result = result
+        return True
 
-    async def amark_outcome_unknown(self, *, key: str, scope: MutationExecutionScope) -> None:
+    async def amark_outcome_unknown(self, *, key: str, scope: MutationExecutionScope) -> bool:
         if not self._may_transition(scope):
-            return
+            return False
         self.unknown.append(key)
         self.status = ReceiptStatus.OUTCOME_UNKNOWN
+        return True
+
+    async def aread(self, *, scope: MutationExecutionScope, key: str) -> ReceiptRecord | None:
+        if self.status is None or not self._owns(scope):
+            return None
+        return ReceiptRecord(execution_key=key, status=self.status, result=self.completed_result)
 
 
 def _service(**overrides) -> ToolExecutionReceiptService:
@@ -194,16 +219,42 @@ async def test_completed_receipt_returns_recorded_result():
     invoke.assert_not_awaited()
 
 
-async def test_failed_receipt_is_retried_because_nothing_happened():
-    """A recorded failure means the provider never accepted the call."""
+async def test_a_proven_rejection_may_be_sent_again():
     service = _service()
     service.repository.status = ReceiptStatus.FAILED
+    service.repository.error_code = "rejected_before_effect"
     invoke = AsyncMock(return_value=NormalizedToolResult(content="created"))
 
     result = await service.execute_mutation(_scope(), invoke)
 
     assert result.content == "created"
     invoke.assert_awaited_once()
+
+
+async def test_a_legacy_failure_is_not_proof_that_nothing_happened():
+    """Older rows recorded every exception as failed, including a lost response."""
+    service = _service()
+    service.repository.status = ReceiptStatus.FAILED
+    service.repository.error_code = "tool_execution_failed"
+    invoke = AsyncMock()
+
+    with pytest.raises(MutationOutcomeUnknown):
+        await service.execute_mutation(_scope(), invoke)
+
+    invoke.assert_not_awaited()
+
+
+async def test_a_failure_the_tool_reported_is_answered_again_without_sending():
+    service = _service()
+    invoke = AsyncMock(return_value=NormalizedToolResult(content="exit code 1", is_error=True))
+
+    first = await service.execute_mutation(_scope(), invoke)
+    second = await service.execute_mutation(_scope(), invoke)
+
+    assert (first.content, first.is_error) == ("exit code 1", True)
+    assert (second.content, second.is_error) == ("exit code 1", True)
+    invoke.assert_awaited_once()
+    assert service.repository.status is ReceiptStatus.FAILED
 
 
 async def test_reserved_non_idempotent_call_becomes_unknown():
@@ -247,17 +298,85 @@ async def test_outcome_unknown_receipt_is_never_retried():
     invoke.assert_not_awaited()
 
 
-async def test_a_raising_invocation_records_failure_and_propagates():
+async def test_an_explicit_rejection_is_recorded_as_one():
     service = _service()
 
     async def invoke() -> NormalizedToolResult:
-        raise RuntimeError("provider refused")
+        raise MutationRejected("bad arguments")
 
-    with pytest.raises(RuntimeError, match="provider refused"):
+    with pytest.raises(MutationRejected, match="bad arguments"):
         await service.execute_mutation(_scope(), invoke)
 
-    key = execution_key(_scope())
-    assert service.repository.failed == [(key, "tool_execution_failed")]
+    assert service.repository.failed == [(execution_key(_scope()), "rejected_before_effect")]
+
+
+async def test_an_unexpected_exception_is_not_evidence_of_no_effect():
+    service = _service()
+
+    async def invoke() -> NormalizedToolResult:
+        raise RuntimeError("socket closed")
+
+    with pytest.raises(MutationOutcomeUnknown) as raised:
+        await service.execute_mutation(_scope(), invoke)
+
+    assert isinstance(raised.value.__cause__, RuntimeError)
+    assert service.repository.failed == []
+    assert service.repository.unknown == [execution_key(_scope())]
+
+
+async def test_an_unreachable_store_sends_nothing():
+    service = _service()
+    service.repository.areserve = AsyncMock(side_effect=ConnectionError("database down"))
+    invoke = AsyncMock()
+
+    with pytest.raises(MutationNotAdmitted):
+        await service.execute_mutation(_scope(), invoke)
+
+    invoke.assert_not_awaited()
+
+
+async def test_an_effect_that_could_not_be_recorded_is_unknown():
+    service = _service()
+    service.repository.acomplete = AsyncMock(side_effect=ConnectionError("database down"))
+    invoke = AsyncMock(return_value=NormalizedToolResult(content="sent"))
+
+    with pytest.raises(MutationOutcomeUnknown):
+        await service.execute_mutation(_scope(), invoke)
+
+
+async def test_a_completion_that_changed_no_row_is_unknown():
+    service = _service()
+    service.repository.acomplete = AsyncMock(return_value=False)
+    invoke = AsyncMock(return_value=NormalizedToolResult(content="sent"))
+
+    with pytest.raises(MutationOutcomeUnknown):
+        await service.execute_mutation(_scope(), invoke)
+
+
+async def test_a_completion_whose_acknowledgement_was_lost_is_read_back():
+    service = _service()
+    committed = service.repository.acomplete
+
+    async def commit_then_drop(**kwargs):
+        await committed(**kwargs)
+        raise ConnectionError("connection reset")
+
+    service.repository.acomplete = commit_then_drop
+    invoke = AsyncMock(return_value=NormalizedToolResult(content="sent"))
+
+    assert (await service.execute_mutation(_scope(), invoke)).content == "sent"
+
+
+async def test_a_cancelled_call_leaves_the_receipt_reserved():
+    service = _service()
+
+    async def invoke() -> NormalizedToolResult:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await service.execute_mutation(_scope(), invoke)
+
+    assert service.repository.status is ReceiptStatus.RESERVED
 
 
 async def test_control_flow_exceptions_leave_the_receipt_reserved():
@@ -277,37 +396,45 @@ async def test_control_flow_exceptions_leave_the_receipt_reserved():
     assert service.repository.status is ReceiptStatus.RESERVED
 
 
-async def test_another_users_receipt_is_not_reused():
+@pytest.mark.parametrize("status", [ReceiptStatus.COMPLETED, ReceiptStatus.RESERVED])
+async def test_a_key_held_by_another_user_sends_nothing(status):
+    """Without a receipt of its own, the caller has no right to dispatch."""
     service = _service()
-    service.repository.status = ReceiptStatus.COMPLETED
+    service.repository.status = status
     service.repository.completed_result = {"content": "someone elses effect"}
     service.repository.owner_user_id = OTHER_USER_ID
-    invoke = AsyncMock(return_value=NormalizedToolResult(content="mine"))
+    invoke = AsyncMock()
 
-    result = await service.execute_mutation(_scope(), invoke)
+    with pytest.raises(MutationNotAdmitted):
+        await service.execute_mutation(_scope(), invoke)
 
-    assert result.content == "mine"
-    invoke.assert_awaited_once()
+    invoke.assert_not_awaited()
+    assert service.repository.status is status
 
 
-async def test_a_caller_never_closes_a_receipt_it_does_not_own():
-    """Every transition carries the caller's scope, so the SQL can match the owner only.
+# ----------------------------------------------------------------------
+# what was approved
+# ----------------------------------------------------------------------
 
-    The key embeds the checkpoint thread, so a collision is practically
-    unreachable; if one happens, keying the transition on ``execution_key``
-    alone would record this caller's outcome on the owner's receipt.
-    """
-    service = _service()
-    service.repository.status = ReceiptStatus.RESERVED
-    service.repository.owner_user_id = OTHER_USER_ID
-    invoke = AsyncMock(return_value=NormalizedToolResult(content="mine"))
 
-    result = await service.execute_mutation(_scope(), invoke)
+def test_the_operation_digest_names_the_whole_operation():
+    base = {
+        "tool_id": "fs::write",
+        "arguments": {"path": "a", "text": "b"},
+        "device_id": "device-1",
+        "tool_instance_id": "instance-1",
+    }
+    digest = operation_digest(**base)
 
-    assert result.content == "mine"
-    assert service.repository.transition_scopes == [_scope()]
-    assert service.repository.status is ReceiptStatus.RESERVED
-    assert service.repository.completed == []
+    assert len(digest) == 64
+    assert digest == operation_digest(**{**base, "arguments": {"text": "b", "path": "a"}})
+    for change in (
+        {"tool_id": "fs::delete"},
+        {"arguments": {"path": "a", "text": "c"}},
+        {"device_id": "device-2"},
+        {"tool_instance_id": "instance-2"},
+    ):
+        assert digest != operation_digest(**{**base, **change})
 
 
 # ----------------------------------------------------------------------

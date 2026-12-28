@@ -58,6 +58,7 @@ from app.services.tool_execution_receipt_service import (
     MutationExecutionScope,
     NormalizedToolResult,
     ToolExecutionReceiptService,
+    operation_digest,
 )
 from tests.database_isolation import run_on_psycopg_loop
 
@@ -314,6 +315,9 @@ class RecordingWorkerRuntime:
             task_id=task.task_id,
             tool_call_id=f"call-{task.task_id}",
             tool_id="mcp::send_email",
+            operation_digest=operation_digest(
+                tool_id="mcp::send_email", arguments={"task": task.task_id}
+            ),
             **self._scope_template,
         )
 

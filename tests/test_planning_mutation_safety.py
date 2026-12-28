@@ -59,14 +59,17 @@ class ReceiptLedger:
         self.status[key] = "reserved"
         return ReceiptRecord(execution_key=key, status=ReceiptStatus.RESERVED, fresh=True)
 
-    async def afail(self, *, key, scope, error_code):
+    async def afail(self, *, key, scope, error_code, result=None):
         self.status[key] = "failed"
+        return True
 
     async def amark_outcome_unknown(self, *, key, scope):
         self.status[key] = "outcome_unknown"
+        return True
 
     async def acomplete(self, *, key, scope, result, provider_receipt_id):
         self.status[key] = "completed"
+        return True
 
     async def ahas_unresolved_task(
         self, *, user_id, conversation_id, thread_id, dispatch_id, task_id

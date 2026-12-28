@@ -6,9 +6,11 @@ from enum import Enum
 from typing import Any
 
 from anyio import BrokenResourceError, ClosedResourceError
+from langchain_core.tools import ToolException
 
 from .client_runtime_errors import (
-    OUTCOME_UNKNOWN_CODES,
+    NEVER_RAN_CODES,
+    REPORTED_FAILURE_CODES,
     ClientRuntimeToolError,
     classify_client_runtime_error_code,
 )
@@ -236,16 +238,35 @@ def classify_tool_error(
     )
 
 
-def outcome_may_have_happened(exception: BaseException) -> bool:
-    """Whether a failed call might still have had its effect.
+class FailureEffect(str, Enum):
+    """What a failed call says about its effect. Each value is an artifact marker.
 
-    A timeout stops the waiting, not the work: the runner abandons a call at
-    its deadline, and the device may have finished it. A device failure counts
-    only when its code says the tool could have run.
+    Set only by this server from evidence it holds, never from a tool's text:
+    ``REJECTED`` is what lets a write be sent again.
+    """
+
+    REJECTED = "rejected_before_effect"
+    REPORTED = "reported_failure"
+    UNKNOWN = "outcome_unknown"
+
+
+def failure_effect(exception: BaseException) -> FailureEffect:
+    """Whether a failed call never ran, ran and said so, or cannot be decided.
+
+    Undecided is the default. A timeout stops the waiting, not the work, and an
+    unexpected exception may have been raised after the effect.
     """
     if isinstance(exception, ClientRuntimeToolError):
-        return exception.context.code in OUTCOME_UNKNOWN_CODES
-    return isinstance(exception, TimeoutError)
+        if exception.context.code in NEVER_RAN_CODES:
+            return FailureEffect.REJECTED
+        if exception.context.code in REPORTED_FAILURE_CODES:
+            return FailureEffect.REPORTED
+        return FailureEffect.UNKNOWN
+    if getattr(exception, "rejected_before_effect", False) is True:
+        return FailureEffect.REJECTED
+    if isinstance(exception, ToolException):
+        return FailureEffect.REPORTED
+    return FailureEffect.UNKNOWN
 
 
 def build_tool_error_payloads(
@@ -254,7 +275,13 @@ def build_tool_error_payloads(
     tool_name: str,
     exception: BaseException,
     policy_retry_allowed: bool,
+    effect: FailureEffect | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    """The model's and the artifact's account of one failed call.
+
+    ``effect`` overrides what the exception alone would say, for a caller that
+    knows the call never reached its tool.
+    """
     model_retryable = summary.failure_retryable and policy_retry_allowed
     model_payload = summary.model_dict(policy_retry_allowed=policy_retry_allowed)
     terminal_output = skill_terminal_output(exception)
@@ -282,8 +309,7 @@ def build_tool_error_payloads(
         artifact_detail["runtime_error_context"] = exception.context.model_dump(mode="json")
     if terminal_output is not None:
         artifact_detail["skill_terminal_error"] = True
-    if outcome_may_have_happened(exception):
-        # Read by the mutation receipt path, which must not record such a call
-        # as a clean failure that a replay may repeat.
-        artifact_detail["outcome_unknown"] = True
+    # Read by the mutation receipt path: it decides whether a replay may repeat
+    # the call, must repeat the recorded answer, or must stop.
+    artifact_detail[(effect or failure_effect(exception)).value] = True
     return model_content, artifact_detail

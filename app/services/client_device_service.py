@@ -29,6 +29,12 @@ logger = logging.getLogger(__name__)
 _CLIENT_SKILL_ACTIVATE_QID = "client_skill::activate"
 
 
+class ToolArgumentsTooLarge(ValueError):
+    """The request is too big for the device's socket, so it was not sent."""
+
+    rejected_before_effect = True
+
+
 class ClientDeviceService:
     """Service for managing client devices."""
 
@@ -128,7 +134,7 @@ class ClientDeviceService:
         if request_bytes > RUNTIME_MAX_MESSAGE_BYTES:
             # Sending it would make the device drop the whole connection, and
             # every other call in flight with it.
-            raise ValueError(
+            raise ToolArgumentsTooLarge(
                 f"Tool arguments are too large to send to the device ({request_bytes:,} "
                 f"bytes; the limit is {RUNTIME_MAX_MESSAGE_BYTES:,}). Send the content "
                 "in smaller parts."

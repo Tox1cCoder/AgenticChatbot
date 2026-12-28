@@ -19,12 +19,11 @@ from __future__ import annotations
 
 import asyncio
 import os
-import sys
 from collections.abc import Iterator
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import create_engine, delete, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -35,12 +34,17 @@ from app.models.tool_execution_receipt import ReceiptStatus, ToolExecutionReceip
 from app.models.user import User
 from app.repositories.tool_execution_receipt import ToolExecutionReceiptRepository
 from app.services.tool_execution_receipt_service import (
+    MutationBusy,
     MutationExecutionScope,
+    MutationNotAdmitted,
     MutationOutcomeUnknown,
+    MutationRejected,
     NormalizedToolResult,
     ToolExecutionReceiptService,
     execution_key,
+    operation_digest,
 )
+from tests.database_isolation import run_on_psycopg_loop
 
 pytestmark = pytest.mark.selector_event_loop
 
@@ -79,10 +83,7 @@ def engines():
         yield factory, async_factory
     finally:
         engine.dispose()
-        if sys.platform == "win32":
-            asyncio.run(async_engine.dispose(), loop_factory=asyncio.SelectorEventLoop)
-        else:
-            asyncio.run(async_engine.dispose())
+        run_on_psycopg_loop(async_engine.dispose())
 
 
 @pytest.fixture()
@@ -150,6 +151,7 @@ def _scope(owner_id: UUID, conversation_id: UUID, **overrides) -> MutationExecut
         "user_id": owner_id,
         "conversation_id": conversation_id,
         "turn_id": "turn-1",
+        "operation_digest": operation_digest(tool_id="mcp::write", arguments={"to": "team"}),
     }
     payload.update(overrides)
     return MutationExecutionScope(**payload)
@@ -247,41 +249,36 @@ async def test_a_terminal_receipt_is_never_overwritten(seeded: Seeded) -> None:
     assert row.error_code is None
 
 
-async def test_a_foreign_owner_cannot_close_the_owners_receipt(seeded: Seeded) -> None:
-    """Fails if a transition matches on ``execution_key`` alone.
+def _intruding(scope: MutationExecutionScope, user: UUID, conversation: UUID):
+    return scope.model_copy(update={"user_id": user, "conversation_id": conversation})
 
-    A foreign row reads back as fresh, so the intruder runs its own call; its
-    outcome must land nowhere, least of all on the owner's reserved row.
-    """
+
+async def test_a_foreign_owner_gets_no_right_to_send(seeded: Seeded) -> None:
+    """The key is taken and the row is not theirs, so there is nothing to dispatch under."""
     repository, owner_id, conversation_id, other_user_id, other_conversation_id, factory = (
         seeded
     )
     owner_scope = _scope(owner_id, conversation_id)
     key = execution_key(owner_scope)
     await repository.areserve(scope=owner_scope, key=key)
-    intruder_scope = owner_scope.model_copy(
-        update={"user_id": other_user_id, "conversation_id": other_conversation_id}
-    )
+    intruder = _intruding(owner_scope, other_user_id, other_conversation_id)
+    sent: list[str] = []
 
     async def _invoke() -> NormalizedToolResult:
+        sent.append("intruder effect")
         return NormalizedToolResult(content="intruder effect")
 
-    def _assert_owner_row_untouched() -> None:
-        row = _row(factory, key)
-        assert row.user_id == owner_id
-        assert row.status is ReceiptStatus.RESERVED
-        assert row.result_json is None
-        assert row.error_code is None
+    with pytest.raises(MutationNotAdmitted):
+        await ToolExecutionReceiptService(repository=repository).execute_mutation(
+            intruder, _invoke
+        )
+    assert await repository.afail(key=key, scope=intruder, error_code="x") is False
+    assert await repository.amark_outcome_unknown(key=key, scope=intruder) is False
 
-    service = ToolExecutionReceiptService(repository=repository)
-    result = await service.execute_mutation(intruder_scope, _invoke)
-
-    assert result.content == "intruder effect"
-    _assert_owner_row_untouched()
-
-    await repository.afail(key=key, scope=intruder_scope, error_code="tool_execution_failed")
-    await repository.amark_outcome_unknown(key=key, scope=intruder_scope)
-    _assert_owner_row_untouched()
+    assert sent == []
+    row = _row(factory, key)
+    assert row.user_id == owner_id
+    assert row.status is ReceiptStatus.RESERVED
 
 
 async def test_a_receipt_owned_by_another_user_is_not_readable(seeded: Seeded) -> None:
@@ -289,7 +286,6 @@ async def test_a_receipt_owned_by_another_user_is_not_readable(seeded: Seeded) -
     repository, owner_id, conversation_id, other_user_id, other_conversation_id, _ = seeded
     owner_scope = _scope(owner_id, conversation_id)
     key = execution_key(owner_scope)
-
     await repository.areserve(scope=owner_scope, key=key)
     await repository.acomplete(
         key=key,
@@ -297,14 +293,200 @@ async def test_a_receipt_owned_by_another_user_is_not_readable(seeded: Seeded) -
         result={"content": "someone elses effect"},
         provider_receipt_id=None,
     )
+    intruder = _intruding(owner_scope, other_user_id, other_conversation_id)
 
-    intruder_scope = owner_scope.model_copy(
-        update={"user_id": other_user_id, "conversation_id": other_conversation_id}
+    with pytest.raises(MutationNotAdmitted):
+        await repository.areserve(scope=intruder, key=key)
+    assert await repository.aread(scope=intruder, key=key) is None
+
+
+async def test_successful_reclaim_is_replayed(seeded: Seeded) -> None:
+    repo, user, conversation, _, _, sessions = seeded
+    service = ToolExecutionReceiptService(repository=repo)
+    scope = _scope(user, conversation)
+    effects: list[str] = []
+
+    async def reject() -> NormalizedToolResult:
+        raise MutationRejected("rejected before send")
+
+    async def send() -> NormalizedToolResult:
+        effects.append("sent")
+        return NormalizedToolResult(content="sent")
+
+    with pytest.raises(MutationRejected):
+        await service.execute_mutation(scope, reject)
+    for _ in range(2):
+        assert (await service.execute_mutation(scope, send)).content == "sent"
+    assert effects == ["sent"]
+    assert _row(sessions, execution_key(scope)).status == ReceiptStatus.COMPLETED
+
+
+@pytest.mark.parametrize("mismatched_owner", [False, True])
+async def test_a_conversation_the_user_does_not_own_admits_nothing(
+    seeded: Seeded, mismatched_owner: bool
+) -> None:
+    repo, user, _, _, other_conversation, sessions = seeded
+    scope = _scope(user, other_conversation if mismatched_owner else uuid4())
+
+    with pytest.raises(MutationNotAdmitted):
+        await repo.areserve(scope=scope, key=execution_key(scope))
+    assert _row(sessions, execution_key(scope)) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"tool_id": "mcp::delete"},
+        {"operation_digest": operation_digest(tool_id="mcp::write", arguments={"to": "all"})},
+    ],
+)
+@pytest.mark.parametrize("completed", [False, True])
+async def test_a_changed_operation_cannot_use_the_same_call(
+    seeded: Seeded, change: dict, completed: bool
+) -> None:
+    repo, user, conversation, _, _, sessions = seeded
+    scope = _scope(user, conversation)
+    key = execution_key(scope)
+    await repo.areserve(scope=scope, key=key)
+    if completed:
+        await repo.acomplete(
+            key=key, scope=scope, result={"content": "sent"}, provider_receipt_id=None
+        )
+    else:
+        await repo.afail(key=key, scope=scope, error_code="rejected_before_effect")
+
+    with pytest.raises(MutationNotAdmitted):
+        await repo.areserve(scope=scope.model_copy(update=change), key=key)
+    assert _row(sessions, key).status is not ReceiptStatus.RESERVED
+
+
+async def test_a_receipt_without_a_fingerprint_never_authorizes_a_send(seeded: Seeded) -> None:
+    """Rows older than the column cannot say what was approved."""
+    repo, user, conversation, _, _, sessions = seeded
+    scope = _scope(user, conversation)
+    key = execution_key(scope)
+    await repo.areserve(scope=scope, key=key)
+    await repo.afail(key=key, scope=scope, error_code="rejected_before_effect")
+    with sessions.begin() as session:
+        session.execute(
+            update(ToolExecutionReceipt)
+            .where(ToolExecutionReceipt.execution_key == key)
+            .values(operation_digest=None)
+        )
+
+    assert (await repo.areserve(scope=scope, key=key)).fresh is False
+
+
+async def test_two_simultaneous_reclaims_send_once(seeded: Seeded) -> None:
+    repo, user, conversation, _, _, sessions = seeded
+    scope = _scope(user, conversation)
+    key = execution_key(scope)
+    await repo.areserve(scope=scope, key=key)
+    await repo.afail(key=key, scope=scope, error_code="rejected_before_effect")
+
+    claims = await asyncio.gather(*(repo.areserve(scope=scope, key=key) for _ in range(4)))
+
+    assert [claim.fresh for claim in claims].count(True) == 1
+    row = _row(sessions, key)
+    assert row.status is ReceiptStatus.RESERVED
+    assert row.error_code is None
+
+
+async def test_a_concurrent_caller_waits_for_the_winner_and_reads_its_result(
+    seeded: Seeded,
+) -> None:
+    """A live reservation is a call in progress, not a lost one."""
+    repo, user, conversation, _, _, sessions = seeded
+    service = ToolExecutionReceiptService(repository=repo)
+    scope = _scope(user, conversation)
+    started, release = asyncio.Event(), asyncio.Event()
+    effects: list[str] = []
+
+    async def send() -> NormalizedToolResult:
+        effects.append("sent")
+        started.set()
+        await release.wait()
+        return NormalizedToolResult(content="sent")
+
+    winner = asyncio.create_task(service.execute_mutation(scope, send))
+    await started.wait()
+    loser = asyncio.create_task(service.execute_mutation(scope, send))
+    await asyncio.sleep(0.1)
+    assert not loser.done()
+    release.set()
+
+    assert [r.content for r in await asyncio.gather(winner, loser)] == ["sent", "sent"]
+    assert effects == ["sent"]
+    assert _row(sessions, execution_key(scope)).status is ReceiptStatus.COMPLETED
+
+
+async def test_waiting_for_another_write_is_bounded(seeded: Seeded) -> None:
+    repo, user, conversation, _, _, sessions = seeded
+    service = ToolExecutionReceiptService(repository=repo, admission_wait_seconds=0.1)
+    first, second = _scope(user, conversation), _scope(user, conversation)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold() -> NormalizedToolResult:
+        started.set()
+        await release.wait()
+        return NormalizedToolResult(content="first")
+
+    async def never() -> NormalizedToolResult:
+        raise AssertionError("sent while another write was outstanding")
+
+    holder = asyncio.create_task(service.execute_mutation(first, hold))
+    await started.wait()
+    with pytest.raises(MutationBusy):
+        await service.execute_mutation(second, never)
+    release.set()
+
+    assert (await holder).content == "first"
+    assert _row(sessions, execution_key(second)) is None
+
+
+@pytest.mark.parametrize("adjudicated", [False, True])
+async def test_an_undecided_write_blocks_every_later_write_of_its_turn(
+    seeded: Seeded, adjudicated: bool
+) -> None:
+    repo, user, conversation, _, _, sessions = seeded
+    lost = _scope(user, conversation, task_id="w1")
+    await repo.areserve(scope=lost, key=execution_key(lost))
+    if adjudicated:
+        await repo.amark_outcome_unknown(key=execution_key(lost), scope=lost)
+    later = _scope(user, conversation, task_id="w2", dispatch_id="d2")
+    sent: list[str] = []
+
+    async def send() -> NormalizedToolResult:
+        sent.append("sent")
+        return NormalizedToolResult(content="sent")
+
+    service = ToolExecutionReceiptService(repository=repo)
+    with pytest.raises(MutationOutcomeUnknown):
+        await service.execute_mutation(later, send)
+
+    assert sent == []
+    assert _row(sessions, execution_key(later)) is None
+    # Another turn of the same conversation is not held up by it.
+    other_turn = _scope(user, conversation, turn_id="turn-2", thread_id="routing-v2:c:turn-2")
+    assert (await service.execute_mutation(other_turn, send)).content == "sent"
+
+
+async def test_a_completed_call_is_replayed_even_while_the_turn_is_blocked(
+    seeded: Seeded,
+) -> None:
+    repo, user, conversation, _, _, _ = seeded
+    done, lost = _scope(user, conversation), _scope(user, conversation)
+    await repo.areserve(scope=done, key=execution_key(done))
+    await repo.acomplete(
+        key=execution_key(done), scope=done, result={"content": "ok"}, provider_receipt_id=None
     )
-    record = await repository.areserve(scope=intruder_scope, key=key)
+    await repo.areserve(scope=lost, key=execution_key(lost))
 
-    assert record.fresh is True
-    assert record.result is None
+    async def never() -> NormalizedToolResult:
+        raise AssertionError("a completed call was sent again")
+
+    service = ToolExecutionReceiptService(repository=repo)
+    assert (await service.execute_mutation(done, never)).content == "ok"
 
 
 async def test_a_bounded_result_is_stored_and_read_back(seeded: Seeded) -> None:
@@ -440,7 +622,8 @@ async def test_a_task_with_a_reserved_or_unknown_receipt_is_unresolved(seeded: S
     """A worker that stopped mid-call left its receipt reserved; that is undecided."""
     repository, owner_id, conversation_id, _, _, _ = seeded
     reserved = _scope(owner_id, conversation_id, task_id="w1")
-    unknown = _scope(owner_id, conversation_id, task_id="w2")
+    # Its own turn: an undecided write admits no other write in the same one.
+    unknown = _scope(owner_id, conversation_id, task_id="w2", turn_id="turn-1b")
     await repository.areserve(scope=reserved, key=execution_key(reserved))
     await repository.areserve(scope=unknown, key=execution_key(unknown))
     await repository.amark_outcome_unknown(key=execution_key(unknown), scope=unknown)
@@ -453,14 +636,14 @@ async def test_a_task_whose_receipts_are_settled_is_resolved(seeded: Seeded) -> 
     repository, owner_id, conversation_id, _, _, _ = seeded
     completed = _scope(owner_id, conversation_id, task_id="w1")
     failed = _scope(owner_id, conversation_id, task_id="w1")
-    for scope in (completed, failed):
-        await repository.areserve(scope=scope, key=execution_key(scope))
+    await repository.areserve(scope=completed, key=execution_key(completed))
     await repository.acomplete(
         key=execution_key(completed),
         scope=completed,
         result={"content": "ok"},
         provider_receipt_id=None,
     )
+    await repository.areserve(scope=failed, key=execution_key(failed))
     await repository.afail(key=execution_key(failed), scope=failed, error_code="rejected")
 
     assert await _unresolved(repository, owner_id, conversation_id, "w1") is False

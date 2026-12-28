@@ -9,16 +9,22 @@ The state machine is deliberately small:
 
 * no row          -> reserve, invoke, complete in the same breath as the effect
 * ``completed``   -> return the recorded result; do not invoke
-* ``failed``      -> the provider never accepted it, so invoking again is safe
-* ``reserved``    -> a previous attempt was lost mid-flight
+* ``failed``      -> proven never sent: may be sent again. Reported by the tool
+  itself: return that report. Anything else (older rows): unknown
+* ``reserved``    -> a call in progress here, or one its process lost mid-flight
 * ``outcome_unknown`` -> already adjudicated as unknowable; never retried
 
-The ``reserved`` case is the only interesting one, and it is where honesty
-matters more than convenience. If the provider deduplicates on a key we
-supply, retrying under the *same* key is safe and we do it. If it does not,
-nobody can say whether the effect happened: retrying risks a duplicate and
-reporting failure risks denying a real effect. So the row becomes
-``outcome_unknown`` and the caller is told exactly that.
+The right to send is one committed reservation, never the absence of a row.
+Every other answer -- no store, no owner, a different operation under the same
+key, another undecided write in the turn -- sends nothing.
+
+A ``reserved`` row whose call is not running in this process was lost. If the
+provider deduplicates on a key we supply, retrying under the *same* key is safe
+and we do it. If it does not, nobody can say whether the effect happened:
+retrying risks a duplicate and reporting failure risks denying a real effect.
+So the row becomes ``outcome_unknown`` and the caller is told exactly that.
+A turn runs in one process at a time, which is what makes "not running here"
+mean "lost".
 
 A model can neither supply nor read an execution key. Identity comes from
 runtime and config metadata only, because a key the model could choose is a
@@ -28,10 +34,12 @@ duplicate.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import inspect
+import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 from uuid import UUID
 
@@ -43,13 +51,23 @@ from app.models.tool_execution_receipt import ReceiptStatus
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "REJECTED_BEFORE_EFFECT",
+    "MutationBusy",
     "MutationExecutionScope",
+    "MutationNotAdmitted",
     "MutationOutcomeUnknown",
+    "MutationRejected",
     "NormalizedToolResult",
     "ReceiptRecord",
     "ToolExecutionReceiptService",
     "execution_key",
+    "operation_digest",
 ]
+
+#: The one failure code that licenses sending the same call again.
+REJECTED_BEFORE_EFFECT = "rejected_before_effect"
+#: The tool ran and answered with a failure. Final: replayed, never re-sent.
+REPORTED_FAILURE = "reported_failure"
 
 #: Reserved separator for the key preimage. A field cannot contain it, so no
 #: combination of field values can be rearranged into a different call's key.
@@ -66,6 +84,22 @@ class MutationOutcomeUnknown(RuntimeError):
     def __init__(self, execution_key: str) -> None:
         super().__init__("mutation_outcome_unknown")
         self.execution_key = execution_key
+
+
+class MutationRejected(RuntimeError):
+    """The call was definitely refused before it could have any effect.
+
+    Carries the text the model sees. Raise it only on proof: it is what lets a
+    later attempt send the same call.
+    """
+
+
+class MutationBusy(RuntimeError):
+    """Another write of this turn is still running. This call was not sent."""
+
+
+class MutationNotAdmitted(RuntimeError):
+    """The caller has no right to send this call. It was not sent."""
 
 
 class MutationExecutionScope(BaseModel):
@@ -87,6 +121,7 @@ class MutationExecutionScope(BaseModel):
     user_id: UUID
     conversation_id: UUID
     turn_id: str = Field(min_length=1, max_length=160)
+    operation_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     provider_idempotency: bool = False
 
 
@@ -103,6 +138,30 @@ def execution_key(scope: MutationExecutionScope) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
+def operation_digest(
+    *,
+    tool_id: str,
+    arguments: Mapping[str, Any],
+    device_id: str | None = None,
+    tool_instance_id: str | None = None,
+) -> str:
+    """What was approved: the arguments and the exact tool they were approved for.
+
+    The execution key names a call; this names what the call does. A key whose
+    digest changed is a different operation wearing an approved call's identity.
+    """
+    operation = {
+        "tool": tool_id,
+        "arguments": arguments,
+        "device": device_id,
+        "instance": tool_instance_id,
+    }
+    canonical = json.dumps(
+        operation, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 class NormalizedToolResult(BaseModel):
     """What a mutating tool produced, in the shape a replay can return.
 
@@ -116,6 +175,8 @@ class NormalizedToolResult(BaseModel):
     content: str = ""
     artifact_ref: str | None = None
     provider_receipt_id: str | None = None
+    #: The tool answered, and its answer was a failure.
+    is_error: bool = False
 
     def model_visible_payload(self) -> dict[str, Any]:
         """The subset a model may read. Never includes a provider receipt."""
@@ -126,17 +187,26 @@ class NormalizedToolResult(BaseModel):
 
     def stored_payload(self) -> dict[str, Any]:
         """The bounded record a replay reads back."""
-        return self.model_visible_payload()
+        payload = self.model_visible_payload()
+        if self.is_error:
+            payload["is_error"] = True
+        return payload
 
 
 class ReceiptRecord(BaseModel):
-    """What the repository knows about one execution key right now."""
+    """What the repository knows about one execution key right now.
+
+    ``fresh`` is the right to send. ``blocking`` means the row is not the
+    caller's own: it is another write of the same turn whose effect is still
+    undecided, and the caller's was not admitted because of it.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     execution_key: str
     status: ReceiptStatus
     fresh: bool = False
+    blocking: bool = False
     result: dict[str, Any] | None = None
     provider_receipt_id: str | None = None
 
@@ -147,8 +217,12 @@ MutationInvoke = Callable[..., Awaitable[NormalizedToolResult]]
 class ToolExecutionReceiptService:
     """Runs one mutating tool call at most once per execution key."""
 
-    def __init__(self, *, repository: Any) -> None:
+    def __init__(self, *, repository: Any, admission_wait_seconds: float = 120.0) -> None:
         self.repository = repository
+        self._admission_wait_seconds = admission_wait_seconds
+        #: Calls this process is making now, by execution key. The event is set
+        #: when the call ends, however it ends.
+        self._in_flight: dict[str, asyncio.Event] = {}
 
     async def execute_mutation(
         self, scope: MutationExecutionScope, invoke: MutationInvoke
@@ -160,22 +234,79 @@ class ToolExecutionReceiptService:
         make the refusal unretryable.
         """
         key = execution_key(scope)
-        record = await self.repository.areserve(scope=scope, key=key)
+        deadline = asyncio.get_running_loop().time() + self._admission_wait_seconds
+        while (running := self._in_flight.get(key)) is not None:
+            await self._wait_for(running, deadline)
 
-        if not record.fresh:
-            decided = self._replay(record, scope, key)
+        finished = self._in_flight[key] = asyncio.Event()
+        try:
+            decided = await self._admit(scope, key, deadline)
             if decided is not None:
                 return decided
-            if record.status is ReceiptStatus.RESERVED and not scope.provider_idempotency:
-                await self.repository.amark_outcome_unknown(key=key, scope=scope)
-                logger.warning(
-                    "Mutation %s on %s has an unknown outcome; provider offers no idempotency",
-                    key[:12],
-                    scope.tool_id,
-                )
-                raise MutationOutcomeUnknown(key)
+            return await self._invoke_and_record(scope, invoke, key)
+        finally:
+            del self._in_flight[key]
+            finished.set()
 
-        return await self._invoke_and_record(scope, invoke, key)
+    async def _admit(
+        self, scope: MutationExecutionScope, key: str, deadline: float
+    ) -> NormalizedToolResult | None:
+        """``None`` once this caller holds the right to send, else the recorded answer."""
+        suspected: str | None = None
+        while True:
+            record = await self._reserve(scope, key)
+            if record.fresh:
+                return None
+            if not record.blocking:
+                if record.status is not ReceiptStatus.RESERVED:
+                    return self._replay(record, key)
+                if scope.provider_idempotency:
+                    return None
+                # Held by this caller's own entry in ``_in_flight``, so no call
+                # is behind the reservation any more.
+                if await self.repository.amark_outcome_unknown(key=key, scope=scope):
+                    logger.warning("Write %s on %s was lost mid-call", key[:12], scope.tool_id)
+                    raise MutationOutcomeUnknown(key)
+                continue  # It was settled between the read and the mark.
+
+            blocker = record.execution_key
+            running = self._in_flight.get(blocker)
+            if record.status is ReceiptStatus.RESERVED and running is not None:
+                await self._wait_for(running, deadline)
+            elif record.status is ReceiptStatus.RESERVED and suspected != blocker:
+                # It may have ended between the read and this check; only a
+                # second look that still finds it reserved proves it was lost.
+                suspected = blocker
+            else:
+                raise MutationOutcomeUnknown(blocker)
+
+    async def _reserve(self, scope: MutationExecutionScope, key: str) -> ReceiptRecord:
+        try:
+            return await self.repository.areserve(scope=scope, key=key)
+        except MutationNotAdmitted:
+            raise
+        except Exception as exc:
+            raise MutationNotAdmitted("receipt_store_unavailable") from exc
+
+    @staticmethod
+    async def _wait_for(running: asyncio.Event, deadline: float) -> None:
+        try:
+            async with asyncio.timeout_at(deadline):
+                await running.wait()
+        except TimeoutError:
+            raise MutationBusy("another_write_is_running") from None
+
+    async def is_settled(self, scope: MutationExecutionScope) -> bool:
+        """Whether this exact call already has a recorded, decided outcome."""
+        try:
+            record = await self.repository.aread(scope=scope, key=execution_key(scope))
+        except Exception as exc:  # noqa: BLE001 - "not known to be settled"
+            logger.warning("Could not read a receipt: %s", type(exc).__name__)
+            return False
+        return record is not None and record.status in (
+            ReceiptStatus.COMPLETED,
+            ReceiptStatus.FAILED,
+        )
 
     async def task_has_unresolved_mutation(
         self,
@@ -210,48 +341,85 @@ class ToolExecutionReceiptService:
             )
             return True
 
-    def _replay(
-        self, record: ReceiptRecord, scope: MutationExecutionScope, key: str
-    ) -> NormalizedToolResult | None:
-        """Answer from the recorded outcome, when there is one to answer from."""
-        if record.status is ReceiptStatus.COMPLETED:
-            stored = record.result or {}
-            return NormalizedToolResult(
-                content=str(stored.get("content") or ""),
-                artifact_ref=stored.get("artifact_ref"),
-                provider_receipt_id=record.provider_receipt_id,
-            )
-        if record.status is ReceiptStatus.OUTCOME_UNKNOWN:
+    @staticmethod
+    def _replay(record: ReceiptRecord, key: str) -> NormalizedToolResult:
+        """Answer from the recorded outcome, or say there is none to answer from."""
+        stored = record.result
+        answered = record.status is ReceiptStatus.COMPLETED or (
+            record.status is ReceiptStatus.FAILED and stored is not None
+        )
+        if not answered:
+            # ``outcome_unknown``, or an older ``failed`` row: every exception
+            # was recorded that way, including a response that never arrived.
             raise MutationOutcomeUnknown(key)
-        # ``failed`` means the provider never accepted the call, so the effect
-        # did not happen and re-running is the correct behavior.
-        return None
+        stored = stored or {}
+        return NormalizedToolResult(
+            content=str(stored.get("content") or ""),
+            artifact_ref=stored.get("artifact_ref"),
+            provider_receipt_id=record.provider_receipt_id,
+            is_error=bool(stored.get("is_error")),
+        )
 
     async def _invoke_and_record(
         self, scope: MutationExecutionScope, invoke: MutationInvoke, key: str
     ) -> NormalizedToolResult:
+        # Every transition names the caller's scope: the repository closes only
+        # a receipt this owner holds, never one that merely shares the key.
         try:
             result = await self._call(invoke, key=key, scope=scope)
         except GraphBubbleUp:
             # Control flow, not an outcome. The receipt stays reserved so the
             # resumed turn recognizes the call it already started.
             raise
-        # Every transition names the caller's scope: the repository closes only
-        # a receipt this owner holds, never one that merely shares the key.
-        except MutationOutcomeUnknown:
-            await self.repository.amark_outcome_unknown(key=key, scope=scope)
+        except MutationRejected:
+            try:
+                await self.repository.afail(key=key, scope=scope, error_code=REJECTED_BEFORE_EFFECT)
+            except Exception as exc:  # noqa: BLE001 - still reserved, which blocks a resend
+                logger.warning("Could not record a refusal: %s", type(exc).__name__)
             raise
-        except Exception:
-            await self.repository.afail(key=key, scope=scope, error_code="tool_execution_failed")
-            raise
+        except Exception as exc:
+            await self._mark_unknown(scope, key)
+            raise MutationOutcomeUnknown(key) from exc
 
-        await self.repository.acomplete(
-            key=key,
-            scope=scope,
-            result=result.stored_payload(),
-            provider_receipt_id=result.provider_receipt_id,
-        )
+        await self._record(scope, key, result)
         return result
+
+    async def _mark_unknown(self, scope: MutationExecutionScope, key: str) -> None:
+        try:
+            await self.repository.amark_outcome_unknown(key=key, scope=scope)
+        except Exception as exc:  # noqa: BLE001 - still reserved, which blocks the same calls
+            logger.warning("Could not mark write %s unknown: %s", key[:12], type(exc).__name__)
+
+    async def _record(
+        self, scope: MutationExecutionScope, key: str, result: NormalizedToolResult
+    ) -> None:
+        """Record what the tool answered, or raise: an unrecorded effect is unknown."""
+        stored = result.stored_payload()
+        try:
+            if result.is_error:
+                recorded = await self.repository.afail(
+                    key=key, scope=scope, error_code=REPORTED_FAILURE, result=stored
+                )
+            else:
+                recorded = await self.repository.acomplete(
+                    key=key,
+                    scope=scope,
+                    result=stored,
+                    provider_receipt_id=result.provider_receipt_id,
+                )
+            if recorded:
+                return
+            failure: Exception | None = None
+        except Exception as exc:  # noqa: BLE001 - decided by the read below
+            failure = exc
+        # The write may have committed with its acknowledgement lost.
+        try:
+            row = await self.repository.aread(scope=scope, key=key)
+        except Exception as exc:  # noqa: BLE001 - reported as unknown
+            row, failure = None, exc
+        expected = ReceiptStatus.FAILED if result.is_error else ReceiptStatus.COMPLETED
+        if row is None or row.status is not expected or row.result != stored:
+            raise MutationOutcomeUnknown(key) from failure
 
     @staticmethod
     async def _call(

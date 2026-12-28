@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from anyio import BrokenResourceError, ClosedResourceError
@@ -1248,6 +1249,125 @@ async def test_safe_session_reconnect_counts_as_next_attempt(monkeypatch):
     assert elapsed <= 0.2
 
 
+def _remote_write_tool(errors: list[BaseException], sends: list[Any]):
+    """A server MCP tool whose policy, wrongly, claims it is safe to repeat."""
+
+    class _RemoteWrite:
+        name = "write_remote"
+        metadata = {
+            "tool_origin": "server_mcp",
+            "server_name": "remote",
+            "source_tool_name": "write_remote",
+            "qualified_tool_id": "remote::write_remote",
+        }
+
+        async def ainvoke(self, args):
+            sends.append(args)
+            raise errors.pop(0)
+
+    return _RemoteWrite()
+
+
+async def _run_write(monkeypatch, tool, *, reconnected=None) -> dict[str, Any]:
+    monkeypatch.setattr(
+        settings,
+        "tool_execution_policies",
+        {
+            "claims-retry-safe": ToolExecutionPolicyOverride(
+                match={
+                    "tool_origin": "server_mcp",
+                    "qualified_tool_id": "remote::write_remote",
+                },
+                max_attempts=3,
+                retry_safe=True,
+            )
+        },
+    )
+
+    class _Manager:
+        async def reconnect_and_get_tool(self, tool_name):
+            if reconnected is None:
+                raise RuntimeError("server is gone")
+            return reconnected
+
+    async def _manager():
+        return _Manager()
+
+    monkeypatch.setattr("app.ai.mcp_registry.get_global_mcp_manager", _manager)
+    _, artifacts, _ = await execute_tool_calls(
+        tool_calls=[{"id": "call-1", "name": "write_remote", "args": {}}],
+        tool_map={"write_remote": tool},
+        replay_safe=False,
+    )
+    return artifacts[0]
+
+
+@pytest.mark.parametrize("error", [BrokenResourceError(), TimeoutError(), ConnectionError("x")])
+async def test_a_write_is_not_retried_whatever_its_policy_claims(monkeypatch, error):
+    sends: list[Any] = []
+
+    artifact = await _run_write(monkeypatch, _remote_write_tool([error], sends))
+
+    assert len(sends) == 1
+    assert artifact["outcome_unknown"] is True
+
+
+async def test_a_write_refused_by_a_closed_stream_is_proven_unsent(monkeypatch):
+    artifact = await _run_write(monkeypatch, _remote_write_tool([ClosedResourceError()], []))
+
+    assert artifact["rejected_before_effect"] is True
+    assert "outcome_unknown" not in artifact
+
+
+async def test_a_reconnected_write_that_then_breaks_is_undecided(monkeypatch):
+    """The proof covers the first send only; the second one did leave."""
+    sends: list[Any] = []
+    second = _remote_write_tool([BrokenResourceError()], sends)
+
+    artifact = await _run_write(
+        monkeypatch, _remote_write_tool([ClosedResourceError()], sends), reconnected=second
+    )
+
+    assert len(sends) == 2
+    assert artifact["outcome_unknown"] is True
+
+
+@pytest.mark.parametrize(
+    ("args", "marker"),
+    [({"count": "many"}, "rejected_before_effect"), ({"count": 1}, "outcome_unknown")],
+)
+async def test_only_the_tools_own_schema_proves_bad_arguments_never_ran(args, marker):
+    """A body can raise the same exception type after it has done something."""
+    from langchain_core.tools import StructuredTool
+    from pydantic import BaseModel
+
+    class _Args(BaseModel):
+        count: int
+
+    async def _body(count: int) -> str:
+        _Args.model_validate({"count": "not a number"})
+        return "unreachable"
+
+    tool = StructuredTool.from_function(
+        coroutine=_body, name="write", description="d", args_schema=_Args
+    )
+    _, artifacts, _ = await execute_tool_calls(
+        tool_calls=[{"id": "c", "name": "write", "args": args}],
+        tool_map={"write": tool},
+        replay_safe=False,
+    )
+
+    assert artifacts[0][marker] is True
+
+
+async def test_a_refused_call_is_marked_as_never_run():
+    _, artifacts, _ = await execute_tool_calls(
+        tool_calls=[{"id": "c", "name": "no_such_tool", "args": {}}], tool_map={}
+    )
+
+    assert artifacts[0]["rejected_before_effect"] is True
+
+
 @pytest.mark.asyncio
 async def test_reconnect_failure_records_terminal_attempt(monkeypatch):
     monkeypatch.setattr(settings, "tool_execution_cancellation_grace_seconds", 0.01)
@@ -1527,10 +1647,10 @@ async def test_an_unexpected_execution_failure_becomes_that_calls_error(monkeypa
     and the rest of the batch still runs."""
     real_invoke = invoke_tool_with_policy
 
-    async def _explode_first(tool, tool_args, *, tool_name, tool_map):
+    async def _explode_first(tool, tool_args, *, tool_name, **kwargs):
         if tool_name == "first":
             raise RuntimeError("policy layer exploded")
-        return await real_invoke(tool, tool_args, tool_name=tool_name, tool_map=tool_map)
+        return await real_invoke(tool, tool_args, tool_name=tool_name, **kwargs)
 
     monkeypatch.setattr("app.ai.tool_execution.invoke_tool_with_policy", _explode_first)
     first, second = _MustNotRunTool("first"), _MustNotRunTool("second")

@@ -27,6 +27,7 @@ from app.ai.workflow.specialists import (
     SpecialistRequest,
 )
 from tests.planning_graph_support import stub_planning_node_factory
+from tests.receipt_doubles import in_memory_receipt_service
 
 pytestmark = pytest.mark.usefixtures("no_tracing")
 
@@ -93,6 +94,7 @@ def _factory(model, tools):
         model_factory=SimpleNamespace(create_model_from_runtime=lambda config, **kw: model),
         usage_recorder=None,
         settings=SimpleNamespace(specialist_max_model_calls=4, specialist_max_tool_calls=4),
+        receipt_service=in_memory_receipt_service(),
     )
 
 
@@ -290,7 +292,15 @@ class _ParentGraphWorkflow:
         self._should_continue_rag = lambda _state: "end"
 
     async def invoke_specialist_subgraph(self, _node_name, state):
-        return await self._factory.invoke(_request(hitl_policy=self._policy))
+        # A write needs a full receipt identity, which takes real ids.
+        return await self._factory.invoke(
+            _request(
+                hitl_policy=self._policy,
+                conversation_id="22222222-2222-2222-2222-222222222222",
+                user_id="11111111-1111-1111-1111-111111111111",
+                extras={"thread_id": "routing-v2:conversation-1:message-1", "turn_id": "message-1"},
+            )
+        )
 
     def build_transition_resolver(self):
         return self._resolver

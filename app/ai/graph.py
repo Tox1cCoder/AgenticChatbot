@@ -325,10 +325,13 @@ class MultiAgentWorkflow(
         self._model_usage_recorder = model_usage_recorder
         self._web_research_service = web_research_service
 
-        # Durable mutation receipts. Absent (no repository wired), mutations run
-        # exactly as before: the crash gap stays open and is not concealed.
+        # Durable mutation receipts. Without a repository no write is sent.
         self._receipt_service = (
-            ToolExecutionReceiptService(repository=tool_execution_receipt_repository)
+            ToolExecutionReceiptService(
+                repository=tool_execution_receipt_repository,
+                # A queued write waits as long as the one ahead of it may run.
+                admission_wait_seconds=settings.tool_execution_max_interactive_timeout_seconds,
+            )
             if tool_execution_receipt_repository is not None
             else None
         )

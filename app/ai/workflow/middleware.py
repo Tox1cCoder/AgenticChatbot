@@ -16,6 +16,7 @@ import copy
 import logging
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -46,6 +47,7 @@ from app.ai.provider_resilience import (
 )
 from app.ai.request_budget import ContextBudgetExceededError
 from app.ai.tool_context import tool_execution_context
+from app.ai.tool_error_policy import FailureEffect
 from app.ai.tool_execution import (
     TOOL_LOADING_TOOLS,
     build_rejected_tool_artifacts,
@@ -64,9 +66,13 @@ from app.services.event_streaming.events import (
     AnswerVisibility,
 )
 from app.services.tool_execution_receipt_service import (
+    MutationBusy,
     MutationExecutionScope,
+    MutationNotAdmitted,
     MutationOutcomeUnknown,
+    MutationRejected,
     NormalizedToolResult,
+    operation_digest,
 )
 
 logger = logging.getLogger(__name__)
@@ -100,6 +106,17 @@ TOP_LEVEL_DISPATCH_ID = "top-level"
 MUTATION_OUTCOME_UNKNOWN_TEXT = (
     "The outcome of this operation could not be confirmed. It may or may not have "
     "taken effect. Do not retry it; report the uncertainty instead."
+)
+
+#: The call was never sent: nothing recorded a right to send it.
+MUTATION_NOT_ADMITTED_TEXT = (
+    "This operation was not run, because it could not be recorded safely first. "
+    "Nothing was changed. Tell the user instead of trying again."
+)
+#: The call was never sent: an earlier write of this turn has not finished.
+MUTATION_BUSY_TEXT = (
+    "This operation was not run, because an earlier change is still in progress. "
+    "Nothing was changed by this call."
 )
 
 
@@ -147,16 +164,12 @@ def _is_control_flow(exc: BaseException) -> bool:
     return isinstance(exc, (GraphBubbleUp, ContextBudgetExceededError, CustomHTTPException))
 
 
-def _provider_idempotency(tool_call: dict[str, Any], bound: dict[str, Any]) -> bool:
-    """Whether this tool's provider deduplicates on a key we supply.
+@dataclass
+class _WriteCall:
+    """One write's progress in this invocation, for the siblings queued behind it."""
 
-    Read from the bound tool's own metadata, never from the call arguments. A
-    tool that does not declare it is treated as non-idempotent, which exposes
-    the crash gap rather than papering over it.
-    """
-    tool = bound.get(str(tool_call.get("name") or ""))
-    metadata = getattr(tool, "metadata", None)
-    return bool(isinstance(metadata, dict) and metadata.get("provider_idempotency"))
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+    done: asyncio.Event = field(default_factory=asyncio.Event)
 
 
 class SpecialistToolScope:
@@ -204,10 +217,14 @@ class SpecialistToolScope:
         self._tool_map: dict[str, Any] | None = None
         self._bound: dict[str, Any] = {}
         self._loading_calls: dict[str, asyncio.Event] = {}
+        self._write_calls: dict[str, _WriteCall] = {}
 
     def loading_call_done(self, call_id: str) -> asyncio.Event:
         """The event a loading tool call sets when it finishes in this invocation."""
         return self._loading_calls.setdefault(call_id, asyncio.Event())
+
+    def write_call(self, call_id: str) -> _WriteCall:
+        return self._write_calls.setdefault(call_id, _WriteCall())
 
     def worker_event(self, phase: str, tool_call: dict[str, Any], **extra: Any) -> None:
         """Announce one worker tool call on the graph's custom channel.
@@ -239,36 +256,45 @@ class SpecialistToolScope:
         except Exception as exc:  # noqa: BLE001 - telemetry never fails a turn
             logger.debug("Dropped worker tool event: %s", exc)
 
-    def mutation_scope(self, tool_call: dict[str, Any], identity: Any) -> Any:
-        """The receipt identity for one call, or nothing when it needs none.
+    def mutation_scope(
+        self, tool_call: dict[str, Any], identity: Any, tool: Any = None
+    ) -> MutationExecutionScope | None:
+        """The receipt identity for one call, or ``None`` for a read.
 
-        Returns ``None`` for a read, for a turn with no receipt service, and
-        for a scope missing an owner: a receipt keyed on a partial identity
-        would collide across turns, which is worse than no receipt at all.
+        A write that cannot be identified raises ``MutationNotAdmitted``. It
+        used to run without a receipt, which is exactly the call nobody can
+        reconcile after a crash.
         """
-        if self.receipt_service is None or not getattr(identity, "mutation", False):
+        if not getattr(identity, "mutation", False):
             return None
-        if not (self.thread_id and self.turn_id and self.conversation_id and self.user_id):
-            logger.warning(
-                "Mutation %s ran without a receipt: incomplete execution scope",
-                identity.name,
-            )
-            return None
+        if self.receipt_service is None:
+            raise MutationNotAdmitted("receipt_service_unavailable")
+        metadata = getattr(tool, "metadata", None)
+        metadata = metadata if isinstance(metadata, dict) else {}
+        tool_id = str(identity.qualified_tool_id or identity.name)
         try:
             return MutationExecutionScope(
-                thread_id=self.thread_id,
+                thread_id=self.thread_id or "",
                 dispatch_id=self.dispatch_id,
                 task_id=self.task_id,
                 tool_call_id=str(tool_call.get("id") or ""),
-                tool_id=str(identity.qualified_tool_id or identity.name),
+                tool_id=tool_id,
                 user_id=UUID(str(self.user_id)),
                 conversation_id=UUID(str(self.conversation_id)),
-                turn_id=self.turn_id,
-                provider_idempotency=_provider_idempotency(tool_call, self._bound),
+                turn_id=self.turn_id or "",
+                operation_digest=operation_digest(
+                    tool_id=tool_id,
+                    arguments=tool_call.get("args") or {},
+                    device_id=metadata.get("device_id"),
+                    tool_instance_id=metadata.get("tool_instance_id"),
+                ),
+                # No adapter has been shown to deliver the key to its provider,
+                # and a tool's own metadata is a claim, not that proof.
+                provider_idempotency=False,
             )
         except (ValueError, ValidationError) as exc:
-            logger.warning("Mutation %s ran without a receipt: %s", identity.name, exc)
-            return None
+            logger.warning("Write %s was not run: incomplete identity (%s)", identity.name, exc)
+            raise MutationNotAdmitted("incomplete_identity") from exc
 
     def offer(self, tools: Sequence[Any]) -> None:
         """Record the tool objects this invocation actually bound to the model.
@@ -736,46 +762,92 @@ class ToolExecutionMiddleware(AgentMiddleware):
             # carry on with the wrong agent.
             return await handler(request)
 
-        # Receipts sit here, after authorization and approval and before the
-        # provider call. A receipt for a call the user was never allowed to
-        # make would make the refusal unretryable.
         identity = resolve_call_identity(call, tool_map=tool_map, mcp_manager=await _mcp_manager())
-        mutation_scope = self._scope.mutation_scope(call, identity)
-        if mutation_scope is None:
+        try:
+            # Receipts sit here, after authorization and approval and before the
+            # provider call. A receipt for a call the user was never allowed to
+            # make would make the refusal unretryable.
+            scope = self._scope.mutation_scope(call, identity, tool_map.get(call.get("name")))
+        except MutationNotAdmitted:
+            return _tool_error(call, MUTATION_NOT_ADMITTED_TEXT)
+        if scope is None:
             return await self._execute(call, tool_map)
 
+        write = self._scope.write_call(str(call.get("id") or ""))
+        write.started.set()
+        try:
+            await self._await_earlier_writes(request, call, tool_map)
+            return await self._execute_write(scope, call, tool_map)
+        finally:
+            write.done.set()
+
+    async def _await_earlier_writes(
+        self, request: Any, call: dict[str, Any], tool_map: dict[str, Any]
+    ) -> None:
+        """Run one turn's writes in the order the model proposed them.
+
+        The framework starts a turn's calls together. Receipts admit one write
+        at a time, but in whatever order they arrive.
+        """
+        manager = await _mcp_manager()
+        for sibling in _unanswered_earlier_calls(getattr(request, "state", None), call):
+            identity = resolve_call_identity(sibling, tool_map=tool_map, mcp_manager=manager)
+            if not getattr(identity, "mutation", False):
+                continue
+            earlier = self._scope.write_call(str(sibling.get("id") or ""))
+            if not earlier.started.is_set() and await self._was_settled(
+                sibling, identity, tool_map
+            ):
+                continue
+            try:
+                async with asyncio.timeout(_SIBLING_START_WAIT_SECONDS):
+                    await earlier.started.wait()
+            except TimeoutError:
+                # Refused before it got this far. Admission still holds.
+                continue
+            await earlier.done.wait()
+
+    async def _was_settled(
+        self, call: dict[str, Any], identity: Any, tool_map: dict[str, Any]
+    ) -> bool:
+        """Whether an earlier run already finished ``call``, so it will not start here."""
+        try:
+            scope = self._scope.mutation_scope(call, identity, tool_map.get(call.get("name")))
+        except MutationNotAdmitted:
+            return False
+        return scope is not None and await self._scope.receipt_service.is_settled(scope)
+
+    async def _execute_write(
+        self, scope: MutationExecutionScope, call: dict[str, Any], tool_map: dict[str, Any]
+    ) -> ToolMessage:
         async def invoke(**_: Any) -> NormalizedToolResult:
-            message, artifacts = await self._run(call, tool_map)
-            if message.status == "error":
-                if _outcome_unknown(artifacts):
-                    # It timed out or lost its connection after it was sent, so
-                    # the effect may have happened; the receipt must say so.
-                    raise MutationOutcomeUnknown(str(call.get("id") or ""))
-                # A recorded failure means the provider never accepted the
-                # call, so a later replay is free to try again.
-                raise _MutationRejected(str(message.content or ""))
-            return NormalizedToolResult(content=str(message.content or ""))
+            message, artifacts = await self._run(call, tool_map, write=True)
+            content = str(message.content or "")
+            if message.status != "error":
+                return NormalizedToolResult(content=content)
+            if _marked(artifacts, FailureEffect.REJECTED):
+                raise MutationRejected(content)
+            if _marked(artifacts, FailureEffect.REPORTED):
+                return NormalizedToolResult(content=content, is_error=True)
+            # It timed out, lost its connection after it was sent, or failed in
+            # a way that proves nothing: the effect may have happened.
+            raise MutationOutcomeUnknown(str(call.get("id") or ""))
 
         try:
-            result = await self._scope.receipt_service.execute_mutation(mutation_scope, invoke)
+            result = await self._scope.receipt_service.execute_mutation(scope, invoke)
         except MutationOutcomeUnknown:
             # Recorded on the middleware as well as answered in band, because
             # the continuation decision is made outside this loop and cannot
             # read a ToolMessage's prose.
             self.mutation_outcome_unknown = True
-            return ToolMessage(
-                content=MUTATION_OUTCOME_UNKNOWN_TEXT,
-                tool_call_id=str(call.get("id") or ""),
-                name=str(call.get("name") or "tool"),
-                status="error",
-            )
-        except _MutationRejected as exc:
-            return ToolMessage(
-                content=str(exc),
-                tool_call_id=str(call.get("id") or ""),
-                name=str(call.get("name") or "tool"),
-                status="error",
-            )
+            return _tool_error(call, MUTATION_OUTCOME_UNKNOWN_TEXT)
+        except MutationBusy:
+            return _tool_error(call, MUTATION_BUSY_TEXT)
+        except MutationNotAdmitted as exc:
+            logger.warning("Write %s was not admitted: %s", scope.tool_id, exc)
+            return _tool_error(call, MUTATION_NOT_ADMITTED_TEXT)
+        except MutationRejected as exc:
+            return _tool_error(call, str(exc))
 
         # ``model_visible_payload`` is what strips the provider receipt: it is a
         # provider-side handle for reconciliation, not part of the answer.
@@ -783,7 +855,7 @@ class ToolExecutionMiddleware(AgentMiddleware):
             content=str(result.model_visible_payload().get("content") or ""),
             tool_call_id=str(call.get("id") or ""),
             name=str(call.get("name") or "tool"),
-            status="success",
+            status="error" if result.is_error else "success",
         )
 
     async def _execute(self, call: dict[str, Any], tool_map: dict[str, Any]) -> ToolMessage:
@@ -792,7 +864,7 @@ class ToolExecutionMiddleware(AgentMiddleware):
         return message
 
     async def _run(
-        self, call: dict[str, Any], tool_map: dict[str, Any]
+        self, call: dict[str, Any], tool_map: dict[str, Any], *, write: bool = False
     ) -> tuple[ToolMessage, list[dict[str, Any]]]:
         """Run one call, returning its message and the artifacts it produced."""
         self._scope.worker_event("start", call)
@@ -805,6 +877,7 @@ class ToolExecutionMiddleware(AgentMiddleware):
                 agent=self._scope.agent,
                 conversation_id=self._scope.conversation_id,
                 user_id=self._scope.user_id,
+                replay_safe=not write,
             )
 
         self.artifacts.extend(artifacts)
@@ -849,21 +922,26 @@ def _durable_descriptor_artifact(
     return None
 
 
-class _MutationRejected(RuntimeError):
-    """The provider refused the mutation, carrying the text the model sees.
-
-    Raised so the receipt records a failure -- which a later replay is allowed
-    to retry -- while the model still receives the provider's own feedback.
-    """
+def _tool_error(call: dict[str, Any], content: str) -> ToolMessage:
+    return ToolMessage(
+        content=content,
+        tool_call_id=str(call.get("id") or ""),
+        name=str(call.get("name") or "tool"),
+        status="error",
+    )
 
 
 #: Upper bound on how long a call waits for same-turn loading calls. A skill
 #: activation is one client dispatch, so the client response timeout bounds it.
 _SAME_TURN_LOAD_WAIT_SECONDS = max(1.0, float(settings.client_runtime_ws_timeout_seconds))
 
+#: Upper bound on how long a write waits for an earlier one to reach dispatch.
+#: The framework starts them together, so one that has not arrived was refused.
+_SIBLING_START_WAIT_SECONDS = 5.0
 
-def _pending_loading_call_ids(state: Any, call: dict[str, Any]) -> list[str]:
-    """Ids of loading calls in ``call``'s own model turn that have no answer yet."""
+
+def _unanswered_siblings(state: Any, call: dict[str, Any]) -> list[Any]:
+    """Every unanswered call of ``call``'s own model turn, itself included, in order."""
     messages = (state or {}).get("messages") if isinstance(state, dict) else None
     call_id = str(call.get("id") or "")
     turn = next(
@@ -880,12 +958,27 @@ def _pending_loading_call_ids(state: Any, call: dict[str, Any]) -> list[str]:
     answered = {
         str(message.tool_call_id) for message in messages if isinstance(message, ToolMessage)
     }
+    return [item for item in turn.tool_calls if str(item.get("id") or "") not in answered]
+
+
+def _pending_loading_call_ids(state: Any, call: dict[str, Any]) -> list[str]:
+    """Ids of loading calls in ``call``'s own model turn that have no answer yet."""
+    own_id = str(call.get("id") or "")
     return [
         str(item.get("id"))
-        for item in turn.tool_calls
-        if item.get("name") in TOOL_LOADING_TOOLS
-        and str(item.get("id") or "") not in answered | {call_id}
+        for item in _unanswered_siblings(state, call)
+        if item.get("name") in TOOL_LOADING_TOOLS and str(item.get("id") or "") != own_id
     ]
+
+
+def _unanswered_earlier_calls(state: Any, call: dict[str, Any]) -> list[dict[str, Any]]:
+    """The unanswered calls the model proposed before ``call`` in the same turn."""
+    earlier: list[dict[str, Any]] = []
+    for item in _unanswered_siblings(state, call):
+        if str(item.get("id") or "") == str(call.get("id") or ""):
+            break
+        earlier.append(normalize_tool_call(item))
+    return earlier
 
 
 def offer_tools(request: Any, tools: list[Any]) -> Any:
@@ -928,9 +1021,9 @@ def _is_error(artifacts: list[dict[str, Any]]) -> bool:
     )
 
 
-def _outcome_unknown(artifacts: list[dict[str, Any]]) -> bool:
+def _marked(artifacts: list[dict[str, Any]], effect: FailureEffect) -> bool:
     return any(
-        isinstance(artifact, dict) and artifact.get("outcome_unknown") for artifact in artifacts
+        isinstance(artifact, dict) and artifact.get(effect.value) is True for artifact in artifacts
     )
 
 

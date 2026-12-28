@@ -4,6 +4,7 @@ import json
 
 import pytest
 from anyio import BrokenResourceError, ClosedResourceError
+from langchain_core.tools import ToolException
 
 from app.ai.rag_tool_actions import compact_rag_tool_error
 from app.ai.tool_error_policy import (
@@ -333,6 +334,23 @@ def test_skill_terminal_output_requires_nonempty_runtime_message():
     assert "skill_terminal_error" not in artifact_detail
 
 
+@pytest.mark.parametrize(
+    ("exception", "effect"),
+    [
+        (lambda: _client_error("SESSION_REQUEST_REJECTED"), "rejected_before_effect"),
+        (lambda: _client_error("INVALID_ARGUMENTS"), "rejected_before_effect"),
+        (lambda: _client_error("RUNTIME_ERROR"), "reported_failure"),
+        (lambda: ToolException("quota exceeded"), "reported_failure"),
+        (lambda: RuntimeError("boom"), "outcome_unknown"),
+    ],
+)
+def test_a_failed_call_is_marked_with_what_is_known_about_its_effect(exception, effect):
+    _, artifact = _payloads_for(exception())
+
+    markers = {"rejected_before_effect", "reported_failure", "outcome_unknown"}
+    assert {name for name in markers if artifact.get(name)} == {effect}
+
+
 def _client_error(code: str):
     from app.ai.client_runtime_errors import ClientRuntimeToolError
 
@@ -349,7 +367,14 @@ def _client_error(code: str):
         (_client_error("TIMEOUT_NOT_STARTED"), False),
         (_client_error("SESSION_REQUEST_REJECTED"), False),
         (_client_error("PERMISSION_DENIED"), False),
-        (ValueError("bad path"), False),
+        (_client_error("RUNTIME_ERROR"), False),
+        # The device killed the command at its deadline, mid-effect or not.
+        (_client_error("EXECUTION_TIMEOUT"), True),
+        (_client_error("UNKNOWN_RUNTIME_ERROR"), True),
+        (_client_error("ConnectionError"), True),
+        (ToolException("the server answered with an error"), False),
+        (ValueError("bad path"), True),
+        (RuntimeError("anything else"), True),
     ],
 )
 def test_error_artifact_says_whether_the_call_may_have_run(exception, may_have_run):
