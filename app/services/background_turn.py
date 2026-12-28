@@ -19,15 +19,19 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.ai.client_runtime_tools import get_active_client_runtime_session
 from app.ai.durable_execution import CheckpointMissing, TurnState
 from app.ai.schemas import GraphStateView
+from app.ai.workflow.background_tools import DeviceWait
 from app.core.background_context import acting_under, after_settlement
+from app.core.config import settings
 from app.core.exceptions import CustomHTTPException
 from app.models.enums import PlanLifecycle
 from app.models.generation import GenerationStatus, WorkOperation
 from app.repositories.background_settlement import (
     ApprovalRequest,
     ContinuationOffer,
+    DeviceReconnect,
     TurnReply,
 )
 from app.repositories.chat_image import ChatImageRepository
@@ -47,6 +51,15 @@ logger = logging.getLogger(__name__)
 __all__ = ["BackgroundTurnExecutor"]
 
 _UNTITLED = {None, "", "New Conversation", "Untitled"}
+
+DEVICE_WAIT_TEXT = (
+    "This task is waiting for your device, which is not connected. Reconnect it and "
+    "resume the task. Nothing was sent to the device while it was away."
+)
+
+
+class _DeviceAway(Exception):
+    """The turn needs a device that is not there, and has not started."""
 
 
 class BackgroundTurnExecutor:
@@ -103,13 +116,33 @@ class BackgroundTurnExecutor:
                     operation="workflow",
                 ),
                 start=partial(self._request, job, question) if starts else None,
+                before_resuming=partial(self._refuse_unknown_write, job),
             )
         except CheckpointMissing as exc:
             raise TurnFailed("checkpoint_missing") from exc
+        except _DeviceAway:
+            return TurnState({}, device=DeviceWait(job.options["device_id"])), None
+
+    async def _refuse_unknown_write(self, job: BackgroundJob) -> None:
+        """End a turn whose last run may have changed something it cannot account for.
+
+        Going on would let the model act on a history in which the action never
+        happened.
+        """
+        if await self._ai.turn_has_unresolved_write(
+            user_id=job.user_id,
+            conversation_id=job.conversation_id,
+            thread_id=job.checkpoint_thread_id,
+            turn_id=job.logical_turn_id,
+        ):
+            raise TurnFailed("mutation_outcome_unknown")
 
     async def _request(self, job: BackgroundJob, question: Any) -> WorkflowExecutionRequest:
         """The turn's input, rebuilt from what was accepted and what is allowed now."""
         options = job.options
+        if self._device_is_away(job):
+            # Built without it, the turn would never learn that it had a device.
+            raise _DeviceAway
         message = MessageCreate(
             conversation_id=job.conversation_id,
             content=question.content,
@@ -129,6 +162,18 @@ class BackgroundTurnExecutor:
             assistant_message_id=job.reserved_reply_id,
         )
         return request.model_copy(update={"thread_id": job.checkpoint_thread_id})
+
+    @staticmethod
+    def _device_is_away(job: BackgroundJob) -> bool:
+        device_id = job.options.get("device_id")
+        return bool(
+            device_id
+            and settings.enable_client_runtime_bridge
+            and get_active_client_runtime_session(
+                user_id=str(job.user_id), device_id=str(device_id)
+            )
+            is None
+        )
 
     async def _attachments(self, job: BackgroundJob) -> list[dict[str, str]]:
         """The accepted uploads with their bytes, as an interactive send has them.
@@ -174,6 +219,8 @@ class BackgroundTurnExecutor:
     ) -> TurnReply:
         if state.approval is not None and response is not None:
             return self._approval_reply(job, state, response)
+        if state.device is not None:
+            return self._device_reply(job, state)
         if state.continuation is not None:
             return await self._partial_reply(job, state)
         if response is None:
@@ -203,6 +250,22 @@ class BackgroundTurnExecutor:
                 interrupt_ids=state.approval.interrupt_ids,
                 record=self._messages._interrupt_record_fields(interrupt),
             ),
+            attach=partial(self._record_plan, job, None, PlanLifecycle.paused, False),
+        )
+
+    def _device_reply(self, job: BackgroundJob, state: TurnState) -> TurnReply:
+        return TurnReply(
+            content=DEVICE_WAIT_TEXT,
+            metadata={
+                "partial": True,
+                "waiting_for_device": {
+                    "device_id": state.device.device_id,
+                    "tools": list(state.device.tool_names),
+                },
+            },
+            active_agent_id=state.values.get("active_agent_id"),
+            checkpoint_id=state.checkpoint_id,
+            pause=DeviceReconnect(interrupt_ids=state.device.interrupt_ids),
             attach=partial(self._record_plan, job, None, PlanLifecycle.paused, False),
         )
 

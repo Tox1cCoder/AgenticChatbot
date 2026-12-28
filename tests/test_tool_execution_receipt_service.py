@@ -32,6 +32,7 @@ from app.services.tool_execution_receipt_service import (
     execution_key,
     operation_digest,
 )
+from tests.receipt_doubles import InMemoryReceipts
 
 USER_ID = UUID("11111111-1111-1111-1111-111111111111")
 CONVERSATION_ID = UUID("22222222-2222-2222-2222-222222222222")
@@ -473,3 +474,83 @@ def test_receipt_keys_are_absent_from_the_streaming_and_rendering_surfaces():
         source = path.read_text(encoding="utf-8")
         assert "execution_key" not in source, path
         assert "provider_receipt" not in source, path
+
+
+# ----------------------------------------------------------------------
+# what a turn left open
+# ----------------------------------------------------------------------
+
+
+class _TurnReceipts(InMemoryReceipts):
+    """Counts the reads, and may change what the next one finds."""
+
+    def __init__(self, *, between_reads=None) -> None:
+        super().__init__()
+        self.reads = 0
+        self._between_reads = between_reads
+
+    async def aunresolved_in_turn(self, **query):
+        rows = await super().aunresolved_in_turn(**query)
+        self.reads += 1
+        if self.reads == 1 and self._between_reads is not None:
+            self._between_reads(self)
+        return rows
+
+
+async def _left_open(service) -> bool:
+    scope = _scope()
+    return await service.turn_has_unresolved_mutation(
+        user_id=scope.user_id,
+        conversation_id=scope.conversation_id,
+        thread_id=scope.thread_id,
+        turn_id=scope.turn_id,
+    )
+
+
+async def test_a_write_that_is_still_running_here_is_not_a_lost_one():
+    receipts = _TurnReceipts()
+    service = ToolExecutionReceiptService(repository=receipts)
+    sent, answer = asyncio.Event(), asyncio.Event()
+
+    async def invoke():
+        sent.set()
+        await answer.wait()
+        return NormalizedToolResult(content="sent")
+
+    write = asyncio.create_task(service.execute_mutation(_scope(), invoke))
+    await sent.wait()
+    assert await _left_open(service) is False
+    answer.set()
+    await write
+    assert await _left_open(service) is False
+
+
+async def test_a_reservation_no_process_is_working_on_was_lost():
+    receipts = _TurnReceipts()
+    await receipts.areserve(scope=_scope(), key="from-a-dead-worker")
+
+    assert await _left_open(ToolExecutionReceiptService(repository=receipts)) is True
+
+
+async def test_a_write_that_ends_while_it_is_being_looked_at_is_not_lost():
+    receipts = _TurnReceipts(between_reads=lambda ledger: ledger.rows.clear())
+    await receipts.areserve(scope=_scope(), key="just-finishing")
+
+    assert await _left_open(ToolExecutionReceiptService(repository=receipts)) is False
+
+
+async def test_an_adjudicated_unknown_write_is_open():
+    receipts = _TurnReceipts()
+    await receipts.areserve(scope=_scope(), key="k")
+    await receipts.amark_outcome_unknown(key="k", scope=_scope())
+
+    assert await _left_open(ToolExecutionReceiptService(repository=receipts)) is True
+    assert receipts.reads == 1
+
+
+async def test_receipts_that_cannot_be_read_count_as_open():
+    class Unreadable(InMemoryReceipts):
+        async def aunresolved_in_turn(self, **_):
+            raise ConnectionError("database restarting")
+
+    assert await _left_open(ToolExecutionReceiptService(repository=Unreadable())) is True

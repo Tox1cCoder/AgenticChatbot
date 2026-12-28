@@ -54,6 +54,7 @@ async def open_background_jobs(
     checkpoints.guard_writes()
 
     resources.push_async_callback(close_client_runtime_store)
+    _require_shared_device_bridge()
     resources.push_async_callback(_close_mcp_sessions)
     ai_service = container.ai_service()
     await ai_service.initialize()
@@ -72,6 +73,28 @@ async def open_background_jobs(
         draining=draining,
         write_in_flight=lambda: ai_service.write_in_flight,
     )
+
+
+def _require_shared_device_bridge() -> None:
+    """Refuse the in-memory device store, which holds no device in this process.
+
+    Devices connect to the API. With a store of its own, a worker would find every
+    one of them away and pause turns whose device is right there.
+    """
+    from app.services.client_runtime_store import (
+        RedisClientRuntimeStore,
+        get_client_runtime_store,
+        reset_client_runtime_store,
+    )
+
+    if not settings.enable_client_runtime_bridge:
+        return
+    if not isinstance(get_client_runtime_store(), RedisClientRuntimeStore):
+        # The fallback is remembered; forget it, so the next start asks Redis again.
+        reset_client_runtime_store()
+        raise RuntimeError(
+            "Background chat reaches devices through Redis, which is not available."
+        )
 
 
 async def _close_mcp_sessions() -> None:

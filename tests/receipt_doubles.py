@@ -29,7 +29,11 @@ class _Row:
 
     def record(self, key: str, *, blocking: bool = False) -> ReceiptRecord:
         return ReceiptRecord(
-            execution_key=key, status=self.status, blocking=blocking, result=self.result
+            execution_key=key,
+            status=self.status,
+            blocking=blocking,
+            result=self.result,
+            operation_digest=self.scope.operation_digest,
         )
 
 
@@ -75,6 +79,13 @@ class InMemoryReceipts:
             row.scope.task_id == task_id and row.status in _UNDECIDED
             for row in self.rows.values()
         )
+
+    async def aunresolved_in_turn(self, *, turn_id: str, **_: Any) -> list[tuple[str, Any]]:
+        return [
+            (key, row.status)
+            for key, row in self.rows.items()
+            if row.scope.turn_id == turn_id and row.status in _UNDECIDED
+        ]
 
     def _settle(self, key: str, status: ReceiptStatus, **values: Any) -> bool:
         row = self.rows.get(key)

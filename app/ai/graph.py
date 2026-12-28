@@ -346,6 +346,7 @@ class MultiAgentWorkflow(
                 rag_agent=self.rag_agent,
                 agent_lookup=self._agent_for_rag_request,
                 settings=settings,
+                receipt_service=self._receipt_service,
             ),
             grounded_answer_gate=self._grounded_answer_gate(),
             settings=settings,
@@ -792,6 +793,12 @@ class MultiAgentWorkflow(
     def write_in_flight(self) -> bool:
         """Whether abandoning this process now would leave a write undecided."""
         return self._receipt_service is not None and self._receipt_service.busy
+
+    async def turn_has_unresolved_write(self, **turn: Any) -> bool:
+        """Whether an earlier run of this turn sent a write it never heard back from."""
+        return self._receipt_service is not None and (
+            await self._receipt_service.turn_has_unresolved_mutation(**turn)
+        )
 
     async def initialize(self) -> None:
         if self._initialized:
@@ -1598,6 +1605,7 @@ class MultiAgentWorkflow(
             usage_recorder=self._model_usage_recorder,
             settings=settings,
             receipt_service=receipt_service,
+            image_store=lambda: getattr(self, "chat_image_service", None),
             web_research_service=self._web_research_service,
             custom_definition_resolver=self._custom_specialist_definition,
         )
@@ -1778,6 +1786,7 @@ class MultiAgentWorkflow(
                 mode="public",
                 execution_budget=request.extras.get("execution_budget"),
                 logical_turn_id=state_view.logical_turn_id(),
+                thread_id=request.extras.get("thread_id"),
             )
         )
 
@@ -1800,6 +1809,9 @@ class MultiAgentWorkflow(
                     {"execution_budget": dict(result.execution_budget)}
                     if result.execution_budget
                     else {}
+                ),
+                **(
+                    {"mutation_outcome_unknown": True} if result.mutation_outcome_unknown else {}
                 ),
                 **({"images": list(images)} if images else {}),
             },

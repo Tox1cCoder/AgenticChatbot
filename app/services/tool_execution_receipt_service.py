@@ -186,6 +186,8 @@ class NormalizedToolResult(BaseModel):
     provider_receipt_id: str | None = None
     #: The tool answered, and its answer was a failure.
     is_error: bool = False
+    #: What else the call left for the turn, its images by reference. Not for the model.
+    produced: dict[str, Any] | None = None
 
     def model_visible_payload(self) -> dict[str, Any]:
         """The subset a model may read. Never includes a provider receipt."""
@@ -199,6 +201,8 @@ class NormalizedToolResult(BaseModel):
         payload = self.model_visible_payload()
         if self.is_error:
             payload["is_error"] = True
+        if self.produced is not None:
+            payload["produced"] = self.produced
         return payload
 
 
@@ -218,6 +222,7 @@ class ReceiptRecord(BaseModel):
     blocking: bool = False
     result: dict[str, Any] | None = None
     provider_receipt_id: str | None = None
+    operation_digest: str | None = None
 
 
 MutationInvoke = Callable[..., Awaitable[NormalizedToolResult]]
@@ -310,17 +315,22 @@ class ToolExecutionReceiptService:
         except TimeoutError:
             raise MutationBusy("another_write_is_running") from None
 
-    async def is_settled(self, scope: MutationExecutionScope) -> bool:
-        """Whether this exact call already has a recorded, decided outcome."""
+    async def recorded_result(
+        self, scope: MutationExecutionScope
+    ) -> NormalizedToolResult | None:
+        """What this exact call answered when it ran, or ``None`` if that is not known.
+
+        Not a permission to send it: only :meth:`execute_mutation` decides that.
+        """
+        key = execution_key(scope)
         try:
-            record = await self.repository.aread(scope=scope, key=execution_key(scope))
-        except Exception as exc:  # noqa: BLE001 - "not known to be settled"
+            record = await self.repository.aread(scope=scope, key=key)
+        except Exception as exc:  # noqa: BLE001 - "not known", and nothing is sent on it
             logger.warning("Could not read a receipt: %s", type(exc).__name__)
-            return False
-        return record is not None and record.status in (
-            ReceiptStatus.COMPLETED,
-            ReceiptStatus.FAILED,
-        )
+            return None
+        if record is None or record.operation_digest != scope.operation_digest:
+            return None
+        return self._replay(record, key) if _has_answer(record) else None
 
     async def task_has_unresolved_mutation(
         self,
@@ -355,14 +365,48 @@ class ToolExecutionReceiptService:
             )
             return True
 
+    async def turn_has_unresolved_mutation(
+        self, *, user_id: UUID, conversation_id: UUID, thread_id: str, turn_id: str
+    ) -> bool:
+        """Whether any write of this turn was sent with nobody left to report it.
+
+        A write this process is still making is not one: a turn runs in one
+        process at a time, so a reservation without a call here is a lost one.
+        Fails closed, for the reason :meth:`task_has_unresolved_mutation` does.
+        """
+        suspects: set[str] = set()
+        # Twice: a write may finish between the read and the look at what is
+        # running, and only one still open on a second read was really lost.
+        for _ in range(2):
+            running = set(self._in_flight)
+            try:
+                rows = await self.repository.aunresolved_in_turn(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    thread_id=thread_id,
+                    turn_id=turn_id,
+                )
+            except Exception as exc:  # noqa: BLE001 - fail closed, see docstring
+                logger.warning(
+                    "Could not read the receipts of a turn; treating its effects as undecided: %s",
+                    type(exc).__name__,
+                )
+                return True
+            if any(status == ReceiptStatus.OUTCOME_UNKNOWN for _, status in rows):
+                return True
+            lost = {key for key, _ in rows} - running - set(self._in_flight)
+            if not lost:
+                return False
+            if lost & suspects:
+                return True
+            suspects = lost
+        return False
+
     @staticmethod
     def _replay(record: ReceiptRecord, key: str) -> NormalizedToolResult:
         """Answer from the recorded outcome, or say there is none to answer from."""
         stored = record.result
-        answered = record.status is ReceiptStatus.COMPLETED or (
-            record.status is ReceiptStatus.FAILED and stored is not None
-        )
-        if not answered:
+        if not _has_answer(record):
             # ``outcome_unknown``, or an older ``failed`` row: every exception
             # was recorded that way, including a response that never arrived.
             raise MutationOutcomeUnknown(key)
@@ -372,6 +416,7 @@ class ToolExecutionReceiptService:
             artifact_ref=stored.get("artifact_ref"),
             provider_receipt_id=record.provider_receipt_id,
             is_error=bool(stored.get("is_error")),
+            produced=stored.get("produced"),
         )
 
     async def _invoke_and_record(
@@ -446,6 +491,12 @@ class ToolExecutionReceiptService:
         """
         offer_key = scope.provider_idempotency and _accepts_idempotency_key(invoke)
         return await invoke(**({"idempotency_key": key} if offer_key else {}))
+
+
+def _has_answer(record: ReceiptRecord) -> bool:
+    return record.status is ReceiptStatus.COMPLETED or (
+        record.status is ReceiptStatus.FAILED and record.result is not None
+    )
 
 
 def _accepts_idempotency_key(invoke: MutationInvoke) -> bool:

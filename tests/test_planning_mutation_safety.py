@@ -47,8 +47,10 @@ pytestmark = pytest.mark.usefixtures("disable_langsmith_tracing")
 class ReceiptLedger:
     """An in-memory receipt repository with the production transitions."""
 
-    def __init__(self, *, unresolved_tasks=()) -> None:
+    def __init__(self, *, unresolved_tasks=(), unresolved_writes=()) -> None:
         self.status: dict[str, str] = {}
+        #: What the turn's earlier runs left behind, as (key, status).
+        self.unresolved_writes = list(unresolved_writes)
         self.unresolved_tasks = set(unresolved_tasks)
         self.queries: list[tuple[str, str, str]] = []
 
@@ -76,6 +78,12 @@ class ReceiptLedger:
     ) -> bool:
         self.queries.append((thread_id, dispatch_id, task_id))
         return task_id in self.unresolved_tasks
+
+    async def aunresolved_in_turn(
+        self, *, user_id, conversation_id, thread_id, turn_id
+    ) -> list[tuple[str, str]]:
+        own = [(key, s) for key, s in self.status.items() if s in ("reserved", "outcome_unknown")]
+        return [*self.unresolved_writes, *own]
 
 
 @tool
@@ -164,6 +172,107 @@ async def test_a_worker_reports_a_mutation_whose_response_was_lost(monkeypatch):
     assert list(ledger.status.values()) == ["outcome_unknown"]
     assert result.status == "completed"
     assert result.mutation_outcome_unknown is True
+
+
+def _asks_to_send(*call_ids: str) -> list[AIMessage]:
+    return [
+        AIMessage(content="", tool_calls=[{"name": "send_report", "args": {}, "id": call_id}])
+        for call_id in call_ids
+    ]
+
+
+async def test_unknown_write_stops_the_next_round(monkeypatch):
+    calls = _mutating_tool_that_drops_its_response(monkeypatch)
+    model = scripted_model(
+        [*_asks_to_send("m1", "m2"), AIMessage(content="Check the report status.")]
+    )
+    factory = _specialist_factory(
+        model,
+        tools=[send_report],
+        receipt_service=ToolExecutionReceiptService(repository=ReceiptLedger()),
+    )
+    task = _worker_task()
+
+    result = await factory.invoke_worker(_worker_request(task), task=task)
+
+    assert calls == ["m1"]
+    assert result.mutation_outcome_unknown
+    assert result.content == "Check the report status."
+
+
+async def test_a_refused_call_never_reaches_the_person_who_approves(monkeypatch):
+    """Approving it would not make it safe, so it is refused before the question."""
+    calls = _mutating_tool_that_drops_its_response(monkeypatch)
+    asked = []
+
+    def approve(payload):
+        asked.append([action["id"] for action in payload["action_requests"]])
+        return [
+            {"type": "approve", "tool_call_id": action["id"]}
+            for action in payload["action_requests"]
+        ]
+
+    monkeypatch.setattr(middleware_module, "interrupt", approve)
+    monkeypatch.setattr(
+        middleware_module,
+        "calls_requiring_approval",
+        lambda pending, **_: {str(call["id"]) for call in pending},
+    )
+    monkeypatch.setattr(
+        middleware_module,
+        "build_tool_interrupt_payload",
+        lambda gated, **_: {"action_requests": [{"id": call["id"]} for call in gated]},
+    )
+    model = scripted_model([*_asks_to_send("m1", "m2"), AIMessage(content="Please check.")])
+    factory = _specialist_factory(
+        model,
+        tools=[send_report],
+        receipt_service=ToolExecutionReceiptService(repository=ReceiptLedger()),
+    )
+    task = _worker_task()
+    request = _worker_request(task)
+    request.hitl_policy = {"master_enabled": True}
+
+    await factory.invoke_worker(request, task=task)
+
+    assert (asked, calls) == ([["m1"]], ["m1"])
+
+
+@pytest.mark.parametrize("left", ["outcome_unknown", "reserved"])
+async def test_a_public_answer_carries_a_write_an_earlier_run_left_open(monkeypatch, left):
+    """The run that sent it is gone, and its middleware with it."""
+    calls = _mutating_tool_that_drops_its_response(monkeypatch)
+    ledger = ReceiptLedger(unresolved_writes=[("earlier", left)])
+    model = scripted_model([*_asks_to_send("m2"), AIMessage(content="Please check it.")])
+    factory = _specialist_factory(
+        model,
+        tools=[send_report],
+        receipt_service=ToolExecutionReceiptService(repository=ledger),
+    )
+
+    outcome = await factory.invoke(_public_request())
+
+    assert calls == []
+    assert outcome.response.metadata["mutation_outcome_unknown"] is True
+
+
+async def test_a_public_answer_without_open_writes_is_not_flagged():
+    factory = _specialist_factory(
+        scripted_model([AIMessage(content="Hello.")]),
+        receipt_service=ToolExecutionReceiptService(repository=ReceiptLedger()),
+    )
+
+    outcome = await factory.invoke(_public_request())
+
+    assert "mutation_outcome_unknown" not in outcome.response.metadata
+
+
+def _public_request():
+    return _request(
+        user_id=str(uuid4()),
+        conversation_id=str(uuid4()),
+        extras={"thread_id": "routing-v2:conversation-1:turn-1", "turn_id": "turn-1"},
+    )
 
 
 async def test_a_worker_that_stops_before_returning_defers_to_its_receipts():

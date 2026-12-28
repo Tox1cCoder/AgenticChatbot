@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
+from app.core.background_context import current_lease
 from app.schemas.runtime_protocol import (
     RUNTIME_ERROR_NOT_STARTED,
     RUNTIME_ERROR_REQUEST_REJECTED,
@@ -57,6 +58,20 @@ class ClientRuntimeToolError(RuntimeError):
     def __init__(self, context: RuntimeErrorContext):
         super().__init__(context.message)
         self.context = context
+
+
+def not_sent(message: str) -> str:
+    """Answer a call the device was never sent.
+
+    An interactive turn reads ``message`` as the tool's answer and goes on. In a
+    background turn nobody is there to see that the device is away, so the call
+    fails as one that never ran, which lets it be sent when the device is back.
+    """
+    if current_lease() is None:
+        return message
+    raise ClientRuntimeToolError(
+        RuntimeErrorContext(message=message, code=RUNTIME_ERROR_NOT_STARTED)
+    )
 
 
 def runtime_error_context_from_response(response: dict[str, Any]) -> RuntimeErrorContext:

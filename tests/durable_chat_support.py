@@ -25,6 +25,7 @@ from sqlalchemy.orm import sessionmaker
 import app.models  # noqa: F401 - registers every table before create_all
 from app.models.base import Base
 from app.models.chat_image import ChatImage
+from app.models.client_device import ClientDevice
 from app.models.conversation import Conversation
 from app.models.conversation_memory_summary import ConversationMemorySummary
 from app.models.conversation_summary_job import ConversationSummaryJob
@@ -221,6 +222,7 @@ class DurableChat:
                 session.execute(delete(model).where(model.conversation_id.in_(conversations)))
             session.execute(delete(Message).where(Message.conversation_id.in_(conversations)))
             session.execute(delete(Conversation).where(Conversation.owner_id.in_(users)))
+            session.execute(delete(ClientDevice).where(ClientDevice.user_id.in_(users)))
             session.execute(delete(User).where(User.id.in_(users)))
 
 

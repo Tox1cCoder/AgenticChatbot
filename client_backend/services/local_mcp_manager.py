@@ -57,6 +57,8 @@ class MCPTool:
     input_schema: dict[str, Any]
     # Mutations are gated for human approval by the server.
     mutation: bool = False
+    # Known to change nothing, so the server may repeat a call it lost track of.
+    read_only: bool = False
 
     @property
     def qualified_id(self) -> str:
@@ -430,6 +432,11 @@ class LocalMCPManager:
                     server_name=server_name,
                     input_schema=sanitize_mcp_schema(getattr(tool, "args_schema", None)),
                     mutation=desktop_commander and is_mutating_tool(name),
+                    read_only=(
+                        not is_mutating_tool(name)
+                        if desktop_commander
+                        else (getattr(tool, "metadata", None) or {}).get("readOnlyHint") is True
+                    ),
                 )
             )
         return records
@@ -466,6 +473,7 @@ class LocalMCPManager:
                 "qualified_id": tool.qualified_id,
                 "input_schema": tool.input_schema,
                 "mutation": tool.mutation,
+                "read_only": tool.read_only,
             }
             for tool in self.get_all_tools()
         ]

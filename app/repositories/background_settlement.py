@@ -24,6 +24,7 @@ from app.factories.message_factory import MessageFactory
 from app.models.conversation import Conversation
 from app.models.generation import (
     APPROVAL_PAUSE_REASON,
+    DEVICE_PAUSE_REASON,
     REVIEW_BLOCK_REASON,
     Generation,
     GenerationStatus,
@@ -37,6 +38,7 @@ from app.repositories.hitl_interrupt import HITLInterruptRepository
 __all__ = [
     "ApprovalRequest",
     "ContinuationOffer",
+    "DeviceReconnect",
     "HeldJob",
     "TurnReply",
     "end",
@@ -76,6 +78,13 @@ class ContinuationOffer:
 
 
 @dataclass(frozen=True)
+class DeviceReconnect:
+    """A wait for the user's device, and the interrupts its return answers."""
+
+    interrupt_ids: Sequence[str]
+
+
+@dataclass(frozen=True)
 class TurnReply:
     """What one run of the graph has to say, ready to be saved."""
 
@@ -83,7 +92,7 @@ class TurnReply:
     metadata: dict[str, Any]
     active_agent_id: str | None = None
     checkpoint_id: str | None = None
-    pause: ApprovalRequest | ContinuationOffer | None = None
+    pause: ApprovalRequest | ContinuationOffer | DeviceReconnect | None = None
     #: Writes the rows this answer refers to, and may complete the metadata.
     #: Runs inside the settlement, once the job is known to be this worker's.
     attach: Callable[[Session, dict[str, Any]], None] = field(default=_nothing)
@@ -177,6 +186,13 @@ def publish(
             assistant_message_id=message_id,
             **reply.pause.record,
         )
+    elif isinstance(reply.pause, DeviceReconnect):
+        _park(held, DEVICE_PAUSE_REASON, message_id, reply.checkpoint_id)
+        generation.continuation_block_reason = DEVICE_PAUSE_REASON
+        # A turn that never started has no interrupt; its job id names the wait.
+        waits = list(reply.pause.interrupt_ids) or [f"device:{generation.id}"]
+        work.interrupt_id = waits[0]
+        work.pending_interrupt_ids = waits
     elif isinstance(reply.pause, ContinuationOffer):
         _park(held, "execution_budget_exhausted", message_id, reply.checkpoint_id)
         generation.continuation_available = True

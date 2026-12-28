@@ -192,6 +192,25 @@ class ToolExecutionReceiptRepository(RepositorySessionMixin):
 
         return await self._arun(work)
 
+    async def aunresolved_in_turn(
+        self, *, user_id: Any, conversation_id: Any, thread_id: str, turn_id: str
+    ) -> list[tuple[str, ReceiptStatus]]:
+        """This turn's receipts that no outcome was recorded for, by key."""
+
+        def work(session: Session) -> list[tuple[str, ReceiptStatus]]:
+            rows = session.execute(
+                select(ToolExecutionReceipt.execution_key, ToolExecutionReceipt.status).where(
+                    ToolExecutionReceipt.user_id == user_id,
+                    ToolExecutionReceipt.conversation_id == conversation_id,
+                    ToolExecutionReceipt.thread_id == thread_id,
+                    ToolExecutionReceipt.turn_id == turn_id,
+                    ToolExecutionReceipt.status.in_(UNDECIDED_RECEIPTS),
+                )
+            )
+            return [(key, ReceiptStatus(status)) for key, status in rows]
+
+        return await self._arun(work)
+
     async def amark_outcome_unknown(self, *, key: str, scope: Any) -> bool:
         """Record that nobody can say whether the effect happened."""
         return await self._atransition(
@@ -355,4 +374,5 @@ def _record(row: ToolExecutionReceipt, *, blocking: bool = False) -> Any:
         blocking=blocking,
         result=result,
         provider_receipt_id=row.provider_receipt_id,
+        operation_digest=row.operation_digest,
     )

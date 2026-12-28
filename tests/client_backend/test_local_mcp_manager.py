@@ -190,3 +190,26 @@ async def test_api_update_preserves_omitted_credentials_and_redacts_server_info(
     serialized = json.dumps(response)
     assert response["config"]["envKeys"] == ["API_TOKEN"]
     assert "never-return-this" not in serialized
+
+
+def test_only_a_tool_known_to_read_is_reported_as_read_only(tmp_path):
+    """The server may repeat a call to such a tool. Silence is not a promise."""
+    manager = LocalMCPManager(store=_store(tmp_path, "device-a"))
+
+    def tool(name, **metadata):
+        return SimpleNamespace(name=name, description=name, args_schema={}, metadata=metadata)
+
+    tools = [
+        tool("look", readOnlyHint=True),
+        tool("unmarked"),
+        tool("claims_in_words", readOnlyHint="true"),
+        tool("change", readOnlyHint=False),
+    ]
+    records = manager._tool_records_from_loaded_tools("demo", tools)
+
+    assert {record.name: record.read_only for record in records} == {
+        "look": True,
+        "unmarked": False,
+        "claims_in_words": False,
+        "change": False,
+    }

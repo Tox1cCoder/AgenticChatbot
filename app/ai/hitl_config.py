@@ -417,7 +417,7 @@ class PendingInterruptPayload(BaseModel):
         return payload
 
 
-def _live_interrupts(snapshot: Any) -> list[Any]:
+def live_interrupts(snapshot: Any) -> list[Any]:
     """Interrupts belonging to tasks that have not produced a result yet.
 
     ``task.result is None`` is the whole test, and it is not cosmetic: after a
@@ -446,7 +446,7 @@ def pending_interrupt_payload(snapshot: Any) -> PendingInterruptPayload | None:
     interrupt_ids: list[str] = []
     metadata_by_tool_call_id: dict[str, dict[str, Any]] = {}
 
-    for item in _live_interrupts(snapshot):
+    for item in live_interrupts(snapshot):
         value = getattr(item, "value", None)
         if not isinstance(value, dict):
             continue

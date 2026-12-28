@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -385,7 +386,8 @@ async def test_live_binding_drops_the_block_once_tool_search_is_gone():
     from app.ai.workflow.middleware import ToolExecutionMiddleware
 
     block = f"{INVENTORY_HEADER}\nhint\n- read_file — Read a file.\nEnd deferred tools"
-    scope = SimpleNamespace(offer=lambda tools: None)
+    scope = SimpleNamespace(offer=lambda tools: None, turn_is_unresolved=AsyncMock())
+    scope.turn_is_unresolved.return_value = False
     seen = []
 
     async def handler(request):

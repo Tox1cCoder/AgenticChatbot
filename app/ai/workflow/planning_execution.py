@@ -516,6 +516,7 @@ class PlanningWorkerRuntime:
                 # A delegated worker shares the turn's accounting: two workers
                 # searching the same thing is the duplication this bounds.
                 logical_turn_id=GraphStateView(dict(state)).logical_turn_id(),
+                thread_id=request.extras.get("thread_id"),
             )
         )
         return WorkerResult(
@@ -528,6 +529,7 @@ class PlanningWorkerRuntime:
             evidence=tuple(getattr(result, "evidence", ()) or ()),
             artifacts=tuple(getattr(result, "artifacts", ()) or ()),
             images=tuple(getattr(result, "images", ()) or ()),
+            mutation_outcome_unknown=bool(getattr(result, "mutation_outcome_unknown", False)),
         )
 
 

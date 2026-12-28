@@ -79,6 +79,9 @@ class AIService:
     def write_in_flight(self) -> bool:
         return self.workflow.write_in_flight
 
+    async def turn_has_unresolved_write(self, **turn: Any) -> bool:
+        return await self.workflow.turn_has_unresolved_write(**turn)
+
     @property
     def model_usage_recorder(self):
         """The workflow's usage recorder (or ``None``), so callers like
@@ -296,6 +299,7 @@ class AIService:
         thread_id: str,
         usage: UsageContext,
         start: Callable[[], Awaitable[WorkflowExecutionRequest]] | None,
+        before_resuming: Callable[[], Awaitable[None]],
         answer: Callable[[TurnState], Any] = lambda _state: None,
     ) -> tuple[TurnState, WorkflowResponse | None]:
         """Run a background turn on from its checkpoint, to its end or next pause."""
@@ -308,6 +312,7 @@ class AIService:
                 thread_id=thread_id,
                 start=ai_request if start is not None else None,
                 answer=answer,
+                before_resuming=before_resuming,
             )
         return state, self._to_service_response(state.response)
 

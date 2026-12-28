@@ -13,7 +13,7 @@ from app.core.config import settings
 from app.services.client_device_service import ClientDeviceService
 from shared.runtime_results import cap_tool_result
 
-from .client_runtime_errors import client_runtime_error_from_response
+from .client_runtime_errors import client_runtime_error_from_response, not_sent
 from .text_normalization import sanitize_identifier
 from .tool_context import get_tool_context
 from .tool_execution_policy import get_current_tool_policy
@@ -70,6 +70,7 @@ class ClientRuntimeToolSpec:
     exposed_name: str
     tool_instance_id: str = ""
     mutation: bool = False
+    read_only: bool = False
     source_hash: str = ""
 
     @property
@@ -159,6 +160,7 @@ def _parse_tool_specs(catalog: dict[str, Any]) -> list[ClientRuntimeToolSpec]:
                 exposed_name=exposed_name,
                 tool_instance_id=str(raw_entry.get("tool_instance_id") or ""),
                 mutation=bool(raw_entry.get("mutation")),
+                read_only=raw_entry.get("read_only") is True,
                 source_hash=str(raw_entry.get("source_hash") or ""),
             )
         )
@@ -259,7 +261,7 @@ def _build_tool(
                 bound_device_id,
                 context_device_id,
             )
-            return _ERR_TOOL_NOT_THIS_SESSION
+            return not_sent(_ERR_TOOL_NOT_THIS_SESSION)
 
         session = ClientDeviceService.lookup_active_session(UUID(bound_device_id))
         if session is None or str(session.user_id) != bound_user_id:
@@ -270,7 +272,7 @@ def _build_tool(
                 bound_device_id,
                 bound_user_id,
             )
-            return _ERR_CLIENT_DISCONNECTED
+            return not_sent(_ERR_CLIENT_DISCONNECTED)
 
         if session.session_id != bound_session_id:
             logger.warning(
@@ -281,7 +283,7 @@ def _build_tool(
                 bound_session_id,
                 session.session_id,
             )
-            return _ERR_CLIENT_RECONNECTED
+            return not_sent(_ERR_CLIENT_RECONNECTED)
 
         try:
             execution_timeout_seconds, response_timeout_seconds = client_dispatch_timeouts()
@@ -307,7 +309,7 @@ def _build_tool(
                 bound_device_id,
                 exc,
             )
-            return _ERR_CLIENT_DISCONNECTED
+            return not_sent(_ERR_CLIENT_DISCONNECTED)
 
         if not response.get("success", False):
             raise client_runtime_error_from_response(response)
@@ -360,6 +362,8 @@ def _build_tool(
             "qualified_tool_id": spec.qualified_tool_id,  # e.g., "desktop_commander::start_process"
             "source_tool_name": spec.name,  # Original tool name before prefixing
             "mutation": spec.mutation,  # Skill capability mutation flag (Task 9 HITL gate)
+            # What lets a background turn repeat the call after a crash
+            "read_only": spec.read_only,
             "source_hash": spec.source_hash,
         },
     )

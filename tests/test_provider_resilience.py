@@ -18,7 +18,7 @@ from google.genai import errors as genai_errors
 from langchain_google_genai import chat_models as gemini_chat_models
 
 from app.ai import provider_resilience
-from app.ai.provider_resilience import call_with_retry, is_retryable
+from app.ai.provider_resilience import call_with_retry, is_retryable, provider_refused
 
 _URL = "https://api.example.test/v1/chat"
 
@@ -517,3 +517,27 @@ def test_reasoning_and_tool_fragments_do_not_commit_the_guard():
     ):
         guard.on_stream_event(event, run_id=run_id)
     assert guard.committed is False
+
+
+@pytest.mark.parametrize(
+    ("failure", "refused"),
+    [
+        (_openai_error(400), True),
+        (_openai_error(429), True),
+        (_gemini_client_error(429), True),
+        (_openai_error(503), True),
+        (httpx.ConnectError("refused"), True),
+        (_chained(RuntimeError("adapter"), httpx.ConnectTimeout("no route")), True),
+        # From here on, the request may have been carried out.
+        (_openai_error(408), False),
+        (_openai_error(500), False),
+        (_openai_error(502), False),
+        (_openai_error(504), False),
+        (httpx.ReadTimeout("no answer"), False),
+        (httpx.RemoteProtocolError("closed"), False),
+        (RuntimeError("anything else"), False),
+    ],
+)
+def test_only_a_request_that_was_not_carried_out_counts_as_refused(failure, refused):
+    """What may be repeated without paying for a second picture."""
+    assert provider_refused(failure) is refused

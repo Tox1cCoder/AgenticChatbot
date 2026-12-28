@@ -14,13 +14,17 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from app.core.config import settings
 from app.models.generation import GenerationStatus, WorkOperation
 from app.repositories.background_lease import MAX_ACTIVE_SECONDS, LeaseLost
 from app.schemas.generation import BackgroundJob, BackgroundLease
+from app.services import client_runtime_store
 from app.services.background_runner import BackgroundRunner, RunnerTiming, TurnFailed
+from app.services.client_runtime_store import InMemoryClientRuntimeStore
 from app.services.generation_registry import GenerationRegistry
 from app.workers import chat
 from app.workers.celery_app import celery_app
+from app.workers.chat_resources import _require_shared_device_bridge
 
 FAST = RunnerTiming(renew_seconds=0.02, lease_seconds=0.15, tick_seconds=0.005)
 
@@ -447,3 +451,20 @@ def test_a_message_that_is_not_an_id_is_dropped(monkeypatch):
     monkeypatch.setattr(chat, "_process", None)
 
     assert chat.run_generation.run("not-an-id") == "invalid"
+
+
+@pytest.mark.parametrize("bridge_enabled", [True, False])
+def test_a_worker_does_not_take_the_in_memory_device_store_for_the_devices(
+    monkeypatch, bridge_enabled
+):
+    """Every device would look disconnected, and every turn that needs one would pause."""
+    monkeypatch.setattr(settings, "enable_client_runtime_bridge", bridge_enabled)
+    monkeypatch.setattr(client_runtime_store, "_store", InMemoryClientRuntimeStore())
+
+    if not bridge_enabled:
+        _require_shared_device_bridge()
+        return
+    with pytest.raises(RuntimeError, match="Redis"):
+        _require_shared_device_bridge()
+    # The next start of this process asks Redis again.
+    assert client_runtime_store._store is None

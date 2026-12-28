@@ -665,3 +665,46 @@ async def test_unresolved_receipts_are_scoped_to_owner_thread_and_dispatch(
         )
         is False
     )
+
+
+async def test_a_turn_is_unresolved_while_any_of_its_writes_is(seeded: Seeded) -> None:
+    """Whichever worker sent it, and for this owner's turn only."""
+    repository, owner_id, conversation_id, other_user, other_conversation, _ = seeded
+    scope = _scope(owner_id, conversation_id, task_id="w7", dispatch_id="d7")
+    key = execution_key(scope)
+    turn = {
+        "user_id": owner_id,
+        "conversation_id": conversation_id,
+        "thread_id": scope.thread_id,
+        "turn_id": scope.turn_id,
+    }
+    assert await repository.aunresolved_in_turn(**turn) == []
+
+    await repository.areserve(scope=scope, key=key)
+    assert await repository.aunresolved_in_turn(**turn) == [(key, ReceiptStatus.RESERVED)]
+    for elsewhere in (
+        {"user_id": other_user, "conversation_id": other_conversation},
+        {"thread_id": "routing-v2:x:turn-1"},
+        {"turn_id": "turn-2"},
+    ):
+        assert await repository.aunresolved_in_turn(**{**turn, **elsewhere}) == []
+
+    await repository.amark_outcome_unknown(key=key, scope=scope)
+    assert await repository.aunresolved_in_turn(**turn) == [(key, ReceiptStatus.OUTCOME_UNKNOWN)]
+
+
+async def test_a_turn_with_only_settled_writes_is_resolved(seeded: Seeded) -> None:
+    repository, owner_id, conversation_id, _, _, _ = seeded
+    scope = _scope(owner_id, conversation_id)
+    await repository.areserve(scope=scope, key=execution_key(scope))
+    await repository.afail(key=execution_key(scope), scope=scope, error_code="rejected")
+
+    assert (
+        await repository.aunresolved_in_turn(
+            user_id=owner_id,
+            conversation_id=conversation_id,
+            thread_id=scope.thread_id,
+            turn_id=scope.turn_id,
+        )
+        == []
+    )

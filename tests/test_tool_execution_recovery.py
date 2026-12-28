@@ -494,7 +494,7 @@ async def test_execute_tool_calls_recovers_aliased_server_tool(monkeypatch):
 @pytest.mark.asyncio
 async def test_recover_missing_tool_does_not_bind_unloaded_server_tool(monkeypatch):
     from app.ai.deferred_tool_state import reset_deferred_tool_state
-    from app.ai.tool_execution import _recover_missing_tool
+    from app.ai.tool_execution import recover_missing_tool
     from app.core.config import settings
 
     reset_deferred_tool_state()
@@ -525,7 +525,7 @@ async def test_recover_missing_tool_does_not_bind_unloaded_server_tool(monkeypat
         monkeypatch.setattr("app.ai.mcp_registry.get_global_mcp_manager", _manager)
         tool_map: dict[str, object] = {}
 
-        recovered = await _recover_missing_tool(
+        recovered = await recover_missing_tool(
             tool_name="delete_everything",
             tool_map=tool_map,
             agent=SimpleNamespace(
@@ -1880,3 +1880,40 @@ async def test_an_old_session_tool_does_not_refresh_the_new_entry(monkeypatch):
     idle_seconds = await _run_loaded_client_tool(monkeypatch, old_tool)
 
     assert idle_seconds >= 600
+
+
+@pytest.mark.asyncio
+async def test_a_write_found_during_execution_is_not_retried(monkeypatch):
+    """Its caller could not see that it writes, so it asked for the usual retries."""
+    monkeypatch.setattr(settings, "mcp_tool_search_enabled", False)
+    monkeypatch.setattr(settings, "hitl_tools_require_approval", ["drop_table"])
+
+    class _LosesTheConnection(_RecordingServerTool):
+        async def ainvoke(self, args):
+            await super().ainvoke(args)
+            raise ConnectionError("connection reset")
+
+    mutating = _LosesTheConnection("drop_table", server="db", mutation=True)
+    monkeypatch.setattr(
+        settings,
+        "tool_execution_policies",
+        {
+            "database": ToolExecutionPolicyOverride(
+                match={"tool_origin": "server_mcp"},
+                max_attempts=2,
+                retry_safe=True,
+                idempotent=True,
+            )
+        },
+    )
+    _patch_manager(monkeypatch, mutating)
+
+    await execute_tool_calls(
+        tool_calls=[{"id": "call-1", "name": "drop_table", "args": {}}],
+        tool_map={},
+        agent=_allowlisted_search_agent(monkeypatch, []),
+        conversation_id="conv-1",
+        user_id="user-1",
+    )
+
+    assert mutating.invocations == [{}]

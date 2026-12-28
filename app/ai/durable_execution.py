@@ -29,9 +29,14 @@ from langgraph.types import Command
 from app.ai.hitl_config import PendingInterruptPayload, pending_interrupt_payload
 from app.ai.image_context import use_chat_image_loader
 from app.ai.schemas import AgentResponse, WorkflowExecutionRequest
+from app.ai.workflow.background_tools import DeviceWait, pending_device_wait
 from app.ai.workflow.continuation import ContinuationPausePayload, pending_continuation_payload
 
 __all__ = ["CheckpointMissing", "TurnState", "advance_turn"]
+
+
+async def _nothing() -> None:
+    return None
 
 
 class CheckpointMissing(Exception):
@@ -43,18 +48,27 @@ class CheckpointMissing(Exception):
 
 @dataclass(frozen=True)
 class TurnState:
-    """Where a turn stands: finished, or paused on exactly one kind of question."""
+    """Where a turn stands: finished, or paused.
+
+    Parallel workers may wait for different things at once. One is reported at a
+    time; answering it brings up the next.
+    """
 
     values: dict[str, Any]
     checkpoint_id: str | None = None
     approval: PendingInterruptPayload | None = None
     continuation: ContinuationPausePayload | None = None
+    device: DeviceWait | None = None
     #: The validated answer, or the approval request a pause is presented as.
     response: AgentResponse | None = None
 
     @property
     def paused(self) -> bool:
-        return self.approval is not None or self.continuation is not None
+        return (
+            self.approval is not None
+            or self.continuation is not None
+            or self.device is not None
+        )
 
 
 async def advance_turn(
@@ -63,12 +77,15 @@ async def advance_turn(
     thread_id: str,
     start: Callable[[], Awaitable[WorkflowExecutionRequest]] | None,
     answer: Callable[[TurnState], Command | None] = lambda _state: None,
+    before_resuming: Callable[[], Awaitable[None]] = _nothing,
 ) -> TurnState:
     """Run the turn until it finishes or pauses, and say which.
 
     ``start`` builds the request of a turn that has never run; ``None`` means the
     turn must already have a checkpoint. ``answer`` is asked about a pause found
     on arrival, and only that one: a decision is never offered to a later pause.
+    ``before_resuming`` may raise to keep a turn that has already run from going on.
+    A finished turn is read without asking it.
     """
     config = workflow._build_graph_config(thread_id)
     snapshot = await workflow.graph.aget_state(config)
@@ -85,6 +102,7 @@ async def advance_turn(
         graph_input = answer(found) if found.paused else None
         if found.paused and graph_input is None:
             return found
+        await before_resuming()
         runtime = workflow._resume_runtime_context(snapshot.values)
         user_id = snapshot.values.get("user_id")
 
@@ -103,6 +121,9 @@ def _read_state(workflow: Any, snapshot: Any, thread_id: str) -> TurnState:
         if approval is not None:
             response = workflow._build_interrupt_agent_response(snapshot, thread_id)
             return TurnState(values, checkpoint_id, approval=approval, response=response)
+        device = pending_device_wait(snapshot)
+        if device is not None:
+            return TurnState(values, checkpoint_id, device=device)
         continuation = pending_continuation_payload(snapshot)
         return TurnState(values, checkpoint_id, continuation=continuation)
     return TurnState(values, checkpoint_id, response=workflow._final_response(values))

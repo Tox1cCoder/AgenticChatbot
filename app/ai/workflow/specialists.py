@@ -49,6 +49,7 @@ from app.ai.web_research.providers import (
     TavilyPageOpenProvider,
     TavilyTextSearchProvider,
 )
+from app.ai.workflow.background_tools import BackgroundToolGate, LoadedToolsMiddleware
 from app.ai.workflow.contracts import (
     OutcomeProvenance,
     ResponseOutcome,
@@ -75,10 +76,13 @@ from app.ai.workflow.middleware import (
     ToolApprovalMiddleware,
     ToolExecutionMiddleware,
     WorkerToolScopeMiddleware,
+    _mcp_manager,
     _stream_writer,
     build_specialist_middleware,
 )
+from app.ai.workflow.recorded_generation import RecordedGenerationMiddleware
 from app.core.answer_visuals import BAR_BASIS_GUIDANCE
+from app.core.background_context import current_lease
 from app.core.config import settings as app_settings
 from app.core.rich_response import (
     is_admitted_candidate,
@@ -418,6 +422,7 @@ class SpecialistFactory:
         receipt_service: Any = None,
         web_research_service: Any = None,
         custom_definition_resolver: CustomDefinitionResolver | None = None,
+        image_store: Callable[[], Any] = lambda: None,
     ) -> None:
         self._definitions = dict(definitions)
         self._runtime_model_resolver = runtime_model_resolver
@@ -428,6 +433,8 @@ class SpecialistFactory:
         self._receipt_service = receipt_service
         self._web_research_service = web_research_service
         self._custom_definition_resolver = custom_definition_resolver
+        #: Resolved per use: the storage service is attached after construction.
+        self._image_store = image_store
 
     # -- resolution ------------------------------------------------------
 
@@ -478,6 +485,7 @@ class SpecialistFactory:
             )
             _reject_swallowed_interrupt(result, request.agent_id)
             produced = self._produced_messages(request, result)
+            build.tool_execution.restore(produced)
             grounding = None
             parser = build.grounding_parser
             if parser is not None:
@@ -558,6 +566,7 @@ class SpecialistFactory:
             if web_research_session is not None:
                 await web_research_session.abort()
             raise
+        await build.tool_execution.note_unresolved_writes()
         outcome = self._to_outcome(
             definition,
             request,
@@ -647,6 +656,7 @@ class SpecialistFactory:
             )
 
         produced = self._produced_messages(request, result)
+        tool_execution.restore(produced)
         grounded_images = tuple(
             [*tool_execution.images, *self._inline_generated_images(definition, request, produced)]
         )
@@ -880,6 +890,7 @@ class SpecialistFactory:
             dispatch_id=_extra_str(request, "dispatch_id") or TOP_LEVEL_DISPATCH_ID,
             task_id=_extra_str(request, "task_id") or request.agent_id,
             web_research_session=web_research_session,
+            image_store=getattr(self._image_store(), "store", None),
         )
         # Seed the scope with the tools bound at build time. A resumed run
         # re-enters after the model call, so the refresh in the execution
@@ -909,8 +920,26 @@ class SpecialistFactory:
                 ]
             return live_tools
 
-        tool_execution = ToolExecutionMiddleware(scope=scope, tool_factory=_live_tools)
         hitl_policy = _effective_hitl_policy(request.hitl_policy)
+        in_background = current_lease() is not None
+        tool_execution = ToolExecutionMiddleware(
+            scope=scope,
+            tool_factory=_live_tools,
+            gate=BackgroundToolGate(
+                scope=scope,
+                tool_factory=_live_tools,
+                hitl_policy=hitl_policy,
+                mcp_manager=_mcp_manager,
+            )
+            if in_background
+            else None,
+        )
+
+        recorded_generation = None
+        if in_background and definition.agent_type == AgentType.IMAGE_GENERATOR:
+            recorded_generation = RecordedGenerationMiddleware(
+                scope=scope, tool_execution=tool_execution, images=self._image_store()
+            )
 
         middleware = build_specialist_middleware(
             runtime_model_resolver=self._runtime_model_resolver,
@@ -939,6 +968,8 @@ class SpecialistFactory:
                 private=bool(request.extras.get("worker")),
                 evidence=_evidence_status(request, web_research_session),
             ),
+            loaded_tools=LoadedToolsMiddleware(scope=scope) if in_background else None,
+            recorded_generation=recorded_generation,
         )
 
         # The model is resolved inside RuntimeModelMiddleware per attempt; the

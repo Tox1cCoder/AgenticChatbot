@@ -429,7 +429,7 @@ def pending_continuation_payload(snapshot: Any) -> ContinuationPausePayload | No
     Never raises. A checkpoint is read on every resume, so an unparseable value
     has to mean "not a pause" rather than strand the turn.
     """
-    for item in _live_interrupts(snapshot):
+    for item in live_interrupts(snapshot):
         value = getattr(item, "value", None)
         if not isinstance(value, dict):
             continue
@@ -443,7 +443,7 @@ def pending_continuation_payload(snapshot: Any) -> ContinuationPausePayload | No
     return None
 
 
-def _live_interrupts(snapshot: Any) -> list[Any]:
+def live_interrupts(snapshot: Any) -> list[Any]:
     """Interrupts whose task has not produced a result yet.
 
     ``task.result is None`` is the whole test. LangGraph keeps reporting an

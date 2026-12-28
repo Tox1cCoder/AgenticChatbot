@@ -1016,7 +1016,7 @@ async def _refresh_tool_map_after_search(
         _bind_external_tool(tool_map, tool)
 
 
-async def _recover_missing_tool(
+async def recover_missing_tool(
     *,
     tool_name: str,
     tool_map: dict[str, Any],
@@ -1162,7 +1162,7 @@ async def _recover_with_approval_check(
     would override the human.
     """
     gated_before = _requires_approval(tool_call, tool_map, policy=policy)
-    tool = await _recover_missing_tool(
+    tool = await recover_missing_tool(
         tool_name=str(tool_call.get("name") or ""),
         tool_map=tool_map,
         agent=agent,
@@ -2018,6 +2018,11 @@ async def _resolve_call_tool(
     return tool, None
 
 
+def _declares_mutation(tool: Any) -> bool:
+    metadata = getattr(tool, "metadata", None)
+    return isinstance(metadata, dict) and bool(metadata.get("mutation"))
+
+
 def _client_scope_refusal(
     _tool: Any,
     tool_name: str,
@@ -2354,7 +2359,8 @@ async def execute_tool_calls(
                 tool_args,
                 tool_name=tool_name,
                 tool_map=tool_map,
-                replay_safe=replay_safe,
+                # A tool found only now may be a write its caller took for a read.
+                replay_safe=replay_safe and not _declares_mutation(tool),
             )
             if error_detail is not None:
                 results.append_error(

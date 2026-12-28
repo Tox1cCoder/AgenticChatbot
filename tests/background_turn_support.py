@@ -31,6 +31,7 @@ from app.ai.workflow.planning_execution import PlanningLimits, PlanningNodeFacto
 from app.ai.workflow.state import WorkflowState
 from app.repositories.hitl_interrupt import HITLInterruptRepository
 from app.repositories.task_plan import TaskPlanRepository
+from app.repositories.tool_execution_receipt import ToolExecutionReceiptRepository
 from app.repositories.web_image_reference import WebImageReferenceRepository
 from app.services.ai_service import AIService
 from app.services.background_runner import BackgroundRunner
@@ -38,6 +39,7 @@ from app.services.background_turn import BackgroundTurnExecutor
 from app.services.generation_registry import GenerationRegistry
 from app.services.message_service import MessageService
 from app.services.task_plan_service import TaskPlanService
+from app.services.tool_execution_receipt_service import ToolExecutionReceiptService
 from tests.durable_chat_support import DurableChat
 from tests.integration.test_planning_worker_resume_postgres import (
     RecordingWorkerRuntime,
@@ -86,7 +88,7 @@ async def _maybe(value: Any) -> None:
         await value
 
 
-def _turn_graph(script: Script, saver: Any) -> Any:
+def _turn_graph(script: Script, saver: Any, **_: Any) -> Any:
     """Planning's own nodes, then an answer. One dispatch of two workers."""
     model = ScriptedPlanningModel(
         [
@@ -148,17 +150,24 @@ def _names(factory: PlanningNodeFactory) -> tuple[str, ...]:
     return tuple(name for name, _, _ in factory.descriptors())
 
 
-def _workflow(script: Script, saver: Any, chat: DurableChat) -> MultiAgentWorkflow:
+def _workflow(
+    script: Script, saver: Any, chat: DurableChat, graph: Callable[..., Any]
+) -> MultiAgentWorkflow:
     """The production workflow object around the scripted graph."""
     workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
     workflow.checkpointer = saver
-    workflow.graph = _turn_graph(script, saver)
     workflow.agents = {}
     workflow.history_provider = None
     workflow.routing_service = None
     workflow.routing_context_builder = None
     workflow.chat_image_service = chat.images
     workflow._model_usage_recorder = None
+    workflow._receipt_service = ToolExecutionReceiptService(
+        repository=ToolExecutionReceiptRepository(
+            session_factory=chat.engines.sync, async_session_factory=chat.engines.async_sessions
+        )
+    )
+    workflow.graph = graph(script, saver, receipts=workflow._receipt_service)
     return workflow
 
 
@@ -175,7 +184,7 @@ class WorkerDouble:
 
 
 @asynccontextmanager
-async def worker(chat: DurableChat, script: Script):
+async def worker(chat: DurableChat, script: Any, graph: Callable[..., Any] = _turn_graph):
     """Start a process and end it. Nothing it knew survives but the database."""
     async with AsyncConnectionPool(
         os.environ["TEST_DATABASE_URL"], min_size=1, max_size=8, open=False
@@ -185,17 +194,19 @@ async def worker(chat: DurableChat, script: Script):
             await AsyncPostgresSaver(connection).setup()
             await connection.set_autocommit(False)
         saver = LeaseGuardedSaver(pool, serde=_build_checkpoint_serializer())
-        yield _worker(chat, script, saver)
+        yield _worker(chat, script, saver, graph)
 
 
-def _worker(chat: DurableChat, script: Script, saver: Any) -> WorkerDouble:
+def _worker(
+    chat: DurableChat, script: Any, saver: Any, graph: Callable[..., Any] = _turn_graph
+) -> WorkerDouble:
     sessions = {
         "session_factory": chat.engines.sync,
         "async_session_factory": chat.engines.async_sessions,
     }
     conversations = chat.access.conversation_repository
     ai_service = AIService(
-        workflow_runtime=_workflow(script, saver, chat),
+        workflow_runtime=_workflow(script, saver, chat, graph),
         conversation_repository=conversations,
         checkpointer=saver,
     )

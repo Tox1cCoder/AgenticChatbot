@@ -14,9 +14,10 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-from collections.abc import Awaitable, Callable, Iterator, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -27,12 +28,14 @@ from langchain.agents.middleware import (
 )
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.runnables.config import var_child_runnable_config
-from langgraph.errors import GraphBubbleUp
+from langgraph.errors import GraphBubbleUp, GraphInterrupt
 from langgraph.types import interrupt
 from pydantic import ValidationError
 
+from app.ai.client_runtime_tools import get_active_client_runtime_session
 from app.ai.context_overflow import is_context_overflow_error
 from app.ai.deferred_tool_inventory import strip_deferred_tool_inventory
+from app.ai.deferred_tool_state import get_deferred_tool_state
 from app.ai.hitl_config import (
     build_tool_interrupt_payload,
     calls_requiring_approval,
@@ -47,6 +50,7 @@ from app.ai.provider_resilience import (
 )
 from app.ai.request_budget import ContextBudgetExceededError
 from app.ai.tool_context import tool_execution_context
+from app.ai.tool_effects import may_write
 from app.ai.tool_error_policy import FailureEffect
 from app.ai.tool_execution import (
     TOOL_LOADING_TOOLS,
@@ -55,8 +59,16 @@ from app.ai.tool_execution import (
     execute_tool_calls,
     is_server_descriptor_tool,
 )
-from app.ai.utils import apply_hitl_decisions, normalize_tool_call
+from app.ai.utils import apply_hitl_decisions, make_json_safe, normalize_tool_call
 from app.ai.web_research.model_context import inject_latest_web_evidence
+from app.ai.workflow.background_tools import (
+    BackgroundToolGate,
+    LoadedToolsMiddleware,
+    approved_for_another_connection,
+    with_approvals,
+)
+from app.ai.workflow.recorded_generation import RecordedGenerationMiddleware
+from app.core.background_context import current_lease
 from app.core.config import settings
 from app.core.exceptions.http import CustomHTTPException
 from app.core.runtime_modeling import ResolvedRuntimeModelConfig
@@ -72,6 +84,7 @@ from app.services.tool_execution_receipt_service import (
     MutationOutcomeUnknown,
     MutationRejected,
     NormalizedToolResult,
+    execution_key,
     operation_digest,
 )
 
@@ -112,6 +125,11 @@ MUTATION_OUTCOME_UNKNOWN_TEXT = (
 MUTATION_NOT_ADMITTED_TEXT = (
     "This operation was not run, because it could not be recorded safely first. "
     "Nothing was changed. Tell the user instead of trying again."
+)
+#: The call was never sent: an earlier write of this turn has no known result.
+MUTATION_BLOCKED_TEXT = (
+    "This was not run, because the result of an earlier change could not be confirmed. "
+    "No more tools can be used now. Tell the user what to check first."
 )
 #: The call was never sent: an earlier write of this turn has not finished.
 MUTATION_BUSY_TEXT = (
@@ -170,6 +188,8 @@ class _WriteCall:
 
     started: asyncio.Event = field(default_factory=asyncio.Event)
     done: asyncio.Event = field(default_factory=asyncio.Event)
+    #: What it is waiting for a person to do, when it stopped before being sent.
+    paused_on: Any = None
 
 
 class SpecialistToolScope:
@@ -196,6 +216,7 @@ class SpecialistToolScope:
         dispatch_id: str = TOP_LEVEL_DISPATCH_ID,
         task_id: str | None = None,
         web_research_session: Any = None,
+        image_store: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.agent = agent
         self.agent_key = agent_key
@@ -214,6 +235,8 @@ class SpecialistToolScope:
         self.dispatch_id = dispatch_id or TOP_LEVEL_DISPATCH_ID
         self.task_id = task_id or agent_key
         self.web_research_session = web_research_session
+        self._image_store = image_store
+        self._restored_tools = False
         self._tool_map: dict[str, Any] | None = None
         self._bound: dict[str, Any] = {}
         self._loading_calls: dict[str, asyncio.Event] = {}
@@ -256,21 +279,28 @@ class SpecialistToolScope:
         except Exception as exc:  # noqa: BLE001 - telemetry never fails a turn
             logger.debug("Dropped worker tool event: %s", exc)
 
+    @staticmethod
+    def records(identity: Any, tool: Any = None) -> bool:
+        """Whether this call needs a receipt before it may be sent."""
+        if current_lease() is not None:
+            return may_write(identity, tool)
+        return bool(getattr(identity, "mutation", False))
+
     def mutation_scope(
         self, tool_call: dict[str, Any], identity: Any, tool: Any = None
     ) -> MutationExecutionScope | None:
         """The receipt identity for one call, or ``None`` for a read.
 
+        What counts as a write depends on the turn: see :mod:`app.ai.tool_effects`.
+
         A write that cannot be identified raises ``MutationNotAdmitted``. It
         used to run without a receipt, which is exactly the call nobody can
         reconcile after a crash.
         """
-        if not getattr(identity, "mutation", False):
+        if not self.records(identity, tool):
             return None
         if self.receipt_service is None:
             raise MutationNotAdmitted("receipt_service_unavailable")
-        metadata = getattr(tool, "metadata", None)
-        metadata = metadata if isinstance(metadata, dict) else {}
         tool_id = str(identity.qualified_tool_id or identity.name)
         try:
             return MutationExecutionScope(
@@ -282,19 +312,58 @@ class SpecialistToolScope:
                 user_id=UUID(str(self.user_id)),
                 conversation_id=UUID(str(self.conversation_id)),
                 turn_id=self.turn_id or "",
-                operation_digest=operation_digest(
-                    tool_id=tool_id,
-                    arguments=tool_call.get("args") or {},
-                    device_id=metadata.get("device_id"),
-                    tool_instance_id=metadata.get("tool_instance_id"),
-                ),
+                operation_digest=self._digest(tool_call, tool_id, tool),
                 # No adapter has been shown to deliver the key to its provider,
                 # and a tool's own metadata is a claim, not that proof.
                 provider_idempotency=False,
+                lease=current_lease(),
             )
         except (ValueError, ValidationError) as exc:
             logger.warning("Write %s was not run: incomplete identity (%s)", identity.name, exc)
             raise MutationNotAdmitted("incomplete_identity") from exc
+
+    def _digest(self, tool_call: dict[str, Any], tool_id: str, tool: Any) -> str:
+        """What this call does.
+
+        A background call must be recognized by a process that has not loaded its
+        tool, and after its device came back under a new connection. So there it is
+        named the way the model named it, and which connection an approval was for is
+        checked on its own.
+        """
+        metadata = getattr(tool, "metadata", None)
+        metadata = metadata if isinstance(metadata, dict) else {}
+        arguments = tool_call.get("args") or {}
+        if current_lease() is not None:
+            return operation_digest(
+                tool_id=str(tool_call.get("name") or ""),
+                arguments=arguments,
+                device_id=self.device_id,
+            )
+        return operation_digest(
+            tool_id=tool_id,
+            arguments=arguments,
+            device_id=metadata.get("device_id"),
+            tool_instance_id=metadata.get("tool_instance_id"),
+        )
+
+    async def turn_is_unresolved(self) -> bool:
+        """Whether an earlier write of this turn was sent and never accounted for.
+
+        Without a receipt store or a complete identity no write was admitted, so
+        there is nothing to have been left open.
+        """
+        if self.receipt_service is None or not self.thread_id or not self.turn_id:
+            return False
+        try:
+            user_id, conversation_id = UUID(str(self.user_id)), UUID(str(self.conversation_id))
+        except ValueError:
+            return False
+        return await self.receipt_service.turn_has_unresolved_mutation(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            thread_id=self.thread_id,
+            turn_id=self.turn_id,
+        )
 
     def offer(self, tools: Sequence[Any]) -> None:
         """Record the tool objects this invocation actually bound to the model.
@@ -307,6 +376,62 @@ class SpecialistToolScope:
         self._bound = {tool.name: tool for tool in tools if getattr(tool, "name", None)}
         if self._tool_map is not None:
             self._tool_map.update(self._bound)
+
+    def rebind(self, tools: Sequence[Any]) -> None:
+        """Forget every tool object seen so far and start from ``tools``."""
+        self._tool_map = None
+        self.offer(tools)
+
+    def device_session(self) -> Any:
+        """The connection of this turn's own device, or ``None`` while it is away."""
+        return get_active_client_runtime_session(user_id=self.user_id, device_id=self.device_id)
+
+    def _loaded_tools_scope(self) -> dict[str, Any]:
+        session = self.device_session()
+        return {
+            "conversation_id": self.conversation_id,
+            "agent_key": self.agent_key,
+            "device_id": self.device_id,
+            "session_id": session.session_id if session is not None else None,
+            "user_id": self.user_id,
+        }
+
+    def loaded_tools(self) -> dict[str, Any]:
+        """The tools found by search so far, in a form a checkpoint can hold."""
+        return make_json_safe(get_deferred_tool_state().snapshot(**self._loaded_tools_scope()))
+
+    def restore_loaded_tools(self, state: Any) -> None:
+        """Load what an earlier process had loaded. Does nothing the second time."""
+        snapshot = state.get("loaded_tools") if isinstance(state, Mapping) else None
+        if self._restored_tools or not snapshot:
+            return
+        self._restored_tools = True
+        get_deferred_tool_state().restore(snapshot=snapshot, **self._loaded_tools_scope())
+
+    async def store_images(self, images: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """``images`` by reference where they could be stored, so a record can hold them."""
+        stored = []
+        for image in images:
+            data = image.get("data")
+            if not data or self._image_store is None:
+                stored.append(image)
+                continue
+            try:
+                reference = await asyncio.to_thread(
+                    self._image_store,
+                    conversation_id=UUID(str(self.conversation_id)),
+                    user_id=UUID(str(self.user_id)),
+                    mime=image.get("mime") or "image/png",
+                    data_b64=data,
+                    name=image.get("name") or "image",
+                )
+            except Exception as exc:  # noqa: BLE001 - the inline bytes still work
+                logger.warning("Could not store a tool image: %s", type(exc).__name__)
+                stored.append(image)
+                continue
+            rest = {key: value for key, value in image.items() if key != "data"}
+            stored.append({**rest, "stored_ref": reference})
+        return stored
 
     async def tool_map(self) -> dict[str, Any]:
         """The execution map for this invocation, resolved once.
@@ -355,8 +480,11 @@ class RuntimeModelMiddleware(AgentMiddleware):
         user_id: str | None,
         model_request: dict[str, Any] | None,
         compact_messages: Callable[[list[Any]], list[Any]] | None = None,
+        may_resend: Callable[[BaseException], bool] = lambda _exc: True,
     ) -> None:
         super().__init__()
+        #: Asked about every failed attempt, before any other attempt is made.
+        self._may_resend = may_resend
         self._resolver = runtime_model_resolver
         self._model_factory = model_factory
         self._agent_key = agent_key
@@ -404,7 +532,12 @@ class RuntimeModelMiddleware(AgentMiddleware):
 
     async def _call_with_retries(self, handler: Any, request: Any, guard: AnswerStreamGuard):
         def _retry_on(exc: BaseException) -> bool:
-            return not guard.committed and not _is_control_flow(exc) and is_retryable(exc)
+            return (
+                self._may_resend(exc)
+                and not guard.committed
+                and not _is_control_flow(exc)
+                and is_retryable(exc)
+            )
 
         try:
             return await call_with_retry(
@@ -427,7 +560,7 @@ class RuntimeModelMiddleware(AgentMiddleware):
         guard: AnswerStreamGuard,
         exc: Exception,
     ) -> Any:
-        if guard.committed or isinstance(exc, GraphBubbleUp):
+        if guard.committed or isinstance(exc, GraphBubbleUp) or not self._may_resend(exc):
             raise exc
         if self._compact_messages is not None and is_context_overflow_error(exc):
             compacted = attempt.override(messages=self._compact_messages(attempt.messages))
@@ -696,10 +829,18 @@ class ToolExecutionMiddleware(AgentMiddleware):
     it re-offers the live tool set on every model call.
     """
 
-    def __init__(self, *, scope: SpecialistToolScope, tool_factory: ToolFactory) -> None:
+    def __init__(
+        self,
+        *,
+        scope: SpecialistToolScope,
+        tool_factory: ToolFactory,
+        gate: BackgroundToolGate | None = None,
+    ) -> None:
         super().__init__()
         self._scope = scope
         self._tool_factory = tool_factory
+        #: Present in a background turn only.
+        self._gate = gate
         self.artifacts: list[dict[str, Any]] = []
         self.images: list[dict[str, Any]] = []
         # True once a mutating tool call ended with an effect nobody can
@@ -707,10 +848,25 @@ class ToolExecutionMiddleware(AgentMiddleware):
         # continuing a turn whose side effect may or may not have happened
         # risks performing it a second time, so this blocks the Continue offer.
         self.mutation_outcome_unknown = False
+        self._looked_back = False
+
+    async def note_unresolved_writes(self) -> bool:
+        """Whether this turn may still act, asking the receipts what it cannot know.
+
+        Its own calls report to the flag. A write from before this run -- before
+        an approval, or in a process that died -- is only on record.
+        """
+        if not self.mutation_outcome_unknown:
+            self.mutation_outcome_unknown = await self._scope.turn_is_unresolved()
+        return self.mutation_outcome_unknown
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         """Bind the tool set as it stands now, not as it stood at compile time."""
-        tools = list(await self._tool_factory() or [])
+        if not self._looked_back:
+            self._looked_back = True
+            await self.note_unresolved_writes()
+        blocked = self.mutation_outcome_unknown
+        tools = [] if blocked else list(await self._tool_factory() or [])
         self._scope.offer(tools)
         return await handler(offer_tools(request, tools))
 
@@ -730,6 +886,15 @@ class ToolExecutionMiddleware(AgentMiddleware):
         if call.get("name") not in await self._scope.tool_map():
             await self._await_same_turn_loads(request, call)
         return await self._dispatch(request, handler, call)
+
+    async def run_call(self, call: dict[str, Any]) -> ToolMessage:
+        """Run one call for a graph that is not built from this middleware."""
+        proposed = AIMessage(
+            content="",
+            tool_calls=[{"name": call["name"], "args": call.get("args") or {}, "id": call["id"]}],
+        )
+        request = SimpleNamespace(tool_call=call, state={"messages": [proposed]})
+        return await self.awrap_tool_call(request, None)
 
     async def _await_same_turn_loads(self, request: Any, call: dict[str, Any]) -> None:
         """Let this turn's loading calls finish before an unknown name is resolved.
@@ -753,6 +918,63 @@ class ToolExecutionMiddleware(AgentMiddleware):
             )
 
     async def _dispatch(self, request: Any, handler: Any, call: dict[str, Any]) -> Any:
+        if self._gate is None:
+            return await self._send(request, handler, call)
+        state = getattr(request, "state", None)
+        self._scope.restore_loaded_tools(state)
+        tool_map = await self._scope.tool_map()
+        identity = resolve_call_identity(call, tool_map=tool_map, mcp_manager=await _mcp_manager())
+        if not self._scope.records(identity, tool_map.get(call.get("name"))):
+            return await self._send_when_ready(request, handler, call)
+
+        # The whole wait for a device counts as this write's turn, or a write
+        # proposed after it would overtake it.
+        write = self._scope.write_call(str(call.get("id") or ""))
+        write.started.set()
+        try:
+            await self._await_earlier_writes(request, call, tool_map)
+            return await self._send_when_ready(request, handler, call)
+        except GraphInterrupt as pause:
+            write.paused_on = pause.args[0][0].value if pause.args and pause.args[0] else True
+            raise
+        finally:
+            write.done.set()
+
+    async def _send_when_ready(self, request: Any, handler: Any, call: dict[str, Any]) -> Any:
+        """Send one call of a background turn, once whatever it needs is there."""
+        state = getattr(request, "state", None)
+        for _ in range(_MAX_DEVICE_ATTEMPTS):
+            recorded = await self._recorded_answer(call)
+            if recorded is not None:
+                return recorded
+            refusal = await self._gate.prepare(state, call)
+            if refusal is not None:
+                return _tool_error(call, refusal)
+            answer = await self._send(request, handler, call)
+            bound = (await self._scope.tool_map()).get(call.get("name"))
+            if (
+                getattr(answer, "status", None) != "error"
+                or self.mutation_outcome_unknown
+                or not self._gate.lost_device(call, bound)
+            ):
+                break
+        return answer
+
+    async def _recorded_answer(self, call: dict[str, Any]) -> ToolMessage | None:
+        """The answer this very call got from an earlier run, if it got one."""
+        tool_map = await self._scope.tool_map()
+        tool = tool_map.get(call.get("name"))
+        identity = resolve_call_identity(call, tool_map=tool_map, mcp_manager=await _mcp_manager())
+        try:
+            scope = self._scope.mutation_scope(call, identity, tool)
+        except MutationNotAdmitted:
+            return None
+        if scope is None:
+            return None
+        result = await self._scope.receipt_service.recorded_result(scope)
+        return None if result is None else self._answer(call, result, replayed=True)
+
+    async def _send(self, request: Any, handler: Any, call: dict[str, Any]) -> Any:
         tool_map = await self._scope.tool_map()
 
         if _returns_control_command(tool_map.get(call.get("name"))):
@@ -773,6 +995,8 @@ class ToolExecutionMiddleware(AgentMiddleware):
         if scope is None:
             return await self._execute(call, tool_map)
 
+        if self._gate is not None:
+            return await self._execute_write(scope, call, tool_map)
         write = self._scope.write_call(str(call.get("id") or ""))
         write.started.set()
         try:
@@ -792,7 +1016,7 @@ class ToolExecutionMiddleware(AgentMiddleware):
         manager = await _mcp_manager()
         for sibling in _unanswered_earlier_calls(getattr(request, "state", None), call):
             identity = resolve_call_identity(sibling, tool_map=tool_map, mcp_manager=manager)
-            if not getattr(identity, "mutation", False):
+            if not self._scope.records(identity, tool_map.get(sibling.get("name"))):
                 continue
             earlier = self._scope.write_call(str(sibling.get("id") or ""))
             if not earlier.started.is_set() and await self._was_settled(
@@ -806,6 +1030,9 @@ class ToolExecutionMiddleware(AgentMiddleware):
                 # Refused before it got this far. Admission still holds.
                 continue
             await earlier.done.wait()
+            while earlier.paused_on is not None:
+                # It has not run, so this one waits for the same thing.
+                interrupt(earlier.paused_on)
 
     async def _was_settled(
         self, call: dict[str, Any], identity: Any, tool_map: dict[str, Any]
@@ -815,7 +1042,9 @@ class ToolExecutionMiddleware(AgentMiddleware):
             scope = self._scope.mutation_scope(call, identity, tool_map.get(call.get("name")))
         except MutationNotAdmitted:
             return False
-        return scope is not None and await self._scope.receipt_service.is_settled(scope)
+        if scope is None:
+            return False
+        return await self._scope.receipt_service.recorded_result(scope) is not None
 
     async def _execute_write(
         self, scope: MutationExecutionScope, call: dict[str, Any], tool_map: dict[str, Any]
@@ -824,7 +1053,9 @@ class ToolExecutionMiddleware(AgentMiddleware):
             message, artifacts = await self._run(call, tool_map, write=True)
             content = str(message.content or "")
             if message.status != "error":
-                return NormalizedToolResult(content=content)
+                return NormalizedToolResult(
+                    content=content, produced=make_json_safe(_produced(message))
+                )
             if _marked(artifacts, FailureEffect.REJECTED):
                 raise MutationRejected(content)
             if _marked(artifacts, FailureEffect.REPORTED):
@@ -835,12 +1066,15 @@ class ToolExecutionMiddleware(AgentMiddleware):
 
         try:
             result = await self._scope.receipt_service.execute_mutation(scope, invoke)
-        except MutationOutcomeUnknown:
+        except MutationOutcomeUnknown as exc:
             # Recorded on the middleware as well as answered in band, because
             # the continuation decision is made outside this loop and cannot
             # read a ToolMessage's prose.
             self.mutation_outcome_unknown = True
-            return _tool_error(call, MUTATION_OUTCOME_UNKNOWN_TEXT)
+            own = exc.execution_key == execution_key(scope)
+            return _tool_error(
+                call, MUTATION_OUTCOME_UNKNOWN_TEXT if own else MUTATION_BLOCKED_TEXT
+            )
         except MutationBusy:
             return _tool_error(call, MUTATION_BUSY_TEXT)
         except MutationNotAdmitted as exc:
@@ -849,14 +1083,35 @@ class ToolExecutionMiddleware(AgentMiddleware):
         except MutationRejected as exc:
             return _tool_error(call, str(exc))
 
+        return self._answer(call, result)
+
+    def _answer(
+        self, call: dict[str, Any], result: NormalizedToolResult, *, replayed: bool = False
+    ) -> ToolMessage:
         # ``model_visible_payload`` is what strips the provider receipt: it is a
         # provider-side handle for reconciliation, not part of the answer.
-        return ToolMessage(
+        message = ToolMessage(
             content=str(result.model_visible_payload().get("content") or ""),
             tool_call_id=str(call.get("id") or ""),
             name=str(call.get("name") or "tool"),
             status="error" if result.is_error else "success",
+            artifact=result.produced,
         )
+        if replayed:
+            self.restore([message])
+        return message
+
+    def restore(self, messages: Sequence[Any]) -> None:
+        """Take back what calls made by an earlier run of a background turn produced."""
+        seen = {str(artifact.get("tool_call_id") or "") for artifact in self.artifacts}
+        for message in messages:
+            produced = _produced(message)
+            if produced is None or str(message.tool_call_id) in seen:
+                continue
+            seen.add(str(message.tool_call_id))
+            artifact = copy.deepcopy(produced)
+            self.images.extend(artifact.pop(_PRODUCED_IMAGES_KEY))
+            self.artifacts.append(artifact)
 
     async def _execute(self, call: dict[str, Any], tool_map: dict[str, Any]) -> ToolMessage:
         """Run one call through the product's execution pipeline."""
@@ -880,6 +1135,8 @@ class ToolExecutionMiddleware(AgentMiddleware):
                 replay_safe=not write,
             )
 
+        if self._gate is not None:
+            images = await self._scope.store_images(images)
         self.artifacts.extend(artifacts)
         self.images.extend(images)
 
@@ -897,7 +1154,27 @@ class ToolExecutionMiddleware(AgentMiddleware):
                 artifacts, tool_map.get(call.get("name")), tool_call_id, name
             ),
         )
+        if self._gate is not None and artifacts:
+            message.artifact = {
+                **copy.deepcopy(artifacts[0]),
+                "tool_call_id": tool_call_id,
+                "tool": name,
+                _PRODUCED_IMAGES_KEY: images,
+            }
         return message, artifacts
+
+
+#: Marks a tool card kept on its message for another process, and holds the
+#: images that belong to it.
+_PRODUCED_IMAGES_KEY = "_background_images"
+
+
+def _produced(message: Any) -> dict[str, Any] | None:
+    """The card a background call left on its message."""
+    artifact = getattr(message, "artifact", None)
+    if isinstance(artifact, dict) and _PRODUCED_IMAGES_KEY in artifact:
+        return artifact
+    return None
 
 
 def _durable_descriptor_artifact(
@@ -938,6 +1215,9 @@ _SAME_TURN_LOAD_WAIT_SECONDS = max(1.0, float(settings.client_runtime_ws_timeout
 #: Upper bound on how long a write waits for an earlier one to reach dispatch.
 #: The framework starts them together, so one that has not arrived was refused.
 _SIBLING_START_WAIT_SECONDS = 5.0
+
+#: How often a background call is tried on a device that keeps reconnecting.
+_MAX_DEVICE_ATTEMPTS = 3
 
 
 def _unanswered_siblings(state: Any, call: dict[str, Any]) -> list[Any]:
@@ -1104,6 +1384,36 @@ class WorkerToolScopeMiddleware(AgentMiddleware):
         return {"messages": refusals}
 
 
+class UnresolvedWriteMiddleware(AgentMiddleware):
+    """Refuse every call once a write of this turn has no known outcome.
+
+    Tools are no longer offered by then, so this is for a model that asks for
+    one anyway. Composed after the approval gate so that it runs before it: a
+    person must not be asked about a call that will not be made.
+    """
+
+    def __init__(self, *, tool_execution: ToolExecutionMiddleware) -> None:
+        super().__init__()
+        self._tool_execution = tool_execution
+
+    async def aafter_model(self, state: Any, runtime: Any = None) -> dict[str, Any] | None:
+        if not self._tool_execution.mutation_outcome_unknown:
+            return None
+        messages = state.get("messages") or []
+        last_ai = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
+        if last_ai is None or not last_ai.tool_calls:
+            return None
+        answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+        calls = [normalize_tool_call(call) for call in last_ai.tool_calls]
+        return {
+            "messages": [
+                _tool_error(call, MUTATION_BLOCKED_TEXT)
+                for call in calls
+                if call.get("id") and str(call["id"]) not in answered
+            ]
+        }
+
+
 class ToolApprovalMiddleware(AgentMiddleware):
     """Pause for human approval before a gated tool call runs.
 
@@ -1133,17 +1443,27 @@ class ToolApprovalMiddleware(AgentMiddleware):
             return None
 
         calls = [normalize_tool_call(call) for call in last_ai.tool_calls]
+        # A call refused by the hooks before this one is answered already.
+        answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+        open_calls = [call for call in calls if str(call.get("id") or "") not in answered]
+        if not open_calls:
+            return None
+        self._scope.restore_loaded_tools(state)
         tool_map = await self._scope.tool_map()
         gated_ids = calls_requiring_approval(
-            calls, policy=self._policy, tool_map=tool_map, mcp_manager=await _mcp_manager()
+            open_calls, policy=self._policy, tool_map=tool_map, mcp_manager=await _mcp_manager()
         )
         if not gated_ids:
             return None
 
         gated = [call for call in calls if str(call.get("id") or "") in gated_ids]
-        decisions = interrupt(
-            build_tool_interrupt_payload(gated, tool_map=tool_map, device_id=self._scope.device_id)
+        question = build_tool_interrupt_payload(
+            gated, tool_map=tool_map, device_id=self._scope.device_id
         )
+        decisions = interrupt(question)
+        in_background = current_lease() is not None
+        while in_background and approved_for_another_connection(decisions, question):
+            decisions = interrupt(question)
         approved, rejected_feedback = apply_hitl_decisions(gated, decisions or [])
 
         # An approver may rewrite a call's arguments. Overlay them onto the
@@ -1171,7 +1491,10 @@ class ToolApprovalMiddleware(AgentMiddleware):
                 build_rejected_tool_artifacts(tool_calls=calls, rejected_feedback=rejected_feedback)
             )
 
-        return {"messages": [last_ai.model_copy(update={"tool_calls": revised}), *rejections]}
+        decided = last_ai.model_copy(update={"tool_calls": revised})
+        if in_background:
+            decided = with_approvals(decided, decisions, approved)
+        return {"messages": [decided, *rejections]}
 
 
 async def _mcp_manager() -> Any:
@@ -1205,6 +1528,8 @@ def build_specialist_middleware(
     web_research_session: Any = None,
     answer_visibility: AnswerVisibilityMiddleware | None = None,
     usage_transform: Callable[[Any, Any], Any] | None = None,
+    loaded_tools: LoadedToolsMiddleware | None = None,
+    recorded_generation: RecordedGenerationMiddleware | None = None,
 ) -> list[AgentMiddleware]:
     """Assemble one specialist's middleware stack.
 
@@ -1223,14 +1548,22 @@ def build_specialist_middleware(
         agent_key=agent_key,
         user_id=user_id,
         model_request=model_request,
+        **(
+            {"may_resend": recorded_generation.may_resend}
+            if recorded_generation is not None
+            else {}
+        ),
     )
 
     stack: list[AgentMiddleware] = [
         ModelCallLimitMiddleware(thread_limit=max_model_calls, exit_behavior="error"),
         ToolCallLimitMiddleware(thread_limit=max_tool_calls, exit_behavior="error"),
+        *([recorded_generation] if recorded_generation is not None else []),
         runtime_model,
     ]
 
+    if loaded_tools is not None:
+        stack.append(loaded_tools)
     if web_research_session is not None:
         stack.append(WebEvidenceMiddleware(session=web_research_session))
 
@@ -1240,6 +1573,8 @@ def build_specialist_middleware(
 
     if approval is not None and _policy_is_active(hitl_policy):
         stack.append(approval)
+
+    stack.append(UnresolvedWriteMiddleware(tool_execution=tool_execution))
 
     if worker_tool_scope is not None:
         stack.append(worker_tool_scope)

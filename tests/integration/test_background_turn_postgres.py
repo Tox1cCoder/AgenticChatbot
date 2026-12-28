@@ -655,6 +655,29 @@ async def test_a_write_of_another_turn_is_not_this_turns_to_review(chat):
     assert chat.generation(generation_id).status is GenerationStatus.COMPLETED
 
 
+async def test_a_turn_that_died_during_a_write_is_not_taken_further(chat):
+    generation_id = await _accepted(chat)
+    died = []
+
+    def die_mid_write(step: str) -> None:
+        if step == "w2" and not died:
+            died.append(step)
+            _reserve_write(chat, generation_id)
+            raise Crash(step)
+
+    script = Script(before=die_mid_write)
+
+    await _crash_then_recover(chat, generation_id, script)
+
+    assert len(script.asked) == 1, "the model was asked again after an unknown write"
+    assert script.worked.count("w2") == 0
+    reply = _only_reply(chat, generation_id)
+    generation = chat.generation(generation_id)
+    assert generation.status is GenerationStatus.COMPLETED_PARTIAL
+    assert generation.continuation_block_reason == REVIEW_BLOCK_REASON
+    assert "`send_email`" in reply.content
+
+
 async def test_an_unknown_write_is_not_followed_by_a_request_for_approval(chat):
     generation_id = await _accepted(chat)
     _reserve_write(chat, generation_id)
