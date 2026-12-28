@@ -787,6 +787,11 @@ class MultiAgentWorkflow(
                 return i
         return None
 
+    @property
+    def write_in_flight(self) -> bool:
+        """Whether abandoning this process now would leave a write undecided."""
+        return self._receipt_service is not None and self._receipt_service.busy
+
     async def initialize(self) -> None:
         if self._initialized:
             return

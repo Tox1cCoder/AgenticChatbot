@@ -282,13 +282,17 @@ class GenerationRepository(RepositorySessionMixin):
         deployment, not a user, and an abandoned row blocks its conversation
         regardless of who owns it. ``None`` is included rather than filtered
         out so the caller can report rows that name no producer instead of
-        silently ignoring them.
+        silently ignoring them. Background jobs are left out: a lease, not a
+        process on some host, says whether one of those is still being worked on.
         """
 
         def work(session: Session) -> list[str | None]:
             rows = session.execute(
                 select(Generation.producer_token)
-                .where(Generation.status.in_(tuple(ACTIVE_STATUSES)))
+                .where(
+                    Generation.status.in_(tuple(ACTIVE_STATUSES)),
+                    Generation.submission_key.is_(None),
+                )
                 .distinct()
             ).all()
             return [row[0] for row in rows]
@@ -323,6 +327,7 @@ class GenerationRepository(RepositorySessionMixin):
                 update(Generation)
                 .where(
                     Generation.producer_token.in_(tokens),
+                    Generation.submission_key.is_(None),
                     Generation.status.in_(tuple(ACTIVE_STATUSES)),
                 )
                 .values(

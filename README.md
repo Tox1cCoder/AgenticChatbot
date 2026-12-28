@@ -184,8 +184,8 @@ remaining command in a separate terminal.
 | Process | Command |
 | --- | --- |
 | API | `python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir app --reload-dir shared` |
-| Parse, index, and summary workers | `python -m app.workers.start_worker` |
-| Celery Beat for scheduled maintenance | `python -m celery -A app.workers.celery_app beat --loglevel=info` |
+| Parse, index, summary, and chat workers | `python -m app.workers.start_worker` |
+| Celery Beat for scheduled maintenance and background chat recovery | `python -m celery -A app.workers.celery_app beat --loglevel=info` |
 | Sidecar | `kani-client-backend run --config .env.client` |
 | Demo | `python -m streamlit run demo.py` |
 

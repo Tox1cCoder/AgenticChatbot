@@ -63,6 +63,7 @@ celery_app.conf.imports = (
     "app.workers.cleanup_tasks",
     "app.workers.conversation_compaction",
     "app.workers.model_usage",
+    "app.workers.chat",
 )
 
 celery_app.conf.task_routes = {
@@ -76,6 +77,10 @@ celery_app.conf.task_routes = {
     "app.workers.conversation_compaction.backfill_conversation_summaries_task": {
         "queue": "summary"
     },
+    "app.workers.chat.run_generation": {"queue": "chat"},
+    # On the maintenance queue, not its own: a scan waiting behind long-running
+    # jobs could not find the ones whose worker died.
+    "app.workers.chat.reconcile_generations": {"queue": "summary"},
     "app.workers.model_usage.retry_model_usage_write_task": {"queue": "summary"},
     "app.workers.model_usage.reconcile_model_usage_task": {"queue": "summary"},
     "app.workers.model_usage.cleanup_model_usage_task": {"queue": "summary"},
@@ -89,6 +94,11 @@ celery_app.conf.task_routes = {
 }
 
 CELERY_BEAT_SCHEDULE = {
+    "reconcile-background-generations": {
+        "task": "app.workers.chat.reconcile_generations",
+        "schedule": 15,
+        "options": {"queue": "summary"},
+    },
     "reconcile-conversation-summaries": {
         "task": "app.workers.conversation_compaction.reconcile_conversation_summaries_task",
         "schedule": settings.conversation_summary_reconcile_seconds,

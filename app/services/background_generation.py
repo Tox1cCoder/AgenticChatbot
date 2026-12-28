@@ -7,6 +7,7 @@ worker looks. Nothing here runs a model.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -40,6 +41,8 @@ from app.services.chat_image_service import StagedImage
 from app.utils.cancellation import run_to_completion
 
 logger = logging.getLogger(__name__)
+
+PUBLISH_WAIT_SECONDS = 2.0
 
 __all__ = ["BackgroundGenerationService", "RecentJobs", "submission_digest"]
 
@@ -283,7 +286,10 @@ class BackgroundGenerationService:
         if self._publisher is None:
             return
         try:
-            await run_to_completion(self._publisher, generation_id)
+            # Bounded, because an unreachable broker can take minutes to say so
+            # and the job is already safe.
+            async with asyncio.timeout(PUBLISH_WAIT_SECONDS):
+                await run_to_completion(self._publisher, generation_id)
         except Exception:
             logger.warning(
                 "Background generation %s was accepted but not published; the "

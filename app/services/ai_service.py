@@ -74,6 +74,10 @@ class AIService:
         await self.workflow.initialize()
 
     @property
+    def write_in_flight(self) -> bool:
+        return self.workflow.write_in_flight
+
+    @property
     def model_usage_recorder(self):
         """The workflow's usage recorder (or ``None``), so callers like
         ``MessageService`` can attribute title/suggestion calls without a

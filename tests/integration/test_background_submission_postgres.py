@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -526,3 +527,20 @@ async def test_a_conversation_with_a_running_job_cannot_be_deleted(chat):
     assert deleted is True
     (row,) = chat.rows(Conversation, Conversation.id == chat.conversation_id)
     assert row.deleted_at is not None
+
+
+async def test_an_unreachable_broker_does_not_hold_the_reply(chat, monkeypatch):
+    from app.services import background_generation
+
+    monkeypatch.setattr(background_generation, "PUBLISH_WAIT_SECONDS", 0.05)
+    released = threading.Event()
+
+    try:
+        async with asyncio.timeout(3):
+            accepted = await chat.service(publisher=lambda _id: released.wait(10)).submit(
+                user_id=chat.owner_id, request=chat.submission()
+            )
+    finally:
+        released.set()
+
+    assert chat.work(accepted.generation_id).next_dispatch_at is not None

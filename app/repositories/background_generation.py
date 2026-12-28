@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.models.conversation import Conversation
 from app.models.generation import ACTIVE_STATUSES, Generation, GenerationWork, WorkOperation
+from app.repositories.background_lease import BackgroundLeases
 from app.repositories.chat_image import ChatImageRepository
 from app.repositories.conversation_compaction import ConversationCompactionRepository
 from app.repositories.generation import (
@@ -77,8 +78,8 @@ class AcceptedSubmission:
     digest: str
 
 
-class BackgroundGenerationRepository(RepositorySessionMixin):
-    """Storage of background jobs, addressed by their owner."""
+class BackgroundGenerationRepository(BackgroundLeases, RepositorySessionMixin):
+    """Storage of background jobs: addressed by their owner, run under a lease."""
 
     def __init__(
         self,

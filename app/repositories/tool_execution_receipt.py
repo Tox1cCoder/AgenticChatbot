@@ -27,15 +27,17 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.models.conversation import Conversation
-from app.models.tool_execution_receipt import ReceiptStatus, ToolExecutionReceipt
+from app.models.tool_execution_receipt import (
+    UNDECIDED_RECEIPTS,
+    ReceiptStatus,
+    ToolExecutionReceipt,
+)
+from app.repositories.background_lease import LeaseLost, require_lease
 from app.repositories.session_transport import RepositorySessionMixin
 
 logger = logging.getLogger(__name__)
 
 __all__ = ["ToolExecutionReceiptRepository"]
-
-#: Nobody has established whether these calls had their effect.
-_UNDECIDED = (ReceiptStatus.RESERVED, ReceiptStatus.OUTCOME_UNKNOWN)
 
 
 class ToolExecutionReceiptRepository(RepositorySessionMixin):
@@ -76,6 +78,11 @@ class ToolExecutionReceiptRepository(RepositorySessionMixin):
             ).first()
             if owned is None:
                 raise MutationNotAdmitted("conversation_not_owned")
+            if scope.lease is not None:
+                try:
+                    require_lease(session, scope.lease)
+                except LeaseLost:
+                    raise MutationNotAdmitted("lease_lost") from None
 
             existing = session.scalars(
                 select(ToolExecutionReceipt).where(ToolExecutionReceipt.execution_key == key)
@@ -177,7 +184,7 @@ class ToolExecutionReceiptRepository(RepositorySessionMixin):
                     ToolExecutionReceipt.thread_id == thread_id,
                     ToolExecutionReceipt.dispatch_id == dispatch_id,
                     ToolExecutionReceipt.task_id == task_id,
-                    ToolExecutionReceipt.status.in_(_UNDECIDED),
+                    ToolExecutionReceipt.status.in_(UNDECIDED_RECEIPTS),
                 )
                 .limit(1)
             ).first()
@@ -255,7 +262,7 @@ def _is_reclaimable(row: ToolExecutionReceipt, scope: Any) -> bool:
         logger.warning("Execution key %s... is held by another owner", row.execution_key[:12])
         raise MutationNotAdmitted("receipt_not_owned")
     status = ReceiptStatus(row.status)
-    if status in _UNDECIDED:
+    if status in UNDECIDED_RECEIPTS:
         return False
     if row.qualified_tool_id != scope.tool_id or (
         row.operation_digest is not None and row.operation_digest != scope.operation_digest
@@ -277,7 +284,7 @@ def _outstanding_writes(scope: Any, key: str) -> Any:
             *_owned_by(scope),
             ToolExecutionReceipt.thread_id == scope.thread_id,
             ToolExecutionReceipt.turn_id == scope.turn_id,
-            ToolExecutionReceipt.status.in_(_UNDECIDED),
+            ToolExecutionReceipt.status.in_(UNDECIDED_RECEIPTS),
             ToolExecutionReceipt.execution_key != key,
         )
         .order_by(
@@ -307,6 +314,7 @@ def _claim(scope: Any, key: str) -> Any:
             tool_call_id=scope.tool_call_id,
             qualified_tool_id=scope.tool_id,
             operation_digest=scope.operation_digest,
+            claim_token=scope.claim_token,
             provider_idempotency=bool(scope.provider_idempotency),
         )
         .on_conflict_do_update(
@@ -321,6 +329,7 @@ def _claim(scope: Any, key: str) -> Any:
             set_={
                 "status": ReceiptStatus.RESERVED,
                 "error_code": None,
+                "claim_token": scope.claim_token,
                 "updated_at": func.now(),
             },
         )

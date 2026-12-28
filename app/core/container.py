@@ -3,6 +3,7 @@ Dependency Injection Container.
 """
 
 from datetime import timedelta
+from uuid import UUID
 
 from dependency_injector import containers, providers
 from qdrant_client import QdrantClient
@@ -121,6 +122,13 @@ from app.workers.conversation_compaction import (
     publish_conversation_compaction,
     run_conversation_compaction_now,
 )
+
+
+def _publish_background_generation(generation_id: UUID) -> None:
+    # Imported on use: the chat worker's module in turn builds this container.
+    from app.workers.chat import publish_generation
+
+    publish_generation(generation_id)
 
 
 def _build_document_chunk_builder(
@@ -615,6 +623,7 @@ class Container(containers.DeclarativeContainer):
         turn_coordinator=conversation_turn_coordinator,
         chat_image_service=chat_image_service,
         enabled=providers.Object(settings.background_chat_enabled),
+        publisher=providers.Object(_publish_background_generation),
         history_invalidator=history_provider.provided.invalidate,
     )
 

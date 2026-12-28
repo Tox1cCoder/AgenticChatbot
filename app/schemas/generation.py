@@ -23,9 +23,12 @@ from app.models.generation import (
     TERMINAL_STATUSES,
     GenerationCommandAction,
     GenerationStatus,
+    WorkOperation,
 )
 
 __all__ = [
+    "BackgroundJob",
+    "BackgroundLease",
     "CommandClaim",
     "ContinuationLease",
     "ContinueGenerationCommand",
@@ -152,6 +155,46 @@ class GenerationSnapshot(BaseModel):
             phase=_phase(row, work, background=background, now=now),
             updated_at=getattr(row, "updated_at", None),
             pending_action=pending_action,
+        )
+
+
+class BackgroundLease(BaseModel):
+    """The right to run one background job. Internal: never sent to a client."""
+
+    model_config = ConfigDict(frozen=True)
+
+    generation_id: UUID
+    token: UUID
+    epoch: int
+
+
+class BackgroundJob(BaseModel):
+    """What the owner of a lease has to run."""
+
+    model_config = ConfigDict(frozen=True)
+
+    lease: BackgroundLease
+    user_id: UUID
+    conversation_id: UUID
+    logical_turn_id: str
+    checkpoint_thread_id: str
+    reserved_reply_id: UUID
+    operation: WorkOperation
+    options: dict[str, Any] = Field(default_factory=dict)
+    recovery_count: int = 0
+
+    @classmethod
+    def from_rows(cls, lease: BackgroundLease, generation: Any, work: Any) -> BackgroundJob:
+        return cls(
+            lease=lease,
+            user_id=generation.user_id,
+            conversation_id=generation.conversation_id,
+            logical_turn_id=generation.logical_turn_id,
+            checkpoint_thread_id=generation.checkpoint_thread_id,
+            reserved_reply_id=generation.reserved_reply_id,
+            operation=WorkOperation(work.operation),
+            options=dict(work.options or {}),
+            recovery_count=work.recovery_count,
         )
 
 

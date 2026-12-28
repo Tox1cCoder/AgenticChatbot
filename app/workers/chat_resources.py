@@ -1,0 +1,82 @@
+"""What one background chat process opens before its first job, and closes after its last.
+
+The API opens the same things in its lifespan, with one difference: the API
+serves degraded when something is missing, and a chat worker refuses to start. A
+job it cannot run properly is better left for a worker that can, and until this
+returns no job has been claimed.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Callable
+from contextlib import AsyncExitStack
+from typing import Any
+
+from app.core.config import settings
+from app.services.background_runner import BackgroundRunner
+
+logger = logging.getLogger(__name__)
+
+__all__ = ["open_background_jobs"]
+
+
+async def open_background_jobs(
+    resources: AsyncExitStack, *, draining: Callable[[], bool]
+) -> BackgroundRunner:
+    """Open this process's resources on ``resources`` and return its job runner."""
+    if not settings.enable_langgraph_checkpoints:
+        raise RuntimeError(
+            "Background chat needs ENABLE_LANGGRAPH_CHECKPOINTS=true: without "
+            "checkpoints a job that changes workers would start over."
+        )
+    # Imported here so that the parent of a prefork pool, which only routes
+    # messages, never loads the agents.
+    from app.core.container import get_container
+    from app.core.server_secrets import resolve_server_secrets
+    from app.database.async_session import dispose_async_engine
+    from app.database.session import get_engine
+    from app.services.client_runtime_store import close_client_runtime_store
+    from app.services.generation_registry import get_generation_registry
+    from app.services.generation_stop_subscriber import install_generation_stop_subscriber
+
+    # The parent may have used this pool. Its sockets came along with the fork
+    # and are still the parent's, so they are forgotten here, not closed.
+    get_engine().dispose(close=False)
+    resources.push_async_callback(dispose_async_engine)
+    await asyncio.to_thread(resolve_server_secrets)
+
+    container = get_container()
+    checkpoints = container.checkpoint_manager()
+    resources.push_async_callback(checkpoints.cleanup)
+    await checkpoints.setup()
+
+    resources.push_async_callback(close_client_runtime_store)
+    resources.push_async_callback(_close_mcp_sessions)
+    ai_service = container.ai_service()
+    await ai_service.initialize()
+
+    bus = container.generation_control_bus()
+    resources.push_async_callback(bus.close)
+    await install_generation_stop_subscriber(bus)
+
+    return BackgroundRunner(
+        repository=container.background_generation_repository(),
+        execute=_execution_not_installed,
+        registry=get_generation_registry(),
+        draining=draining,
+        write_in_flight=lambda: ai_service.write_in_flight,
+    )
+
+
+async def _close_mcp_sessions() -> None:
+    from app.ai.mcp_registry import get_global_mcp_manager
+
+    manager = await get_global_mcp_manager()
+    if manager:
+        await manager.cleanup()
+
+
+async def _execution_not_installed(job: Any) -> None:
+    raise NotImplementedError("background execution is not installed in this build")

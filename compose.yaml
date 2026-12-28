@@ -143,6 +143,18 @@ services:
       CELERY_HEALTH_NODE: summary@worker-summary
     command: ["sh", "-c", "exec celery -A app.workers.celery_app worker --loglevel=info --queues=summary,celery --pool=prefork --concurrency=$${CELERY_WORKER_CONCURRENCY:-2} --hostname=summary@worker-summary --max-tasks-per-child=$${CELERY_WORKER_MAX_TASKS_PER_CHILD:-10} --time-limit=$$(($${CONVERSATION_SUMMARY_TIMEOUT_SECONDS:-30} + 30)) --soft-time-limit=$$(($${CONVERSATION_SUMMARY_TIMEOUT_SECONDS:-30} + 15))"]
 
+  # Background chat. Its limits sit beyond the 30-minute deadline a job gives
+  # itself, and a lost broker connection does not cancel a running job: the job
+  # is owned through a database lease, not through its message.
+  worker-chat:
+    <<: *worker
+    hostname: worker-chat
+    environment:
+      <<: *server-environment
+      CELERY_HEALTH_NODE: chat@worker-chat
+      CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS: "false"
+    command: ["sh", "-c", "exec celery -A app.workers.celery_app worker --loglevel=info --queues=chat --pool=prefork --concurrency=$${CELERY_CHAT_CONCURRENCY:-2} --hostname=chat@worker-chat --max-tasks-per-child=200 --time-limit=1920 --soft-time-limit=1860"]
+
   beat:
     <<: *runtime
     command: ["celery", "-A", "app.workers.celery_app", "beat", "--loglevel=info", "--schedule=/home/chatbot/beat/celerybeat-schedule"]

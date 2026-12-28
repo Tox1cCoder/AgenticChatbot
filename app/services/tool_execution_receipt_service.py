@@ -47,6 +47,7 @@ from langgraph.errors import GraphBubbleUp
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.tool_execution_receipt import ReceiptStatus
+from app.schemas.generation import BackgroundLease
 
 logger = logging.getLogger(__name__)
 
@@ -106,6 +107,9 @@ class MutationExecutionScope(BaseModel):
     """The identity of one mutating tool call.
 
     There is no ``execution_key`` field: the key is derived, never supplied.
+    ``lease`` is the background owner's right to act, checked where the write is
+    reserved; it is no part of the identity, or a recovered job would not
+    recognize the calls its previous owner made.
     ``provider_idempotency`` describes a provider capability and is
     deliberately *not* part of the identity, so discovering that a provider
     deduplicates does not change which row a call maps to.
@@ -123,6 +127,11 @@ class MutationExecutionScope(BaseModel):
     turn_id: str = Field(min_length=1, max_length=160)
     operation_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     provider_idempotency: bool = False
+    lease: BackgroundLease | None = None
+
+    @property
+    def claim_token(self) -> UUID | None:
+        return self.lease.token if self.lease is not None else None
 
 
 def execution_key(scope: MutationExecutionScope) -> str:
@@ -223,6 +232,11 @@ class ToolExecutionReceiptService:
         #: Calls this process is making now, by execution key. The event is set
         #: when the call ends, however it ends.
         self._in_flight: dict[str, asyncio.Event] = {}
+
+    @property
+    def busy(self) -> bool:
+        """Whether this process is sending a write, or about to."""
+        return bool(self._in_flight)
 
     async def execute_mutation(
         self, scope: MutationExecutionScope, invoke: MutationInvoke

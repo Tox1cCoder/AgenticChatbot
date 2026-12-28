@@ -23,7 +23,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from app.models.base import Base
 from app.models.enums import enum_values
 
-__all__ = ["ReceiptStatus", "ToolExecutionReceipt"]
+__all__ = ["UNDECIDED_RECEIPTS", "ReceiptStatus", "ToolExecutionReceipt"]
 
 
 class ReceiptStatus(str, enum.Enum):
@@ -33,6 +33,10 @@ class ReceiptStatus(str, enum.Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+#: Nobody has established whether these calls had their effect.
+UNDECIDED_RECEIPTS = (ReceiptStatus.RESERVED, ReceiptStatus.OUTCOME_UNKNOWN)
 
 
 class ToolExecutionReceipt(Base):

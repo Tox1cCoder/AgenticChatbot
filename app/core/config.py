@@ -1149,6 +1149,14 @@ class Settings(BaseSettings):
         default=8,
         description="Number of concurrent workers for the index queue.",
     )
+    celery_chat_concurrency: int = Field(
+        default=2,
+        ge=1,
+        description=(
+            "Background chat turns one chat worker runs at once, each in a process "
+            "of its own. Windows runs one regardless."
+        ),
+    )
 
     # RAG Retrieval Configuration
     rag_top_k: int = Field(
