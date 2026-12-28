@@ -78,7 +78,7 @@ class Room:
             content=content,
             content_sha256=sha256(content.encode()).hexdigest(),
             char_count=len(content),
-            token_count=len(content) // 4,
+            token_count=len(content.split()),
             index_status="indexed",
             qdrant_point_id=str(document),
         )
