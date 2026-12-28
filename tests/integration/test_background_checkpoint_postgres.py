@@ -107,7 +107,7 @@ async def test_a_connection_that_died_while_idle_does_not_cost_a_turn(chat):
     manager = CheckpointManager(
         os.environ["TEST_DATABASE_URL"] + "?application_name=idle-saver",
         SimpleNamespace(
-            checkpoint_schema="public", checkpoint_pool_min_size=2, checkpoint_pool_max_size=2
+            checkpoint_schema="public", checkpoint_pool_min_size=1, checkpoint_pool_max_size=1
         ),
     )
     await manager.setup()
@@ -119,7 +119,7 @@ async def test_a_connection_that_died_while_idle_does_not_cost_a_turn(chat):
                     "WHERE application_name = 'idle-saver'"
                 )
             ).scalar_one()
-        assert ended == 2
+        assert ended == 1
         thread_id = f"after-an-outage-{uuid4()}"
 
         await _save(manager.get_checkpointer(), thread_id)

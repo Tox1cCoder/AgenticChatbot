@@ -746,7 +746,7 @@ async def _waiting_for_a_device(chat, monkeypatch) -> tuple[UUID, Script, list]:
 
 async def test_a_turn_that_waited_for_its_device_starts_when_told_to(chat, monkeypatch):
     generation_id, script, sessions = await _waiting_for_a_device(chat, monkeypatch)
-    sessions.append(SimpleNamespace(session_id="s"))
+    sessions.append(SimpleNamespace(session_id="s", tool_catalog_version=1))
 
     snapshot = await resume(chat, generation_id, None)
     assert snapshot.status is GenerationStatus.RUNNING
