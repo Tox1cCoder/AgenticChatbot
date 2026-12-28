@@ -90,7 +90,7 @@ def test_a_split_that_makes_no_sense_is_refused(remaining, workers):
 
 
 def test_a_parent_keeps_one_call_for_its_answer():
-    parent = _accountant(model_calls=5, tool_calls=9)
+    parent = _accountant(account=Account(model_calls=100), model_calls=5, tool_calls=9)
     assert parent.delegable() == WorkerAllowance(model_calls=4, tool_calls=1)
 
 
@@ -100,7 +100,8 @@ def test_a_parent_can_hand_out_no_more_than_its_turn_has_left():
 
 
 def test_a_parent_with_nothing_left_hands_out_nothing():
-    assert _accountant(model_calls=10, tool_calls=10).delegable() == WorkerAllowance(0, 0)
+    spent = _accountant(account=Account(model_calls=100), model_calls=10, tool_calls=10)
+    assert spent.delegable() == WorkerAllowance(0, 0)
     assert _accountant(account=Account(model_calls=1, tool_calls=0)).delegable() == (
         WorkerAllowance(0, 0)
     )

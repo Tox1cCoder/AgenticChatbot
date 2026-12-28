@@ -322,11 +322,41 @@ def _two_waves() -> ScriptedPlanningModel:
     )
 
 
+class _BackgroundGraph:
+    """The graph as a background worker runs it: every call is paid by the turn."""
+
+    def __init__(self, graph) -> None:
+        self._graph = graph
+        self._account = Account(model_calls=1000, tool_calls=1000)
+
+    async def ainvoke(self, *args, **kwargs):
+        with spending(self._account.budget):
+            return await self._graph.ainvoke(*args, **kwargs)
+
+
+def _background_graph(factory):
+    return _BackgroundGraph(_planning_graph(factory))
+
+
+async def test_workers_of_an_interactive_turn_keep_an_epoch_of_their_own():
+    """Nobody is charged for them, and a wave is never refused for want of budget."""
+    runtime = SpendingWorkerRuntime(used=(9, 9))
+    factory = _factory(_two_waves(), runtime, budget_limits=_budget_limits(4, tool_calls=1))
+
+    state = await _planning_graph(factory).ainvoke(_turn(), config=_config())
+
+    assert [task.task_id for task in runtime.tasks] == ["a1", "a2", "b1"]
+    assert {(t.max_model_calls, t.max_tool_calls) for t in runtime.tasks} == {(None, None)}
+    assert {task.scope_mode for task in runtime.tasks} == {"inherit"}
+    budget = state["execution_budget"]
+    assert (budget["model_calls"], budget["tool_calls"]) == (3, 0)
+
+
 async def test_a_second_wave_gets_what_the_first_one_left():
     runtime = SpendingWorkerRuntime(used=(2, 1))
     factory = _factory(_two_waves(), runtime, budget_limits=_budget_limits(20, tool_calls=5))
 
-    state = await _planning_graph(factory).ainvoke(_turn(), config=_config())
+    state = await _background_graph(factory).ainvoke(_turn(), config=_config())
 
     shares = {t.task_id: (t.max_model_calls, t.max_tool_calls) for t in runtime.tasks}
     # 20 - 1 dispatch - 1 answer, then 20 - 1 - 4 used - 1 - 1.
@@ -341,7 +371,7 @@ async def test_a_worker_that_does_not_say_what_it_used_is_charged_its_share():
     runtime = SpendingWorkerRuntime(used=None)
     factory = _factory(_two_waves(), runtime, budget_limits=_budget_limits(8))
 
-    state = await _planning_graph(factory).ainvoke(_turn(), config=_config())
+    state = await _background_graph(factory).ainvoke(_turn(), config=_config())
 
     assert [task.task_id for task in runtime.tasks] == ["a1", "a2"]
     assert state["execution_budget"]["model_calls"] == 8
@@ -358,7 +388,7 @@ async def test_a_wave_nobody_can_pay_for_is_answered_and_the_turn_goes_on():
     runtime = SpendingWorkerRuntime(used=(1, 0))
     factory = _factory(model, runtime, budget_limits=_budget_limits(4))
 
-    state = await _planning_graph(factory).ainvoke(_turn(), config=_config())
+    state = await _background_graph(factory).ainvoke(_turn(), config=_config())
 
     assert runtime.tasks == []
     (refusal,) = [m for m in state["messages"] if isinstance(m, ToolMessage)]
@@ -375,7 +405,7 @@ async def test_a_wave_resumed_after_an_approval_is_charged_once():
             _model_response(content="done"),
         ]
     )
-    graph = _planning_graph(_factory(model, runtime, budget_limits=_budget_limits(20)))
+    graph = _background_graph(_factory(model, runtime, budget_limits=_budget_limits(20)))
     await graph.ainvoke(_turn(), config=_config())
     state = await graph.ainvoke(Command(resume={"decision": "accept"}), config=_config())
     assert state["execution_budget"]["model_calls"] == 2 + 4

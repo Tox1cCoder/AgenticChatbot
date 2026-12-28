@@ -228,8 +228,13 @@ class ExecutionBudgetAccountant:
             left = min(left, self._turn.usage.tool_calls_left)
         return max(0, left)
 
-    def delegable(self) -> WorkerAllowance:
-        """What the parent can hand to workers and still write its answer."""
+    def delegable(self) -> WorkerAllowance | None:
+        """What the parent can hand to workers and still write its answer.
+
+        ``None`` in an interactive turn, where each worker has an epoch of its own.
+        """
+        if self._turn is None:
+            return None
         left = min(
             self._limits.soft_model_calls - self._state.model_calls, self._model_calls_granted()
         )

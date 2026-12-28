@@ -290,7 +290,7 @@ def validate_dispatch_call(
     inventory: RoutingInventory,
     limits: PlanningLimits,
     resolve_allowed_tools: Callable[[str, Mapping[str, Any]], tuple[str, ...]],
-    available: WorkerAllowance,
+    available: WorkerAllowance | None,
 ) -> PlanningDispatch:
     """Validate the entire proposal before returning server-owned tasks.
 
@@ -300,7 +300,8 @@ def validate_dispatch_call(
     others are still being checked.
 
     ``available`` is what the parent can spare. It is divided here, so a wave that
-    cannot give each worker one model call is rejected before anything runs.
+    cannot give each worker one model call is rejected before anything runs. ``None``
+    leaves every worker the limits of its own runtime.
     """
     tool_call_id = str(tool_call.get("id") or "")
     if not tool_call_id:
@@ -345,10 +346,13 @@ def validate_dispatch_call(
             raise InvalidPlanningDispatch("objective_too_long", tool_call_id)
 
     workers = len(proposal.tasks)
-    if available.model_calls < workers:
-        raise InvalidPlanningDispatch("insufficient_model_budget", tool_call_id)
-    model_shares = split_allowance(available.model_calls, workers)
-    tool_shares = split_allowance(available.tool_calls, workers)
+    model_shares: Sequence[int | None] = (None,) * workers
+    tool_shares: Sequence[int | None] = (None,) * workers
+    if available is not None:
+        if available.model_calls < workers:
+            raise InvalidPlanningDispatch("insufficient_model_budget", tool_call_id)
+        model_shares = split_allowance(available.model_calls, workers)
+        tool_shares = split_allowance(available.tool_calls, workers)
 
     parent_context = _build_parent_context(state, limits, tool_call_id)
     dispatch_id = _dispatch_identity(tool_call_id, wave)
@@ -379,9 +383,9 @@ def validate_dispatch_call(
     )
 
 
-def _worker_scope(allowed: Sequence[str], tool_calls: int) -> dict[str, Any]:
+def _worker_scope(allowed: Sequence[str], tool_calls: int | None) -> dict[str, Any]:
     """Which tools a task gets. A task that may not call any is not offered any."""
-    if not tool_calls:
+    if tool_calls == 0:
         return {"scope_mode": "none"}
     if allowed:
         return {"scope_mode": "allowlist", "allowed_tool_ids": tuple(allowed)}
@@ -389,16 +393,18 @@ def _worker_scope(allowed: Sequence[str], tool_calls: int) -> dict[str, Any]:
 
 
 def _wave_usage(dispatch: PlanningDispatch, results: Sequence[WorkerResult]) -> WorkerAllowance:
-    """What a wave used. A worker that did not say is charged its whole share."""
+    """What a wave used of its shares. A worker that did not say used all of its own."""
     reported = {result.task_id: result for result in results}
     model_calls = tool_calls = 0
     for task in dispatch.tasks:
+        if task.max_model_calls is None:
+            continue
         result = reported.get(task.task_id)
         if result is not None and result.model_calls is not None:
             model_calls += result.model_calls
             tool_calls += result.tool_calls or 0
         else:
-            model_calls += task.max_model_calls or 0
+            model_calls += task.max_model_calls
             tool_calls += task.max_tool_calls or 0
     return WorkerAllowance(model_calls=model_calls, tool_calls=tool_calls)
 
@@ -1051,7 +1057,7 @@ class PlanningNodeFactory:
         state: Mapping[str, Any],
         ai_message: AIMessage,
         tool_calls: Sequence[dict[str, Any]],
-        available: WorkerAllowance,
+        available: WorkerAllowance | None,
     ) -> Command:
         """Validate the proposal in full, then either fan out or report back.
 
