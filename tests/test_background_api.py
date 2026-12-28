@@ -62,6 +62,7 @@ class _Jobs:
         self.listed: list[dict[str, Any]] = []
         self.commands: list[tuple[str, UUID, UUID, Any]] = []
         self.error: Exception | None = None
+        self.accepting = True
 
     async def resume(self, *, user_id: UUID, generation_id: UUID, request: Any) -> Any:
         return self._command("resume", user_id, generation_id, request)
@@ -383,6 +384,18 @@ def test_the_digest_reads_uploads_by_content():
 )
 def test_the_digest_changes_with_anything_that_changes_the_turn(changed):
     assert submission_digest(_request()) != submission_digest(_request(**changed))
+
+
+@pytest.mark.parametrize("origin", ["server", "sidecar"])
+@pytest.mark.parametrize("accepting", [True, False])
+def test_a_client_can_ask_whether_new_work_is_taken(origin, request, jobs, accepting):
+    """Asked before there is a conversation, so it cannot be part of a job list."""
+    jobs.accepting = accepting
+
+    response = request.getfixturevalue(origin).get("/messages/background/capabilities")
+
+    assert response.status_code == 200
+    assert response.json()["data"] == {"enabled": accepting}
 
 
 def test_background_chat_ships_switched_off():

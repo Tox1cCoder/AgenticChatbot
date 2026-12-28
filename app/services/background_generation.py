@@ -198,6 +198,11 @@ class BackgroundGenerationService:
         self._publisher = publisher
         self._invalidate_history = history_invalidator
 
+    @property
+    def accepting(self) -> bool:
+        """Whether a new send would be taken. Jobs already accepted go on regardless."""
+        return self._enabled
+
     async def submit(self, *, user_id: UUID, request: BackgroundSubmit) -> GenerationSnapshot:
         """Accept a send, or return the job its key already names.
 
@@ -210,7 +215,7 @@ class BackgroundGenerationService:
         existing = await self._find(user_id, request)
         if existing is not None:
             return self._replay(existing, digest)
-        if not self._enabled:
+        if not self.accepting:
             raise BackgroundUnavailableError
 
         accepted = await self._accept(user_id, request, digest)

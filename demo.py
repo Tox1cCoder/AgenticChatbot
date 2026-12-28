@@ -29,7 +29,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from app.services.event_streaming.tool_state import infer_tool_state, normalize_tool_phase
-from app.ui import conversation_fork
+from app.ui import background_jobs, conversation_fork
 from app.ui.clipboard_image_capture import capture_pasted_images
 from app.ui.hitl_decisions import (
     approval_tool_label,
@@ -3768,6 +3768,7 @@ def _last_api_error_message(default: str = "Request failed") -> str:
 def _transition_to_login() -> None:
     """Discard user-scoped UI state before returning to the login screen."""
     _clear_skill_hitl_session_state()
+    background_jobs.forget(st.session_state)
     st.session_state.auth_token = None
     st.session_state.current_user_id = None
     st.session_state.current_user_profile = None
@@ -11128,6 +11129,12 @@ def _submit_interrupt_decisions(thread_id, interrupt_id, action_requests, decisi
     conversation_id = st.session_state.get("interrupt_conversation_id")
     decisions = list(st.session_state.get(decisions_key, {}).values())
 
+    job = _background_jobs().waiting_on(str(conversation_id), interrupt_id)
+    if job is not None:
+        st.session_state.pop(_hitl_resume_lock_key(interrupt_id), None)
+        _finish_background_action(_background_jobs().resume(job, decisions))
+        return
+
     resume_payload = {
         "threadId": thread_id,
         "conversationId": conversation_id,
@@ -11412,6 +11419,288 @@ def _render_plan_progress_widget(
                     st.markdown(f"{icon} {task_desc}")
 
 
+def _background_request(
+    method: str, endpoint: str, body: dict[str, Any] | None = None
+) -> background_jobs.Reply:
+    """One request for background work, never repeated here and never cached.
+
+    Quiet on failure: a poll that misses is not news, and what a failed send means
+    is for :class:`background_jobs.BackgroundJobs` to say.
+    """
+    try:
+        response = get_http_session().request(
+            method,
+            f"{API_BASE_URL}{endpoint}",
+            json=body,
+            headers=_auth_headers(),
+            timeout=REQUEST_TIMEOUT,
+        )
+    except requests.exceptions.RequestException:
+        return background_jobs.Reply(None)
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if response.status_code == 401:
+        _transition_to_login()
+        st.rerun()
+    return background_jobs.Reply(
+        response.status_code, payload if isinstance(payload, dict) else {}
+    )
+
+
+def _background_jobs() -> background_jobs.BackgroundJobs:
+    return background_jobs.BackgroundJobs(st.session_state, _background_request)
+
+
+def _background_supported() -> bool:
+    """Whether to offer background work. A server without the route does not have it."""
+    try:
+        cached = _cached_get_request(
+            endpoint="/messages/background/capabilities",
+            auth_token=str(st.session_state.get("auth_token") or ""),
+            cache_version=0,
+        )
+    except requests.exceptions.RequestException:
+        return False
+    data = (cached.get("payload") or {}).get("data")
+    return isinstance(data, dict) and data.get("enabled") is True
+
+
+def _load_saved_message(message_id: str) -> None:
+    """Read one message again. It may be too old for the first page of history."""
+    reply = _background_request("GET", f"/messages/{message_id}")
+    if reply.ok and reply.data:
+        _merge_history_rows([reply.data])
+    else:
+        st.session_state.conversation_messages_page = 0
+
+
+def _sync_background_jobs(conversation_id: str) -> None:
+    """Bring the page in line with the conversation's background work."""
+    jobs = _background_jobs()
+    if (
+        jobs.needs_restore(conversation_id)
+        or st.session_state.get("conversation_messages_page") == 0
+    ):
+        jobs.restore(conversation_id)
+        # What those jobs wrote may be newer than a cached page of history.
+        _bump_api_cache_version()
+    changed = jobs.take_changed_replies(conversation_id)
+    if changed:
+        _bump_api_cache_version()
+        sync_conversation_title_from_server(conversation_id)
+    for message_id in changed:
+        _load_saved_message(message_id)
+
+
+def _sync_background_approval(conversation_id: str) -> None:
+    """Ask for the decision a job waits for, and stop asking once it is made."""
+    jobs = _background_jobs()
+    pending = st.session_state.get("pending_interrupt") or {}
+    asked_for = pending.get("background_generation_id")
+    if asked_for and not jobs.waiting_on(conversation_id, pending.get("interrupt_id")):
+        _clear_interrupt_decision_state()
+        st.session_state.pop("pending_interrupt", None)
+        st.session_state.pop("interrupt_conversation_id", None)
+    job = jobs.awaiting_approval(conversation_id)
+    if job is None or st.session_state.get("pending_interrupt"):
+        return
+    interrupt = _saved_interrupt(job)
+    if interrupt is None:
+        _load_saved_message(str(job["assistant_message_id"]))
+        interrupt = _saved_interrupt(job)
+    if interrupt is not None:
+        st.session_state.pending_interrupt = {
+            **interrupt,
+            "background_generation_id": job["generation_id"],
+        }
+        st.session_state.interrupt_conversation_id = conversation_id
+
+
+def _saved_interrupt(job: dict[str, Any]) -> dict[str, Any] | None:
+    """The request ``job`` waits on, from its saved message, if the page has it."""
+    wanted = (job.get("pending_action") or {}).get("interrupt_id")
+    for message in st.session_state.get("messages") or []:
+        if str(message.get("id")) == str(job.get("assistant_message_id")):
+            interrupt = recoverable_interrupt(get_message_metadata(message)) or {}
+            return interrupt if interrupt.get("interrupt_id") == wanted else None
+    return None
+
+
+def _submit_in_background(conversation_id: str, message_data: dict[str, Any]) -> None:
+    """Hand the message to the server and go back to the page."""
+    outcome = _background_jobs().submit(conversation_id, message_data)
+    if outcome.accepted:
+        st.session_state.pending_image_attachments = []
+        st.session_state.show_attachment_uploader = False
+    _finish_background_action(outcome)
+
+
+def _finish_background_action(outcome: background_jobs.Outcome) -> None:
+    """Show what a send or a command led to."""
+    if outcome.unknown:
+        _defer_toast("The server did not answer.", icon=":material/cloud_off:")
+    elif not outcome.accepted:
+        _defer_toast(outcome.message, icon=":material/cancel:")
+    _bump_api_cache_version()
+    st.session_state.conversation_messages_page = 0
+    st.rerun()
+
+
+def _render_unconfirmed_send(conversation_id: str, message: dict[str, Any]) -> None:
+    st.warning(
+        "The server did not say whether it has this message. Checking again cannot "
+        "send it twice.",
+        icon=":material/cloud_off:",
+    )
+    st.markdown(f"> {normalize_display_markdown_text(str(message.get('content') or ''))}")
+    again, edit = st.columns(2)
+    if again.button("Check again", key="background_confirm", type="primary"):
+        _finish_background_action(_background_jobs().confirm(conversation_id))
+    if edit.button(
+        "Edit the message",
+        key="background_give_up",
+        help="If the server did get it, its answer will still appear here.",
+    ):
+        _background_jobs().give_up(conversation_id)
+        st.rerun()
+
+
+def _render_background_job(job: dict[str, Any]) -> None:
+    """One job: what it is doing, and what can be done about it."""
+    jobs = _background_jobs()
+    said = background_jobs.describe(job)
+    controls = generation_controls(job)
+    generation_id = job["generation_id"]
+    with st.container(border=True):
+        st.markdown(f"{said.icon} **{said.label}**")
+        st.caption(said.detail)
+        if job["phase"] == "waiting_for_device" and st.button(
+            "Resume", key=f"background_resume_{generation_id}", type="primary"
+        ):
+            _finish_background_action(jobs.resume(job))
+        if controls["continue"] == "enabled" and st.button(
+            "Continue", key=f"background_continue_{generation_id}", type="primary"
+        ):
+            _finish_background_action(jobs.continue_(job))
+        if controls["stop"] != "hidden" and st.button(
+            "Stop",
+            key=f"background_stop_{generation_id}",
+            icon=":material/stop_circle:",
+            disabled=controls["stop"] == "disabled",
+        ):
+            _finish_background_action(jobs.stop(job))
+
+
+def _render_background_jobs(conversation_id: str) -> bool:
+    """Show the conversation's background work. True while nothing new can be sent."""
+    jobs = _background_jobs()
+    for job in jobs.shown(conversation_id):
+        if not background_jobs.is_running(job):
+            _render_background_job(job)
+
+    if jobs.running(conversation_id):
+
+        # Declared here so that importing this module needs no ``st.fragment``.
+        @st.fragment(run_every=background_jobs.FIRST_POLL_SECONDS)
+        def _follow_running_jobs() -> None:
+            if jobs.poll(conversation_id):
+                # The answer, the approval or the controls belong to the whole page.
+                st.rerun()
+            for job in jobs.running(conversation_id):
+                _render_background_job(job)
+
+        _follow_running_jobs()
+
+    message = jobs.unconfirmed(conversation_id)
+    if message is not None:
+        _render_unconfirmed_send(conversation_id, message)
+    return message is not None or bool(jobs.running(conversation_id))
+
+
+def _merge_history_rows(items: list[dict[str, Any]]) -> None:
+    """Put saved messages into the page by id, replacing what was there."""
+    attachments_state = st.session_state.setdefault("message_image_thumbnails", {})
+    chunks_state = st.session_state.setdefault("message_chunks", {})
+    existing_messages = {msg["id"]: msg for msg in st.session_state.messages}
+
+    for item in items:
+        msg_id = item.get("id")
+        if msg_id:
+            metadata = get_message_metadata(item)
+            attachments = metadata.get("attachments") or []
+            normalized_attachments: list[dict[str, str]] = []
+
+            for att in attachments:
+                if not isinstance(att, dict):
+                    continue
+                data_b64 = att.get("data")
+                data_b64 = data_b64.strip() if isinstance(data_b64, str) else None
+
+                url_value = att.get("url")
+                url_value = url_value.strip() if isinstance(url_value, str) else None
+
+                if not data_b64 and not url_value:
+                    continue
+
+                normalized_attachments.append(
+                    {
+                        "token": att.get("token", str(uuid.uuid4())),
+                        "name": att.get("name")
+                        or f"Attachment {len(normalized_attachments) + 1}",
+                        "mime": att.get("mime", "image/png"),
+                        "data": data_b64,
+                        "url": url_value,
+                    }
+                )
+
+            key = str(msg_id)
+            if normalized_attachments:
+                attachments_state[key] = normalized_attachments
+            else:
+                attachments_state.pop(key, None)
+
+            # Store chunk data for citation modals
+            documents_cited = metadata.get("documents_cited", [])
+            if documents_cited:
+                chunks_map = {}
+                for doc in documents_cited:
+                    doc_num = doc.get("document_number")
+                    if doc_num is not None:
+                        chunks_map[doc_num] = {}
+                        for chunk in doc.get("chunks", []):
+                            chunk_idx = chunk.get("chunk_index")
+                            if chunk_idx is not None:
+                                chunks_map[doc_num][chunk_idx] = {
+                                    "content": chunk.get("content", ""),
+                                    "score": chunk.get("score", 0.0),
+                                    "page_number": chunk.get("page_number"),
+                                    "character_count": chunk.get("character_count", 0),
+                                }
+                chunks_state[key] = {
+                    "documents_cited": documents_cited,
+                    "chunks_map": chunks_map,
+                }
+            else:
+                chunks_state.pop(key, None)
+
+            existing_messages[msg_id] = item
+
+    def sort_key(message: dict[str, Any]):
+        timestamp = message.get("createdAt")
+        if not timestamp:
+            return datetime.min
+        try:
+            return parser.isoparse(timestamp)
+        except Exception:
+            return datetime.min
+
+    sorted_messages = sorted(existing_messages.values(), key=sort_key)
+
+    st.session_state.messages = sorted_messages
+
+
 def render_chat_view():
     """Main chat interface"""
     conversation_id = st.session_state.get("current_conversation_id")
@@ -11436,84 +11725,7 @@ def render_chat_view():
             items = data.get("items", [])
             meta = data.get("meta", {})
 
-            attachments_state = st.session_state.setdefault("message_image_thumbnails", {})
-            chunks_state = st.session_state.setdefault("message_chunks", {})
-            existing_messages = {msg["id"]: msg for msg in st.session_state.messages}
-
-            for item in items:
-                msg_id = item.get("id")
-                if msg_id:
-                    metadata = get_message_metadata(item)
-                    attachments = metadata.get("attachments") or []
-                    normalized_attachments: list[dict[str, str]] = []
-
-                    for att in attachments:
-                        if not isinstance(att, dict):
-                            continue
-                        data_b64 = att.get("data")
-                        data_b64 = data_b64.strip() if isinstance(data_b64, str) else None
-
-                        url_value = att.get("url")
-                        url_value = url_value.strip() if isinstance(url_value, str) else None
-
-                        if not data_b64 and not url_value:
-                            continue
-
-                        normalized_attachments.append(
-                            {
-                                "token": att.get("token", str(uuid.uuid4())),
-                                "name": att.get("name")
-                                or f"Attachment {len(normalized_attachments) + 1}",
-                                "mime": att.get("mime", "image/png"),
-                                "data": data_b64,
-                                "url": url_value,
-                            }
-                        )
-
-                    key = str(msg_id)
-                    if normalized_attachments:
-                        attachments_state[key] = normalized_attachments
-                    else:
-                        attachments_state.pop(key, None)
-
-                    # Store chunk data for citation modals
-                    documents_cited = metadata.get("documents_cited", [])
-                    if documents_cited:
-                        chunks_map = {}
-                        for doc in documents_cited:
-                            doc_num = doc.get("document_number")
-                            if doc_num is not None:
-                                chunks_map[doc_num] = {}
-                                for chunk in doc.get("chunks", []):
-                                    chunk_idx = chunk.get("chunk_index")
-                                    if chunk_idx is not None:
-                                        chunks_map[doc_num][chunk_idx] = {
-                                            "content": chunk.get("content", ""),
-                                            "score": chunk.get("score", 0.0),
-                                            "page_number": chunk.get("page_number"),
-                                            "character_count": chunk.get("character_count", 0),
-                                        }
-                        chunks_state[key] = {
-                            "documents_cited": documents_cited,
-                            "chunks_map": chunks_map,
-                        }
-                    else:
-                        chunks_state.pop(key, None)
-
-                    existing_messages[msg_id] = item
-
-            def sort_key(message: dict[str, Any]):
-                timestamp = message.get("createdAt")
-                if not timestamp:
-                    return datetime.min
-                try:
-                    return parser.isoparse(timestamp)
-                except Exception:
-                    return datetime.min
-
-            sorted_messages = sorted(existing_messages.values(), key=sort_key)
-
-            st.session_state.messages = sorted_messages
+            _merge_history_rows(items)
             st.session_state.conversation_messages_meta = meta
 
             current_page = meta.get("currentPage", meta.get("current_page", page))
@@ -11527,8 +11739,10 @@ def render_chat_view():
             st.session_state.has_more_messages = False
 
     if conversation_id and conversation_id != "pending_new":
+        _sync_background_jobs(str(conversation_id))
         if st.session_state.conversation_messages_page == 0:
             load_messages_page(1, show_spinner=True)
+        _sync_background_approval(str(conversation_id))
 
         # Reload recovery: if no pending_interrupt is in session (e.g. after page
         # refresh) but the latest assistant message shows a paused workflow, restore
@@ -11649,13 +11863,15 @@ def render_chat_view():
 
     st.divider()
 
+    sending_blocked = _render_background_jobs(str(conversation_id))
+
     # Show interrupt approval UI if there's a pending interrupt
     if st.session_state.get("pending_interrupt"):
         render_interrupt_approval_ui()
         return  # Don't show input area while interrupt is pending
 
     # Input area
-    if conversation_id:
+    if conversation_id and not sending_blocked:
         # Show pending attachments
         _render_pending_image_attachments()
 
@@ -11711,6 +11927,22 @@ def render_chat_view():
                 "Automatic for requests that need tools or another specialist."
             ),
         )
+
+        background_supported = _background_supported()
+        if background_supported:
+            st.toggle(
+                "Run in background",
+                key="run_in_background",
+                help=(
+                    "The work goes on if you close this page, and the answer is saved "
+                    "here. Tools on your computer need the local sidecar to stay "
+                    "connected. The answer appears when it is done, not word by word."
+                ),
+            )
+
+        draft = _background_jobs().take_draft(str(conversation_id))
+        if draft:
+            st.session_state[f"msg_input_{conversation_id}"] = draft
 
         with st.form("message_form", clear_on_submit=True):
             col1, col2, col3 = st.columns([6, 1, 1])
@@ -11820,6 +12052,12 @@ def render_chat_view():
 
                 if pending_attachments:
                     message_data["attachments"] = pending_attachments
+
+                if background_supported and st.session_state.get("run_in_background"):
+                    _submit_in_background(
+                        str(st.session_state.current_conversation_id), message_data
+                    )
+                    return
 
                 # Placeholder for the "Stop generating" button lives OUTSIDE
                 # the form but directly below it, so it appears next to Send /

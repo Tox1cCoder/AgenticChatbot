@@ -13,6 +13,7 @@ from app.core.exceptions import CustomHTTPException
 from app.interfaces.message_service_interface import IMessageService
 from app.schemas.generation import GenerationSnapshot
 from app.schemas.message import (
+    BackgroundCapabilities,
     BackgroundContinueRequest,
     BackgroundJobPage,
     BackgroundJobResponse,
@@ -313,6 +314,21 @@ async def submit_background_message(
     snapshot = await background_service.submit(user_id=user_id, request=submission)
     return ApiResponse(
         success=True, message="Accepted for background work", data=_background_job(snapshot)
+    )
+
+
+@router.get("/background/capabilities", response_model=ApiResponse[BackgroundCapabilities])
+@AppAutoInjector.auto_inject()
+def get_background_capabilities(
+    background_service: BackgroundGenerationService,
+    user_id: UUID,
+) -> ApiResponse:
+    """Whether new background work is taken, so that a client offers only what works."""
+    del user_id
+    return ApiResponse(
+        success=True,
+        message="Background capabilities",
+        data=BackgroundCapabilities(enabled=background_service.accepting),
     )
 
 

@@ -445,6 +445,12 @@ class BackgroundJobResponse(GenerationSnapshotResponse):
     status_url: str
 
 
+class BackgroundCapabilities(BaseModel):
+    """Whether a client should offer to run a message in the background."""
+
+    enabled: bool
+
+
 class BackgroundJobPage(BaseModel):
     """Recent background jobs, newest first."""
 
