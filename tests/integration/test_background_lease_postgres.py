@@ -252,7 +252,50 @@ async def test_a_worker_that_hands_a_job_back_spends_no_recovery(chat):
     assert work.next_dispatch_at <= chat.database_now()
     assert await _worker(chat).aclaim(generation_id) is not None
     assert chat.work(generation_id).recovery_count == 0
-    assert chat.work(generation_id).deadline_at == work.deadline_at
+
+
+def _minutes_left(chat: DurableChat, generation_id) -> float:
+    left = chat.work(generation_id).deadline_at - chat.database_now()
+    return left.total_seconds() / 60
+
+
+async def test_the_time_limit_does_not_run_while_nobody_has_the_job(chat):
+    """The workers were gone for ten minutes. The job had five left when they went."""
+    generation_id = await _accepted(chat)
+    await chat.repository.aclaim(generation_id)
+    now = chat.database_now()
+    lost_at = now - timedelta(minutes=10)
+    chat.set(
+        GenerationWork,
+        generation_id,
+        lease_expires_at=lost_at,
+        next_dispatch_at=lost_at,
+        deadline_at=lost_at + timedelta(minutes=5),
+    )
+
+    assert await _worker(chat).aclaim(generation_id) is not None
+
+    assert _minutes_left(chat, generation_id) == pytest.approx(5, abs=0.1)
+
+
+async def test_a_job_handed_back_keeps_the_time_it_had_left(chat):
+    generation_id = await _accepted(chat)
+    lease = await chat.repository.aclaim(generation_id)
+    assert _minutes_left(chat, generation_id) == pytest.approx(30, abs=0.1)
+    in_ten = chat.database_now() + timedelta(minutes=10)
+    chat.set(GenerationWork, generation_id, deadline_at=in_ten)
+
+    await chat.repository.arelinquish(lease)
+
+    # No clock is left to run out while it waits for a worker.
+    assert chat.work(generation_id).deadline_at is None
+    second = await _worker(chat).aclaim(generation_id)
+    assert _minutes_left(chat, generation_id) == pytest.approx(10, abs=0.1)
+
+    chat.set(GenerationWork, generation_id, deadline_at=chat.database_now())
+    await chat.repository.arelinquish(second)
+    assert await _worker(chat).aclaim(generation_id) is None
+    assert chat.generation(generation_id).terminal_reason == "deadline_exceeded"
 
 
 async def test_a_dead_worker_leaves_a_requested_stop_to_the_next_claim(chat):

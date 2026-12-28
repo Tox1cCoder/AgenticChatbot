@@ -223,7 +223,14 @@ def _refusals(results) -> list[Exception]:
 
 async def test_an_accepted_decision_is_stored_with_the_intent_to_act_on_it(chat):
     generation_id, _, _ = await _waiting_for_approval(chat)
-    chat.set(GenerationWork, generation_id, recovery_count=2, deadline_at=chat.database_now())
+    used = {**chat.work(generation_id).usage_counters, "active_seconds": 900}
+    chat.set(
+        GenerationWork,
+        generation_id,
+        recovery_count=2,
+        deadline_at=chat.database_now(),
+        usage_counters=used,
+    )
     before = chat.generation(generation_id)
 
     snapshot = await resume(chat, generation_id, "edit", args={"text": SECRET})
@@ -238,6 +245,7 @@ async def test_an_accepted_decision_is_stored_with_the_intent_to_act_on_it(chat)
     assert work.next_dispatch_at <= chat.database_now()
     # A new operation has its own time and its own recoveries.
     assert (work.lease_token, work.deadline_at, work.recovery_count) == (None, None, 0)
+    assert work.usage_counters["active_seconds"] == 0
     assert work.pending_decision and SECRET not in work.pending_decision
     assert asked(chat, generation_id).status is HITLInterruptStatus.RESOLVING
     assert asked(chat, generation_id).resolved_by_user_id == chat.owner_id

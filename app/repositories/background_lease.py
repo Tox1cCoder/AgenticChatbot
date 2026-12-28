@@ -149,6 +149,7 @@ class BackgroundLeases:
             held = lock_job(session, generation_id)
             if held is None or not _is_claimable(held):
                 return None
+            _restart_clock(held)
             ending = _reason_to_end(held)
             if ending is not None:
                 self._settle(session, held, ending)
@@ -158,8 +159,6 @@ class BackgroundLeases:
             takeover = job.lease_token is not None
             if takeover:
                 job.recovery_count += 1
-            if job.deadline_at is None:
-                job.deadline_at = held.now + timedelta(seconds=MAX_ACTIVE_SECONDS)
             if generation.status not in WORKING_STATUSES:
                 generation.status = GenerationStatus.RUNNING
                 generation.version += 1
@@ -305,6 +304,7 @@ class BackgroundLeases:
             held = lock_job(session, lease.generation_id)
             if held is None or not held.owned_by(lease):
                 return False
+            _stop_clock(held)
             release(held.work, due=held.now)
             session.commit()
             return True
@@ -377,6 +377,25 @@ class BackgroundLeases:
 
 def _age(now: datetime, since: datetime | None) -> float:
     return max(0.0, (now - since).total_seconds()) if since is not None else 0.0
+
+
+def _restart_clock(held: LockedJob) -> None:
+    """Move the deadline by the time nobody had the job: only a worker uses it up."""
+    work = held.work
+    if work.deadline_at is None:
+        used = TurnUsage.model_validate(work.usage_counters).active_seconds
+        work.deadline_at = held.now + timedelta(seconds=MAX_ACTIVE_SECONDS - used)
+    elif work.lease_expires_at is not None:
+        work.deadline_at += held.now - work.lease_expires_at
+
+
+def _stop_clock(held: LockedJob) -> None:
+    left = (held.work.deadline_at - held.now).total_seconds()
+    held.work.usage_counters = {
+        **held.work.usage_counters,
+        "active_seconds": max(0.0, MAX_ACTIVE_SECONDS - left),
+    }
+    held.work.deadline_at = None
 
 
 def _is_claimable(held: LockedJob) -> bool:

@@ -383,6 +383,7 @@ class BackgroundCommands:
         work.operation = operation.value
         work.recovery_count = 0
         work.deadline_at = None
+        work.usage_counters = {**work.usage_counters, "active_seconds": 0}
         release(work, due=held.now)
         close_reply(session, self._messages, generation)
 

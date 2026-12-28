@@ -189,6 +189,8 @@ class TurnUsage(BaseModel):
     #: Fixed when the turn is accepted. Continue does not raise them.
     max_model_calls: int = Field(ge=1)
     max_tool_calls: int = Field(ge=0)
+    #: What this operation has used of its time, once its worker handed it back.
+    active_seconds: float = Field(default=0, ge=0)
 
     @property
     def model_calls_left(self) -> int:

@@ -41,7 +41,7 @@ These limits are constants in the code:
 | Lease, renewed every 10 seconds | 45 seconds |
 | Recovery scan | every 15 seconds |
 | Automatic takeovers per operation | 3 |
-| Active time per operation | 30 minutes |
+| Active time per operation, not counting time without a worker | 30 minutes |
 | Wait for a device before pausing | 15 seconds |
 
 An operation is one start, resume or continue. Time spent waiting for a person
