@@ -23,7 +23,7 @@ from app.ai import research_budget
 from app.ai.client_runtime_tools import get_active_client_runtime_session
 from app.ai.durable_execution import CheckpointMissing, TurnState
 from app.ai.schemas import GraphStateView
-from app.ai.workflow.background_tools import DeviceWait
+from app.ai.workflow.background_tools import DeviceWait, device_deadline, returning_device
 from app.core.background_context import acting_under, after_settlement
 from app.core.config import settings
 from app.core.exceptions import CustomHTTPException
@@ -179,7 +179,7 @@ class BackgroundTurnExecutor:
     async def _request(self, job: BackgroundJob, question: Any) -> WorkflowExecutionRequest:
         """The turn's input, rebuilt from what was accepted and what is allowed now."""
         options = job.options
-        if self._device_is_away(job):
+        if await self._device_is_away(job):
             # Built without it, the turn would never learn that it had a device.
             raise _DeviceAway
         message = MessageCreate(
@@ -203,16 +203,16 @@ class BackgroundTurnExecutor:
         return request.model_copy(update={"thread_id": job.checkpoint_thread_id})
 
     @staticmethod
-    def _device_is_away(job: BackgroundJob) -> bool:
+    async def _device_is_away(job: BackgroundJob) -> bool:
         device_id = job.options.get("device_id")
-        return bool(
-            device_id
-            and settings.enable_client_runtime_bridge
-            and get_active_client_runtime_session(
-                user_id=str(job.user_id), device_id=str(device_id)
-            )
-            is None
+        if not device_id or not settings.enable_client_runtime_bridge:
+            return False
+        look = partial(
+            get_active_client_runtime_session,
+            user_id=str(job.user_id),
+            device_id=str(device_id),
         )
+        return await returning_device(look, device_deadline()) is None
 
     async def _attachments(self, job: BackgroundJob) -> list[dict[str, str]]:
         """The accepted uploads with their bytes, as an interactive send has them.

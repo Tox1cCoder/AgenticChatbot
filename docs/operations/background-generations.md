@@ -75,8 +75,10 @@ give it time to leave: 60 seconds in Compose.
 A job uses tools on the user's computer only when it was submitted with a
 `deviceId`, normally through the sidecar.
 
-- If the device is away when a tool is needed, the job waits 15 seconds and then
-  pauses as `waiting_for_device`. It keeps no worker and does not expire.
+- If the device is away when the job starts or when one of its tools is needed, the
+  job waits 15 seconds and then pauses as `waiting_for_device`. It keeps no worker
+  and does not expire. A job that has not started needs the device even if it would
+  not use it: which tools it has is only known while it is connected.
 - If the device drops after it was sent a write, the outcome is unknown. The job
   ends in `needs_review`.
 - Update the sidecars before you turn background work on. An older one does not say

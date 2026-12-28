@@ -633,6 +633,28 @@ async def test_a_turn_whose_device_is_away_does_not_start_without_it(chat, devic
     assert waiting["device_id"] == str(device.id)
 
 
+async def test_a_device_that_is_only_just_reconnecting_does_not_pause_the_start(
+    chat, device, monkeypatch
+):
+    """Its tools are known only once it has reported them."""
+    monkeypatch.setattr(background_tools, "_DEVICE_GRACE_SECONDS", 20)
+    generation_id, script = await _device_turn(chat, device)
+    entries, device.catalog = device.catalog["tools"], None
+    await device.disconnect()
+
+    async def come_back():
+        await asyncio.sleep(1)
+        await device.connect()
+        await asyncio.sleep(0.3)
+        await device.report(*entries)
+
+    returning = asyncio.create_task(come_back())
+    assert await _run(chat, generation_id, script) == "finished"
+    await returning
+    assert _pause_reason(chat, generation_id) is None
+    assert len(device.received) == 1
+
+
 async def test_a_device_that_left_before_the_call_pauses_the_turn(chat, device):
     """It is asked for again when it is back, and then the call is made."""
     generation_id, script = await _device_turn(chat, device)

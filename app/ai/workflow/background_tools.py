@@ -65,6 +65,25 @@ _DEVICE_GRACE_SECONDS = 15.0
 _DEVICE_POLL_SECONDS = 0.5
 
 
+def device_deadline() -> float:
+    """Until when to wait for a device that is away, on the loop's clock."""
+    return asyncio.get_running_loop().time() + _DEVICE_GRACE_SECONDS
+
+
+async def returning_device(look: Callable[[], Any], deadline: float) -> Any:
+    """The device's connection, or ``None`` when it is still away at ``deadline``.
+
+    A sidecar connects first and reports its tools a moment later, so that report is
+    waited for as well. One that never comes is no reason to pause: the device is
+    there, and its calls fail with what is known.
+    """
+    while (session := look()) is None or not session.tool_catalog_version:
+        if asyncio.get_running_loop().time() >= deadline:
+            return session
+        await asyncio.sleep(_DEVICE_POLL_SECONDS)
+    return session
+
+
 class _LoadedToolsState(AgentState):
     loaded_tools: NotRequired[dict[str, Any] | None]
 
@@ -189,21 +208,9 @@ class BackgroundToolGate:
         )
 
     async def _wait_for_device(self, call: dict[str, Any]) -> None:
-        """Return once the device is connected, pausing the turn if it stays away.
-
-        A sidecar connects first and reports its tools a moment later, so that
-        report is waited for as well. One that never comes is no reason to pause:
-        the device is there, and the call fails with what is known.
-        """
-        deadline = asyncio.get_running_loop().time() + _DEVICE_GRACE_SECONDS
-        while (session := self._scope.device_session()) is None or (
-            not session.tool_catalog_version
-        ):
-            if asyncio.get_running_loop().time() < deadline:
-                await asyncio.sleep(_DEVICE_POLL_SECONDS)
-                continue
-            if session is not None:
-                return
+        """Return once the device is connected, pausing the turn if it stays away."""
+        deadline = device_deadline()
+        while await returning_device(self._scope.device_session, deadline) is None:
             # In a loop, because an answered interrupt returns the same answer
             # each time this call is replayed, whether or not a device is there.
             interrupt(device_pause(self._scope.device_id, call))
