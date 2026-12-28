@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -315,7 +315,11 @@ class BackgroundCommands:
             generation = held.generation
             if finished_is_answer and generation.status in TERMINAL_STATUSES:
                 return CommandOutcome(read_snapshot(session, generation))
-            if generation.version != command.expected_version:
+            current = generation.version == command.expected_version
+            if not current and not (
+                action is GenerationCommandAction.STOP
+                and not _answered_since(session, command)
+            ):
                 raise StaleCommand(
                     "this command was issued against another state",
                     detail={
@@ -386,6 +390,27 @@ class BackgroundCommands:
         work.usage_counters = {**work.usage_counters, "active_seconds": 0}
         release(work, due=held.now)
         close_reply(session, self._messages, generation)
+
+
+def _answered_since(session: Session, command: ControlCommand) -> bool:
+    """Whether a person moved the job on after the state ``command`` was issued for.
+
+    What a worker did since is no reason to refuse a Stop: a job that was just
+    claimed is still the one its sender wants to end.
+    """
+    return bool(
+        session.scalar(
+            select(
+                exists().where(
+                    GenerationCommand.generation_id == command.generation_id,
+                    GenerationCommand.action.in_(
+                        [GenerationCommandAction.RESUME, GenerationCommandAction.CONTINUE]
+                    ),
+                    GenerationCommand.fence >= command.expected_version,
+                )
+            )
+        )
+    )
 
 
 def _parked(held: LockedJob, asked: HITLInterrupt | None) -> ParkedJob:

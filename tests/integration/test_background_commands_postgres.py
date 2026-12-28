@@ -946,11 +946,29 @@ async def test_stopping_a_finished_job_reports_where_it_landed(chat):
     assert _commands(chat, generation_id) == []
 
 
-async def test_a_stop_for_an_older_state_is_refused(chat):
+async def test_a_stop_reaches_a_job_that_a_worker_moved_on(chat):
+    """The page still showed it as queued when the person pressed Stop."""
+    generation_id = await _accepted(chat)
+    seen = chat.generation(generation_id).version
+    await chat.repository.aclaim(generation_id)
+    assert chat.generation(generation_id).version > seen
+
+    snapshot = await stop(chat, generation_id, version=seen)
+    again = await stop(chat, generation_id, version=seen)
+
+    assert snapshot.status is again.status is GenerationStatus.STOP_REQUESTED
+
+
+async def test_a_stop_from_before_an_answer_does_not_undo_it(chat):
+    """Another tab approved since. Its person has not asked for that to be stopped."""
     generation_id, _, _ = await _waiting_for_approval(chat)
+    seen = chat.generation(generation_id).version
+    await resume(chat, generation_id)
+
     with pytest.raises(StaleCommand):
-        await stop(chat, generation_id, version=1)
-    assert chat.generation(generation_id).status is GenerationStatus.CONTINUABLE
+        await stop(chat, generation_id, version=seen)
+
+    assert chat.generation(generation_id).status is GenerationStatus.RUNNING
 
 
 async def test_a_job_under_review_takes_no_further_command(chat):
