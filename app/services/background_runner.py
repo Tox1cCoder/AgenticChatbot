@@ -18,6 +18,9 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
+import psycopg
+from sqlalchemy import exc as sqlalchemy_errors
+
 from app.observability.background import count_refused_write
 from app.repositories.background_lease import LEASE_SECONDS, LeaseLost
 from app.schemas.generation import BackgroundJob, BackgroundLease
@@ -26,6 +29,17 @@ from app.utils.cancellation import await_to_completion
 logger = logging.getLogger(__name__)
 
 __all__ = ["BackgroundRunner", "RunnerTiming", "TurnFailed"]
+
+
+#: What an outage of PostgreSQL looks like from here. A statement it refused is not one:
+#: that would be refused again.
+_DATABASE_LOST = (
+    psycopg.OperationalError,
+    psycopg.InterfaceError,
+    sqlalchemy_errors.OperationalError,
+    sqlalchemy_errors.InterfaceError,
+    sqlalchemy_errors.TimeoutError,
+)
 
 
 class TurnFailed(Exception):
@@ -107,6 +121,12 @@ class BackgroundRunner:
             # A write refused for its lease ends like a cancellation: by a Stop,
             # the deadline, or another worker.
             cancelled = refused = any(isinstance(cause, LeaseLost) for cause in causes)
+            if not cancelled and any(map(_is_lost_database, causes)):
+                # As if this worker had died: the lease runs out, and a takeover
+                # goes on from the last checkpoint. Takeovers are counted, so an
+                # outage that does not end still ends the job.
+                logger.warning("Background generation %s lost the database", lease.generation_id)
+                return "database_lost"
             if not cancelled:
                 failure = next(
                     (cause.reason for cause in causes if isinstance(cause, TurnFailed)),
@@ -193,6 +213,16 @@ class BackgroundRunner:
             valid_until = started + timing.lease_seconds
             renew_at = started + timing.renew_seconds
         work.cancel()
+
+
+def _is_lost_database(error: BaseException | None) -> bool:
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, _DATABASE_LOST):
+            return True
+        seen.add(id(error))
+        error = error.__cause__
+    return False
 
 
 def _leaves(error: BaseException) -> list[BaseException]:

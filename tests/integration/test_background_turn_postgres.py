@@ -12,8 +12,11 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import psycopg
 import pytest
+from psycopg_pool import PoolTimeout
 from sqlalchemy import select, text
+from sqlalchemy.exc import OperationalError, ProgrammingError
 
 from app.models.chat_image import ChatImage
 from app.models.conversation import Conversation
@@ -31,10 +34,17 @@ from app.models.task_plan import TaskPlan
 from app.models.tool_execution_receipt import ReceiptStatus, ToolExecutionReceipt
 from app.models.web_image_reference import WebImageReference
 from app.repositories.background_lease import LeaseLost
+from app.repositories.tool_execution_receipt import ToolExecutionReceiptRepository
 from app.services.background_answer import AcceptedAnswer
 from tests.background_command_support import stop
 from tests.background_turn_support import Crash, Script, worker
 from tests.durable_chat_support import PNG_BASE64, DurableChat, durable_chat, open_engines
+
+LOST_CONNECTIONS = [
+    lambda: OperationalError("SELECT 1", {}, psycopg.OperationalError("server closed")),
+    lambda: psycopg.errors.AdminShutdown("terminating connection"),
+    lambda: PoolTimeout("no connection after 30 s"),
+]
 
 pytestmark = pytest.mark.selector_event_loop
 
@@ -477,6 +487,66 @@ async def test_an_error_in_the_graph_fails_the_turn_without_a_retry(chat):
     generation = chat.generation(generation_id)
     assert generation.terminal_reason == "execution_failed"
     assert sorted(script.worked) == ["w1", "w2"]
+
+
+@pytest.mark.parametrize("lost_connection", LOST_CONNECTIONS)
+async def test_a_turn_that_loses_the_database_is_taken_up_again(chat, lost_connection):
+    """An outage of a few seconds is a lost worker, and not the end of the turn."""
+    generation_id = await _accepted(chat)
+    failures = [lost_connection()]
+
+    def lose_it_once(step):
+        if step == "finalize" and failures:
+            raise RuntimeError("wrapped on the way") from failures.pop()
+
+    script = Script(before=lose_it_once)
+    async with worker(chat, script) as process:
+        assert await process.run(generation_id) == "database_lost"
+    assert chat.generation(generation_id).status is GenerationStatus.RUNNING
+    assert _replies(chat) == []
+
+    _abandon(chat, generation_id)
+    async with worker(chat, script) as process:
+        assert await process.run(generation_id) == "finished"
+    assert chat.work(generation_id).recovery_count == 1
+    assert sorted(script.worked) == ["w1", "w2"]
+    _assert_one_of_each(chat, generation_id)
+
+
+async def test_a_statement_the_database_refuses_still_fails_the_turn(chat):
+    """The same statement would be refused again after every takeover."""
+    generation_id = await _accepted(chat)
+
+    def refused(step):
+        if step == "finalize":
+            raise ProgrammingError("SELECT", {}, psycopg.errors.UndefinedColumn("no such column"))
+
+    async with worker(chat, Script(before=refused)) as process:
+        assert await process.run(generation_id) == "failed"
+
+
+async def test_receipts_that_cannot_be_read_do_not_end_the_turn(chat, monkeypatch):
+    """Not knowing is a reason to look again, and not to tell the user to check."""
+    generation_id = await _accepted(chat)
+    script = Script(before=_once("model"))
+    async with worker(chat, script) as process:
+        with pytest.raises(BaseException) as died:
+            await process.run(generation_id)
+    assert died.group_contains(Crash)
+    _abandon(chat, generation_id)
+
+    async def unreachable(self, **_):
+        raise LOST_CONNECTIONS[0]()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ToolExecutionReceiptRepository, "aunresolved_in_turn", unreachable)
+        async with worker(chat, script) as process:
+            assert await process.run(generation_id) == "database_lost"
+    _abandon(chat, generation_id)
+
+    async with worker(chat, script) as process:
+        assert await process.run(generation_id) == "finished"
+    assert _only_reply(chat, generation_id).content == script.answer
 
 
 # --- Stop against completion -------------------------------------------------------------

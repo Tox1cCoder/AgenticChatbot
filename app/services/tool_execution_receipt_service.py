@@ -46,6 +46,7 @@ from uuid import UUID
 from langgraph.errors import GraphBubbleUp
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.core.background_context import current_lease
 from app.models.tool_execution_receipt import ReceiptStatus
 from app.schemas.generation import BackgroundLease
 
@@ -346,6 +347,7 @@ class ToolExecutionReceiptService:
         Fails closed: when the store cannot answer, the effect is treated as
         undecided, because the cost of a wrong "decided" is a repeated
         side effect and the cost of a wrong "undecided" is a stopped turn.
+        A background turn raises instead: it can ask again after a takeover.
         """
         try:
             return bool(
@@ -358,6 +360,8 @@ class ToolExecutionReceiptService:
                 )
             )
         except Exception as exc:  # noqa: BLE001 - fail closed, see docstring
+            if current_lease() is not None:
+                raise
             logger.warning(
                 "Could not read receipts for task %s; treating its effects as undecided: %s",
                 task_id,
@@ -372,7 +376,7 @@ class ToolExecutionReceiptService:
 
         A write this process is still making is not one: a turn runs in one
         process at a time, so a reservation without a call here is a lost one.
-        Fails closed, for the reason :meth:`task_has_unresolved_mutation` does.
+        Fails as :meth:`task_has_unresolved_mutation` does.
         """
         suspects: set[str] = set()
         # Twice: a write may finish between the read and the look at what is
@@ -387,6 +391,8 @@ class ToolExecutionReceiptService:
                     turn_id=turn_id,
                 )
             except Exception as exc:  # noqa: BLE001 - fail closed, see docstring
+                if current_lease() is not None:
+                    raise
                 logger.warning(
                     "Could not read the receipts of a turn; treating its effects as undecided: %s",
                     type(exc).__name__,

@@ -103,6 +103,32 @@ async def _claimed(chat: DurableChat):
     return lease, chat.generation(lease.generation_id).checkpoint_thread_id
 
 
+async def test_a_connection_that_died_while_idle_does_not_cost_a_turn(chat):
+    manager = CheckpointManager(
+        os.environ["TEST_DATABASE_URL"] + "?application_name=idle-saver",
+        SimpleNamespace(
+            checkpoint_schema="public", checkpoint_pool_min_size=2, checkpoint_pool_max_size=2
+        ),
+    )
+    await manager.setup()
+    try:
+        with chat.engines.sync.begin() as session:
+            ended = session.execute(
+                text(
+                    "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
+                    "WHERE application_name = 'idle-saver'"
+                )
+            ).scalar_one()
+        assert ended == 2
+        thread_id = f"after-an-outage-{uuid4()}"
+
+        await _save(manager.get_checkpointer(), thread_id)
+
+        assert _stored(chat, thread_id)["checkpoints"] == 1
+    finally:
+        await manager.cleanup()
+
+
 # --- the pinned saver, inside a transaction it did not open ----------------------
 
 

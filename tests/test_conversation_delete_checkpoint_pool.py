@@ -23,6 +23,7 @@ from app.core.container import get_container
 
 class _PoolSpy:
     opened: list[_PoolSpy] = []
+    check_connection = None
 
     def __init__(self, *_args, **_kwargs) -> None:
         pass

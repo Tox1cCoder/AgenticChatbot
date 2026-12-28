@@ -122,6 +122,8 @@ async def test_failed_checkpoint_setup_closes_the_pool_it_opened(monkeypatch):
     pools: list[object] = []
 
     class FakePool:
+        check_connection = None
+
         def __init__(self, *args, **kwargs):
             self.closed = False
             pools.append(self)

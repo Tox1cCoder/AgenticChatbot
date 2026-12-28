@@ -108,6 +108,9 @@ class CheckpointManager:
                 min_size=min_size,
                 max_size=max_size,
                 open=False,
+                # A connection that PostgreSQL closed while it was idle is replaced
+                # here, instead of failing the turn that is given it.
+                check=AsyncConnectionPool.check_connection,
             )
             await self._pool.open()
 
