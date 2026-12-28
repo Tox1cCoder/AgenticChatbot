@@ -16,9 +16,11 @@ import psutil
 import pytest
 from mcp.shared.exceptions import McpError
 
+from app.schemas.runtime_protocol import ToolDispatchRequest
 from client_backend.schemas.mcp_config import MCPProfileScope
 from client_backend.services.local_mcp_manager import LocalMCPManager
 from client_backend.services.mcp_config_store import MCPConfigStore
+from client_backend.services.runtime_bridge import RuntimeBridgeService
 
 FIXTURE_SERVER = Path(__file__).resolve().parents[1] / "fixtures" / "mcp_stateful_server.py"
 
@@ -196,3 +198,38 @@ async def test_server_that_died_while_idle_is_restarted_for_the_next_call(manage
     new_pid = int(await _call(manager, "process_id"))
 
     assert new_pid != pid
+
+
+@pytest.mark.parametrize(("tool", "failed"), [("refuse", True), ("increment", False)])
+async def test_the_server_is_told_when_a_tool_answered_with_an_error(
+    manager, tmp_path, monkeypatch, tool, failed
+):
+    """The text alone reads like any other answer."""
+    replies = []
+
+    async def send(payload):
+        replies.append(payload)
+
+    bridge = RuntimeBridgeService(server_client=None)
+    bridge._current_tool_catalog = {
+        f"stateful::{tool}": {"qualified_id": f"stateful::{tool}", "name": tool}
+    }
+    monkeypatch.setattr(bridge, "_get_mcp_manager", lambda: manager)
+    monkeypatch.setattr(bridge, "_send_runtime_message", send)
+    marker = tmp_path / "marker"
+    arguments = {"marker_path": str(marker)} if failed else {}
+
+    await bridge._handle_tool_request(
+        ToolDispatchRequest(
+            request_id="req-1",
+            tool_name=tool,
+            qualified_tool_id=f"stateful::{tool}",
+            arguments=arguments,
+            timeout_seconds=15,
+        )
+    )
+
+    (reply,) = replies
+    assert (reply.success, reply.tool_failed) == (True, failed)
+    assert marker.exists() is failed
+    assert ("disk full" in _text(reply.model_dump(mode="json")["result"])) is failed

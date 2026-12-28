@@ -35,7 +35,9 @@ NEVER_RAN_CODES = frozenset(
         skill_errors.UNSAFE_BUNDLE_PATH,
     }
 )
-# The tool ran to its end and answered with a failure of its own. Every code in
+# The tool ran and the device answered with a failure of its own. That says nothing
+# about how far it got: an interactive turn leaves that to the person watching, and a
+# background turn counts the write as one that may have happened. Every code in
 # neither set -- a timeout, a lost connection, one this server does not know --
 # leaves the effect undecided.
 REPORTED_FAILURE_CODES = frozenset(

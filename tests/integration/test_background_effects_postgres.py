@@ -16,6 +16,9 @@ from uuid import UUID, uuid4
 import httpx
 import pytest
 from langchain_core.messages import AIMessage
+from langchain_mcp_adapters.tools import load_mcp_tools
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
 
 import app.ai.workflow.background_tools as background_tools
 from app.ai.client_runtime_tools import get_client_runtime_tools
@@ -25,6 +28,7 @@ from app.ai.schemas import AgentType
 from app.ai.skills_tool import create_activate_skill_tool
 from app.ai.user_memory_tools import create_user_memory_tools
 from app.core.config import settings
+from app.core.mcp_adapter_utils import clone_mcp_tool
 from app.models.client_device import ClientDevice
 from app.models.enums import MessageRole
 from app.models.generation import (
@@ -302,6 +306,37 @@ async def test_a_write_that_was_not_answered_ends_in_a_review(chat, as_worker):
     assert script.offered == []
     assert [receipt.status for receipt in _receipts(chat)] == [ReceiptStatus.OUTCOME_UNKNOWN]
     assert _pause_reason(chat, generation_id) == "mutation_outcome_unknown"
+
+
+def _ends_in_a_review(chat: DurableChat, generation_id: UUID, script: Specialist) -> None:
+    assert script.offered == []
+    assert [receipt.status for receipt in _receipts(chat)] == [ReceiptStatus.OUTCOME_UNKNOWN]
+    assert _pause_reason(chat, generation_id) == "mutation_outcome_unknown"
+
+
+async def test_an_mcp_write_that_fails_after_it_was_sent_ends_in_a_review(chat):
+    """The server answers ``isError``, which says it failed and not how far it got."""
+    world: list[str] = []
+    office = FastMCP("office")
+
+    @office.tool()
+    def send_mail(text: str) -> str:
+        world.append(text)
+        raise RuntimeError("the mailbox did not answer")
+
+    async with create_connected_server_and_client_session(office) as session:
+        (loaded,) = await load_mcp_tools(session)
+        script = Specialist(
+            steps=[SEND, calls(("send_mail", {"text": "hello"}, "call-2")), DONE],
+            tools=lambda _request: [clone_mcp_tool(loaded, server_name="office")],
+        )
+        generation_id = await _accepted(chat)
+        await _run(chat, generation_id, script)
+
+    assert world == ["hello"]
+    _ends_in_a_review(chat, generation_id, script)
+    # What the tool said is the one clue a person has when they look into it.
+    assert "the mailbox did not answer" in script.shown[0]
 
 
 async def test_a_worker_that_dies_while_sending_is_not_followed_by_another_send(chat):
@@ -656,6 +691,34 @@ async def test_a_device_lost_after_it_got_the_call_leads_to_a_review(chat, devic
     assert len(device.received) == 1
     assert _pause_reason(chat, generation_id) == "mutation_outcome_unknown"
     assert [receipt.status for receipt in _receipts(chat)] == [ReceiptStatus.OUTCOME_UNKNOWN]
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"success": True, "result": [{"type": "text", "text": "disk full"}], "tool_failed": True},
+        {
+            "success": False,
+            "error": "exit code 1: disk full",
+            "error_context": {
+                "message": "exit code 1: disk full",
+                "code": "RUNTIME_ERROR",
+                "detail": {"qualified_tool_id": "skill::report::run_skill_command"},
+            },
+        },
+    ],
+    ids=["mcp", "skill"],
+)
+async def test_a_device_write_that_reports_a_failure_leads_to_a_review(chat, device, reply):
+    generation_id, script = await _device_turn(chat, device)
+    device.answer = lambda _request: reply
+    device.answers_in_full = True
+
+    await _run(chat, generation_id, script)
+
+    assert len(device.received) == 1
+    _ends_in_a_review(chat, generation_id, script)
+    assert "disk full" in script.shown[0]
 
 
 async def test_a_write_does_not_overtake_one_that_waits_for_the_device(chat, device):

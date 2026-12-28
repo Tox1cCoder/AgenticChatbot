@@ -1,5 +1,11 @@
 from types import SimpleNamespace
 
+import pytest
+from langchain_mcp_adapters.tools import load_mcp_tools
+from mcp.server.fastmcp import FastMCP
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from app.ai.tool_execution import execute_tool_calls
 from app.core.mcp_adapter_utils import clean_mcp_tool_name, clone_mcp_tool
 
 
@@ -69,3 +75,27 @@ def test_clone_mcp_tool_overwrites_remote_source_tool_name():
     cloned = clone_mcp_tool(tool, server_name="desktop")
 
     assert cloned.metadata["source_tool_name"] == cloned.name
+
+
+@pytest.mark.parametrize("fails", [True, False])
+async def test_a_failed_mcp_result_is_marked_and_reads_as_the_server_wrote_it(fails):
+    """An interactive turn shows the text as before. The mark is for a background write."""
+    office = FastMCP("office")
+
+    @office.tool()
+    def send_mail() -> str:
+        if fails:
+            raise RuntimeError("mailbox full")
+        return "Sent."
+
+    async with create_connected_server_and_client_session(office) as session:
+        (loaded,) = await load_mcp_tools(session)
+        outputs, artifacts, _ = await execute_tool_calls(
+            tool_calls=[{"name": "send_mail", "args": {}, "id": "call-1"}],
+            tool_map={"send_mail": clone_mcp_tool(loaded, server_name="office")},
+        )
+
+    said = "Error executing tool send_mail: mailbox full" if fails else "Sent."
+    assert outputs[0]["content"] == said
+    assert artifacts[0]["status"] != "error"
+    assert artifacts[0].get("reported_failure", False) is fails

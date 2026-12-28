@@ -79,6 +79,8 @@ A job uses tools on the user's computer only when it was submitted with a
   pauses as `waiting_for_device`. It keeps no worker and does not expire.
 - If the device drops after it was sent a write, the outcome is unknown. The job
   ends in `needs_review`.
+- Update the sidecars before you turn background work on. An older one does not say
+  that an MCP tool answered with an error, and the job takes the write as done.
 - An approval counts for one connection. After a reconnect the job asks again.
 
 ## Turn it on
@@ -168,9 +170,12 @@ a job, use Stop.
 
 ### A job that needs a review
 
-The outcome of a write is unknown: it was sent, and no answer came back. Nothing
-repeats it, neither the scan nor Continue. Check the system the tool changes, for
-example the outbox. Then tell the user, who can ask again if it did not happen.
+The outcome of a write is unknown: it was sent, and no answer came back, or the tool
+answered with an error. An error does not say how far the tool got, so a background
+job treats an MCP result marked `isError` or a skill command that failed as a write
+that may have happened. Nothing repeats it, neither the scan nor Continue. Check the
+system the tool changes, for example the outbox. Then tell the user, who can ask
+again if it did not happen.
 
 ## Turn it off
 

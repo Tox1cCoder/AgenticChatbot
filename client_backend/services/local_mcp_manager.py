@@ -24,6 +24,7 @@ from mcp.types import CONNECTION_CLOSED
 from app.core.mcp_adapter_utils import (
     build_mcp_server_entry,
     clean_mcp_tool_name,
+    keep_failure_status,
     sanitize_mcp_schema,
 )
 from client_backend.core.logging import get_logger
@@ -179,7 +180,7 @@ class _ServerSession:
     async def _hold_open(self, ready: asyncio.Future[list[BaseTool]]) -> None:
         try:
             async with self._client.session(self._server_name) as session:
-                ready.set_result(list(await load_mcp_tools(session)))
+                ready.set_result([keep_failure_status(t) for t in await load_mcp_tools(session)])
                 self._opened = True
                 await self._stop_requested.wait()
         except BaseException as exc:

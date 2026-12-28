@@ -86,6 +86,9 @@ class ToolDispatchResult(BaseModel):
     error_context: RuntimeErrorContext | None = None
     execution_time_ms: int
     truncated: bool = False
+    #: The tool ran and ``result`` is what it said about its failure. An older
+    #: sidecar never sets it.
+    tool_failed: bool = False
 
 
 class RuntimeHeartbeatMessage(BaseModel):

@@ -111,6 +111,21 @@ def test_a_recorded_write_is_replayed_from_its_receipt(stack, kind):
     assert stack.lease(job["generationId"])["recovery_count"] == 1
 
 
+def test_a_write_that_failed_after_it_was_sent_is_reviewed(room):
+    """The model wants to try again. It gets no tool to do it with."""
+    forward = [("forward_mail", {"text": room.case})]
+    find = [("tool_search", {"select": ["forward_mail"]})]
+    room.model(lambda ask: [find, forward, forward][ask.step] if ask.step < 3 else "Sorry.")
+
+    ended = room.person.follow(room.submit())
+
+    assert (ended["phase"], ended["status"]) == ("needs_review", "completed_partial")
+    (item,) = room.answer(ended)["messageMetadata"]["needs_review"]
+    assert item["tool"] == "forward_mail"
+    _settle()
+    assert room.effects() == [room.case]
+
+
 # --- sending ------------------------------------------------------------------------------
 
 

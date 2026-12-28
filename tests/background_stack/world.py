@@ -337,6 +337,12 @@ def _office(world: World) -> FastMCP:
         await world.accept("archive_mail", text)
         return f"Archived: {text}"
 
+    @office.tool(annotations=ToolAnnotations(readOnlyHint=False))
+    async def forward_mail(text: str) -> str:
+        """Forward an e-mail. It goes out, and then the server reports an error."""
+        await world.accept("forward_mail", text)
+        raise RuntimeError("The mailbox did not answer.")
+
     @office.tool()
     async def tavily_search(query: str, max_results: int = 5) -> str:
         """Search the web."""

@@ -1094,9 +1094,15 @@ class ToolExecutionMiddleware(AgentMiddleware):
     async def _execute_write(
         self, scope: MutationExecutionScope, call: dict[str, Any], tool_map: dict[str, Any]
     ) -> ToolMessage:
+        reported: list[str] = []
+
         async def invoke(**_: Any) -> NormalizedToolResult:
             message, artifacts = await self._run(call, tool_map, write=True)
             content = str(message.content or "")
+            if self._gate is not None and _marked(artifacts, FailureEffect.REPORTED):
+                # A tool that says it failed does not say how far it got.
+                reported.append(content)
+                raise MutationOutcomeUnknown(str(call.get("id") or ""))
             if message.status != "error":
                 return NormalizedToolResult(
                     content=content, produced=make_json_safe(_produced(message))
@@ -1117,9 +1123,8 @@ class ToolExecutionMiddleware(AgentMiddleware):
             # read a ToolMessage's prose.
             self.mutation_outcome_unknown = True
             own = exc.execution_key == execution_key(scope)
-            return _tool_error(
-                call, MUTATION_OUTCOME_UNKNOWN_TEXT if own else MUTATION_BLOCKED_TEXT
-            )
+            text = MUTATION_OUTCOME_UNKNOWN_TEXT if own else MUTATION_BLOCKED_TEXT
+            return _tool_error(call, "\n\n".join([text, *reported]))
         except MutationBusy:
             return _tool_error(call, MUTATION_BUSY_TEXT)
         except MutationNotAdmitted as exc:

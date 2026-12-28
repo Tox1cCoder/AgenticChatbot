@@ -14,6 +14,7 @@ from langgraph.errors import GraphBubbleUp
 from pydantic import BaseModel, ValidationError
 
 from ..core.config import settings
+from ..core.mcp_adapter_utils import FailedToolContent
 from ..core.rich_response import (
     GENERIC_IMAGE_ALT_TEXT,
     RichDisplayPolicy,
@@ -2212,8 +2213,8 @@ class _ToolCallResults:
             render=normalized_result.render,
         )
         artifact.update(execution_detail)
-        if structured_error is not None:
-            # The tool returned this envelope: it ran, and answered with a failure.
+        if structured_error is not None or isinstance(result, FailedToolContent):
+            # The tool returned this itself: it ran, and answered with a failure.
             artifact[FailureEffect.REPORTED.value] = True
         _attach_rich_candidates_to_artifact(
             artifact,

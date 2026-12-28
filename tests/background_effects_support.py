@@ -287,6 +287,8 @@ class Device:
         self.received: list[ToolDispatchRequest] = []
         #: Called with each request. Returns the result, or raises to go silent.
         self.answer: Callable[[ToolDispatchRequest], Any] = lambda _request: "done"
+        #: Set when ``answer`` returns every field of the reply and not only its result.
+        self.answers_in_full = False
         self._connections = 0
 
     async def connect(self) -> None:
@@ -328,13 +330,9 @@ class Device:
                 result = await result
             if result is None:
                 continue
+            reply = result if self.answers_in_full else {"success": True, "result": result}
             await self.store.publish_result(
-                ToolDispatchResult(
-                    request_id=request.request_id,
-                    success=True,
-                    result=result,
-                    execution_time_ms=1,
-                ),
+                ToolDispatchResult(request_id=request.request_id, execution_time_ms=1, **reply),
                 device_id=self.id,
             )
 

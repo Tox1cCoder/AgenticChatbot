@@ -31,6 +31,14 @@ async def wait(seconds: float) -> str:
 
 
 @mcp.tool()
+def refuse(marker_path: str) -> str:
+    """Take effect, then answer with an error instead of a result."""
+    with open(marker_path, "a", encoding="utf-8") as marker:
+        marker.write("refuse\n")
+    raise RuntimeError("disk full")
+
+
+@mcp.tool()
 def crash(marker_path: str) -> str:
     """Record the call in ``marker_path``, then exit in the middle of it."""
     with open(marker_path, "a", encoding="utf-8") as marker:
