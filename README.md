@@ -126,6 +126,20 @@ or later, PostgreSQL 14 or later, Redis 7 or later, and Qdrant. Run the
 commands from the repository root. Stop the full Compose stack first if you
 plan to reuse its published ports.
 
+Create the PostgreSQL database with UTF-8 encoding. Conversation search ignores
+case in every script, whatever locale the database has: it uses the built-in
+`pg_c_utf8` collation on PostgreSQL 17 or later, and ICU's `und-x-icu` before
+that. On a server that has neither (PostgreSQL 14 to 16 built without ICU), the
+locale of the database has to do it, so create it with a Unicode one:
+
+```sql
+CREATE DATABASE chatbot TEMPLATE template0 ENCODING 'UTF8'
+  LC_COLLATE 'en_US.UTF-8' LC_CTYPE 'en_US.UTF-8';
+```
+
+If none of the three works, a search fails with HTTP 503 and the error code
+`search_unavailable`. Lists without a search are not affected.
+
 ### Install the application
 
 **PowerShell**

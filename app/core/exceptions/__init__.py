@@ -28,6 +28,7 @@ from .project import (
     ProjectValidationError,
 )
 from .resource import ResourceNotFoundException
+from .search import SearchConfigurationError
 from .validation import FileValidationError, ValidationException
 
 __all__ = [
@@ -53,6 +54,7 @@ __all__ = [
     "CustomAgentForbiddenError",
     "CustomAgentNotFoundError",
     "CustomAgentInUseError",
+    "SearchConfigurationError",
     "ProjectValidationError",
     "ProjectForbiddenError",
     "ProjectNotFoundError",
