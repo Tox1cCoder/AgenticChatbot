@@ -38,4 +38,9 @@ class ApiErrorResponse(BaseModel):
     success: Literal[False]
     code: str
     message: str
-    error: dict[str, list[str]] | None = None
+    error: dict[str, Any] | None = Field(
+        None,
+        description=(
+            "Messages by field for invalid input, or `detail` with the structured reason"
+        ),
+    )
