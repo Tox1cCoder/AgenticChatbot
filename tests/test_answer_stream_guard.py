@@ -199,8 +199,10 @@ def _assert_interrupted(events: list) -> None:
     assert errors[0].data["error"] == "The provider connection was interrupted. Retry the answer."
 
 
-async def test_failure_after_answer_text_is_neither_retried_nor_replayed():
-    primary = ScriptedProvider(label="primary", scripts=[["Hel", _dropped()]])
+@pytest.mark.parametrize("overflow", [False, True])
+async def test_failure_after_answer_text_is_neither_retried_nor_replayed(overflow):
+    failure = RuntimeError("maximum context length exceeded") if overflow else _dropped()
+    primary = ScriptedProvider(label="primary", scripts=[["Hel", failure]])
     fallback = ScriptedProvider(label="fallback", scripts=[["Recovered"]])
     graph = _graph(primary, fallback)
 

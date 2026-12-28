@@ -107,7 +107,7 @@ def test_a_specialist_without_fallback_surfaces_model_unavailable():
     guard = SimpleNamespace(committed=False)
 
     with pytest.raises(Exception) as raised:
-        asyncio.run(middleware._recover(None, None, None, config, guard, RETIRED))
+        asyncio.run(middleware._recover(None, None, config, guard, RETIRED))
 
     assert is_model_unavailable_error(raised.value)
 

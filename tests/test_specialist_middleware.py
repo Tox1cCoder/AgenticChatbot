@@ -291,14 +291,13 @@ def _fallback_config():
     )
 
 
-def _runtime_middleware(resolved=None, factory=None, compact_messages=None):
+def _runtime_middleware(resolved=None, factory=None):
     return RuntimeModelMiddleware(
         runtime_model_resolver=FakeResolver(resolved or _fallback_config()),
         model_factory=factory or FakeFactory(),
         agent_key="chat",
         user_id="user-1",
         model_request=None,
-        compact_messages=compact_messages,
     )
 
 
@@ -325,30 +324,6 @@ async def test_usage_is_recorded_for_every_retried_provider_attempt():
 
     assert result.content == "ok"
     assert [outcome for *_, outcome in recorder.attempts] == ["error", "error", "success"]
-
-
-async def test_context_overflow_is_compacted_once_and_not_retried_as_transient():
-    compactions = 0
-
-    def compact(messages):
-        nonlocal compactions
-        compactions += 1
-        return messages[-1:]
-
-    seen: list[int] = []
-
-    async def handler(request):
-        seen.append(len(request.messages))
-        if len(seen) == 1:
-            raise RuntimeError("This model's maximum context length is 128000 tokens")
-        return AIMessage(content="ok")
-
-    request = _model_request(messages=[HumanMessage(content="old"), HumanMessage(content="new")])
-    result = await _runtime_middleware(compact_messages=compact).awrap_model_call(request, handler)
-
-    assert result.content == "ok"
-    assert compactions == 1
-    assert seen == [2, 1]
 
 
 async def test_a_permanent_error_skips_retries_and_goes_to_the_fallback():
@@ -960,12 +935,7 @@ async def test_specialist_preflights_the_tools_each_provider_will_receive(
         worker_tool_scope=WorkerToolScopeMiddleware(allowed_tool_ids=["discovered"]),
         preflight=preflight,
     )
-    handler = infer
-    for middleware in reversed(stack):
-        if type(middleware).awrap_model_call is not AgentMiddleware.awrap_model_call:
-            handler = partial(middleware.awrap_model_call, handler=handler)
-
-    response = await handler(_model_request(tools=[FakeTool("compile_time_tool")]))
+    response = await _through(stack, infer)(_model_request(tools=[FakeTool("compile_time_tool")]))
 
     expected = [("preflight", "gemini", ["discovered"])]
     if not reject_primary:
@@ -980,6 +950,62 @@ async def test_specialist_preflights_the_tools_each_provider_will_receive(
         ([] if reject_primary else [("gemini", "gemini-3-flash-preview", "error")] * 2)
         + [("openai", "gpt-5", "success")]
     )
+
+
+@pytest.mark.parametrize("with_fallback", [True, False])
+async def test_an_overflow_goes_to_the_fallback_with_a_preflight_of_its_own(with_fallback):
+    """The same request would overflow again, so the first provider is asked once.
+
+    Shortening the request is the preflight's work, for each provider's own window.
+    """
+    import httpx
+    import openai
+
+    # A status that is worth a retry when it says anything else.
+    unavailable = httpx.Response(503, request=httpx.Request("POST", "https://x.test"))
+    overflow = "This model's maximum context length is 128000 tokens"
+    seen = []
+
+    async def preflight(request, config):
+        seen.append(("preflight", config.provider))
+        return [HumanMessage(content="shortened")] if config.provider == "openai" else None
+
+    async def infer(request):
+        provider = request.model.name.split(":")[0]
+        seen.append((provider, [message.content for message in request.messages]))
+        if provider == "gemini":
+            raise openai.InternalServerError(overflow, response=unavailable, body=None)
+        return AIMessage(content="recovered")
+
+    handler = _through(
+        _stack(
+            runtime_model_resolver=FakeResolver(
+                _fallback_config() if with_fallback else _runtime_config()
+            ),
+            preflight=preflight,
+        ),
+        infer,
+    )
+    request = _model_request(messages=[HumanMessage(content="long")])
+
+    if with_fallback:
+        assert (await handler(request)).content == "recovered"
+    else:
+        with pytest.raises(openai.InternalServerError, match="maximum context length"):
+            await handler(request)
+
+    asked = [("preflight", "gemini"), ("gemini", ["long"])]
+    if with_fallback:
+        asked += [("preflight", "openai"), ("openai", ["shortened"])]
+    assert seen == asked
+
+
+def _through(stack, handler):
+    """``handler`` inside the model-call hooks of ``stack``, as the framework nests them."""
+    for middleware in reversed(stack):
+        if type(middleware).awrap_model_call is not AgentMiddleware.awrap_model_call:
+            handler = partial(middleware.awrap_model_call, handler=handler)
+    return handler
 
 
 def _stack(**overrides):
@@ -1056,33 +1082,6 @@ async def test_the_fallback_gets_its_own_retries_after_a_permanent_primary_error
 
     assert result.content == "recovered"
     assert attempts == ["gemini:gemini-3-flash-preview", "openai:gpt-5", "openai:gpt-5"]
-
-
-async def test_the_compacted_attempt_gets_its_own_retries_after_an_overflow():
-    """The first overflow must not mark the compacted attempt's 503 as an overflow."""
-    import httpx
-    import openai
-
-    response = httpx.Response(503, request=httpx.Request("POST", "https://x.test"))
-    seen: list[int] = []
-
-    async def handler(request):
-        seen.append(len(request.messages))
-        if len(seen) == 1:
-            raise RuntimeError("This model's maximum context length is 128000 tokens")
-        if len(seen) == 2:
-            raise openai.InternalServerError("overloaded", response=response, body=None)
-        return AIMessage(content="ok")
-
-    request = _model_request(messages=[HumanMessage(content="old"), HumanMessage(content="new")])
-    middleware = _runtime_middleware(
-        resolved=_runtime_config(), compact_messages=lambda messages: messages[-1:]
-    )
-
-    result = await middleware.awrap_model_call(request, handler)
-
-    assert result.content == "ok"
-    assert seen == [2, 1, 1]
 
 
 def _numbered_from_the_start_again() -> dict:
