@@ -21,7 +21,7 @@ import pytest
 
 from tests.background_stack.people import Person
 from tests.background_stack.room import SKILL_COMMAND, WRITES, Room, device_tool, room_for
-from tests.background_stack.stack import NOWHERE, SCAN_SECONDS, Stack
+from tests.background_stack.stack import NOWHERE, PREFORK, SCAN_SECONDS, Stack
 from tests.background_stack.world import World
 from tests.database_isolation import requires_test_database
 
@@ -122,6 +122,31 @@ def test_a_write_that_failed_after_it_was_sent_is_reviewed(room):
     assert (ended["phase"], ended["status"]) == ("needs_review", "completed_partial")
     (item,) = room.answer(ended)["messageMetadata"]["needs_review"]
     assert item["tool"] == "forward_mail"
+    _settle()
+    assert room.effects() == [room.case]
+
+
+@pytest.mark.skipif(not PREFORK, reason="only a prefork worker outlives its child")
+@pytest.mark.parametrize("point", ["before-receipt", "after-receipt"])
+def test_a_pool_child_can_be_lost_without_its_worker(stack, room, point):
+    """The worker puts the message back at once, while the dead child's lease still runs."""
+    room.model([[("send_mail", {"text": room.case})], "It is done."])
+    gate = stack.world.gate(point, room.conversation)
+    job = room.submit()
+    gate.wait()
+    worker = room.owner(job)
+    worker.kill_children()
+    gate.open()
+    _settle()
+    assert worker.alive
+    assert stack.lease(job["generationId"])["recovery_count"] == 0
+    stack.expire_lease(job["generationId"])
+
+    ended = room.person.follow(job)
+
+    phase = "needs_review" if point == "before-receipt" else "finished"
+    assert ended["phase"] == phase
+    room.answer(ended)
     _settle()
     assert room.effects() == [room.case]
 
@@ -287,6 +312,23 @@ def test_a_lost_worker_is_replaced_within_the_lease_and_one_scan(stack, room):
     assert after["lease_token"] != first
     assert _metric(stack, "background_generation_recoveries_total") == recoveries + 1
     assert _metric(stack, "background_generation_expired_leases") == 0
+
+
+def test_a_job_outlives_a_short_outage_of_the_database(stack, room):
+    room.model([[("send_mail", {"text": room.case})], "It is done."])
+    gate = stack.world.gate("model", f"{room.case}:1")
+    job = room.submit()
+    gate.wait()
+
+    with stack.database_outage():
+        # The model answers now, and there is nowhere to put it.
+        gate.open()
+        time.sleep(5)
+
+    ended = room.person.follow(job, timeout=90)
+    assert (ended["phase"], ended["status"]) == ("finished", "completed"), ended
+    assert room.answer(ended)["content"] == "It is done."
+    assert room.effects() == [room.case]
 
 
 def _metric(stack, name: str) -> float:

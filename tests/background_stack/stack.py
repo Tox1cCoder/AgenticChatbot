@@ -13,6 +13,7 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -33,6 +34,10 @@ WORKERS = 4
 NOWHERE = "redis://127.0.0.1:1/0"
 #: A dead worker's job is found by a scan. Production scans every 15 s.
 SCAN_SECONDS = 1.0
+#: The pool of a worker: the deployment's, one job each, so that a worker lost is a
+#: job lost. Windows has no prefork.
+PREFORK = sys.platform != "win32"
+_POOL = ["--pool=prefork", "--concurrency=1"] if PREFORK else ["--pool=solo"]
 
 #: Nothing here may reach a real provider, whatever the developer has configured.
 _NO_PROVIDERS = {
@@ -83,6 +88,13 @@ class Process:
             _ignoring_the_dead(process.kill)
         psutil.wait_procs(family, timeout=10)
         self._popen.wait(timeout=10)
+
+    def kill_children(self) -> None:
+        """End only what it started, as the kernel does to a pool child out of memory."""
+        family = self._family()[1:]
+        for process in family:
+            _ignoring_the_dead(process.kill)
+        psutil.wait_procs(family, timeout=10)
 
     def freeze(self) -> None:
         """Stop it without ending it, as when a machine sleeps."""
@@ -165,7 +177,7 @@ class Stack:
         return Process(name, arguments, {**self._environment, **overrides}, self.directory)
 
     def _celery(self, name: str, queues: str, **overrides: str) -> Process:
-        options = ["--loglevel=info", "--pool=solo", queues, f"--hostname={name}@stack"]
+        options = ["--loglevel=info", *_POOL, queues, f"--hostname={name}@stack"]
         return self._spawn(name, ["worker", *options], **overrides)
 
     def start_api(self, **overrides: str) -> None:
@@ -235,6 +247,29 @@ class Stack:
     def run(self, statement: str, **values: Any) -> None:
         with self.engine.begin() as connection:
             connection.execute(text(statement), values)
+
+    @contextlib.contextmanager
+    def database_outage(self) -> Iterator[None]:
+        """End every connection of the application, and refuse new ones."""
+        name = make_url(self._database).database
+        server = create_engine(os.environ["TEST_DATABASE_URL"], isolation_level="AUTOCOMMIT")
+        self.engine.dispose()
+        try:
+            with server.connect() as connection:
+                connection.execute(text(f'ALTER DATABASE "{name}" ALLOW_CONNECTIONS false'))
+                connection.execute(
+                    text(
+                        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                        "WHERE datname = :name"
+                    ),
+                    {"name": name},
+                )
+                try:
+                    yield
+                finally:
+                    connection.execute(text(f'ALTER DATABASE "{name}" ALLOW_CONNECTIONS true'))
+        finally:
+            server.dispose()
 
     def lease(self, generation_id: str) -> dict[str, Any]:
         (row,) = self.rows(
