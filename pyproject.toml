@@ -111,7 +111,7 @@ demo = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["app", "client_backend"]
+packages = ["app", "client_backend", "shared"]
 
 [tool.hatch.metadata]
 allow-direct-references = true
