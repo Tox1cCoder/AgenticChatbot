@@ -30,9 +30,9 @@ router = APIRouter(tags=["messages"])
 ai_sdk_router = APIRouter(tags=["messages"])
 logger = get_logger(__name__)
 
-# Keepalive interval for SSE proxy responses.  The server's AI SDK endpoint
-# does not emit heartbeats during tool execution, so the sidecar injects its
-# own to prevent the frontend from assuming the stream is dead.
+# Keepalive interval for SSE proxy responses. The server's own comments stop at
+# the sidecar, which only reads them as a sign of life, and come too rarely to
+# tell the frontend that its connection to the sidecar is alive.
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 2.0
 
 

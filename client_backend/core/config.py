@@ -113,6 +113,15 @@ class ClientSettings(BaseSettings):
         gt=0,
         description="Wait for device registration, WebSocket connection and catalog sync.",
     )
+    ai_sdk_idle_seconds: float = Field(
+        default=60.0,
+        gt=0,
+        allow_inf_nan=False,
+        description=(
+            "Silence after which an AI SDK stream from the server counts as lost. The server "
+            "sends a comment every 15 seconds while it works, so keep this well above that."
+        ),
+    )
     stream_max_event_bytes: int = Field(
         default=8 * 1024 * 1024,
         gt=0,
