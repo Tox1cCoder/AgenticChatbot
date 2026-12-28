@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 from langchain.agents.middleware.types import AgentMiddleware
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from app.ai.request_budget import ContextBudgetExceededError
 from app.ai.workflow.middleware import (
@@ -1083,3 +1083,49 @@ async def test_the_compacted_attempt_gets_its_own_retries_after_an_overflow():
 
     assert result.content == "ok"
     assert seen == [2, 1, 1]
+
+
+def _numbered_from_the_start_again() -> dict:
+    """Two model turns from a provider that calls the first call of each ``call_0``."""
+    call = {"name": "send_mail", "id": "call_0", "type": "tool_call"}
+    return {
+        "messages": [
+            AIMessage(content="", tool_calls=[{**call, "args": {"text": "first"}}]),
+            ToolMessage(content="Sent", tool_call_id="call_0", name="send_mail"),
+            AIMessage(content="", tool_calls=[{**call, "args": {"text": "second"}}]),
+        ]
+    }
+
+
+async def test_a_call_that_reuses_an_answered_id_is_still_put_to_the_user(monkeypatch):
+    from app.ai.workflow.middleware import ToolApprovalMiddleware
+
+    asked = []
+
+    def ask(question):
+        asked.append(question["action_requests"][0]["args"])
+        return [{"type": "reject", "tool_call_id": "call_0"}]
+
+    monkeypatch.setattr("app.ai.workflow.middleware.interrupt", ask)
+    monkeypatch.setattr(
+        "app.ai.workflow.middleware.calls_requiring_approval",
+        lambda calls, **_: {call["id"] for call in calls},
+    )
+    gate = ToolApprovalMiddleware(scope=_scope(), hitl_policy={"master_enabled": True})
+
+    update = await gate.aafter_model(_numbered_from_the_start_again())
+
+    assert asked == [{"text": "second"}]
+    assert [m.tool_call_id for m in update["messages"][1:]] == ["call_0"]
+
+
+async def test_a_blocked_turn_refuses_a_call_that_reuses_an_answered_id():
+    from types import SimpleNamespace
+
+    from app.ai.workflow.middleware import UnresolvedWriteMiddleware
+
+    blocked = UnresolvedWriteMiddleware(
+        tool_execution=SimpleNamespace(mutation_outcome_unknown=True)
+    )
+    update = await blocked.aafter_model(_numbered_from_the_start_again())
+    assert [m.tool_call_id for m in update["messages"]] == ["call_0"]

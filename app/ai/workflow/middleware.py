@@ -1220,6 +1220,21 @@ _SIBLING_START_WAIT_SECONDS = 5.0
 _MAX_DEVICE_ATTEMPTS = 3
 
 
+def _answered_call_ids(messages: list[Any], turn: AIMessage) -> set[str]:
+    """Ids of the calls of ``turn`` that have an answer.
+
+    Only what follows the turn counts. Some providers number their calls from the
+    start in every response, and an old answer is not an answer to a new call.
+    """
+    answered: set[str] = set()
+    for message in reversed(messages):
+        if message is turn:
+            break
+        if isinstance(message, ToolMessage):
+            answered.add(str(message.tool_call_id))
+    return answered
+
+
 def _unanswered_siblings(state: Any, call: dict[str, Any]) -> list[Any]:
     """Every unanswered call of ``call``'s own model turn, itself included, in order."""
     messages = (state or {}).get("messages") if isinstance(state, dict) else None
@@ -1235,9 +1250,7 @@ def _unanswered_siblings(state: Any, call: dict[str, Any]) -> list[Any]:
     )
     if turn is None:
         return []
-    answered = {
-        str(message.tool_call_id) for message in messages if isinstance(message, ToolMessage)
-    }
+    answered = _answered_call_ids(messages, turn)
     return [item for item in turn.tool_calls if str(item.get("id") or "") not in answered]
 
 
@@ -1403,7 +1416,7 @@ class UnresolvedWriteMiddleware(AgentMiddleware):
         last_ai = next((m for m in reversed(messages) if isinstance(m, AIMessage)), None)
         if last_ai is None or not last_ai.tool_calls:
             return None
-        answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+        answered = _answered_call_ids(messages, last_ai)
         calls = [normalize_tool_call(call) for call in last_ai.tool_calls]
         return {
             "messages": [
@@ -1444,7 +1457,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
 
         calls = [normalize_tool_call(call) for call in last_ai.tool_calls]
         # A call refused by the hooks before this one is answered already.
-        answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
+        answered = _answered_call_ids(messages, last_ai)
         open_calls = [call for call in calls if str(call.get("id") or "") not in answered]
         if not open_calls:
             return None
