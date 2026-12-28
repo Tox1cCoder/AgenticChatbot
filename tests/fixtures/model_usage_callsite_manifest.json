@@ -57,6 +57,12 @@
     "disposition": "workflow_stream"
   },
   {
+    "file": "app/ai/durable_execution.py",
+    "function": "advance_turn",
+    "call_chain": "workflow.graph.ainvoke",
+    "disposition": "workflow_stream"
+  },
+  {
     "file": "app/ai/graph.py",
     "function": "MultiAgentWorkflow._invoke_rag_specialist",
     "call_chain": "self.rag_execution_graph.ainvoke",
