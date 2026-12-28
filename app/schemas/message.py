@@ -330,6 +330,19 @@ class ContinueGenerationRequest(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
 
+class PendingActionResponse(BaseModel):
+    """What a parked generation needs from its owner. References, never arguments."""
+
+    kind: str
+    interrupt_id: str | None = None
+    interrupt_ids: list[str] = Field(default_factory=list)
+    tool_names: list[str] = Field(default_factory=list)
+    device_id: UUID | None = None
+    expires_at: datetime | None = None
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
 class GenerationSnapshotResponse(BaseModel):
     """The lifecycle state every transport publishes.
 
@@ -349,5 +362,9 @@ class GenerationSnapshotResponse(BaseModel):
     continuation_block_reason: str | None = None
     assistant_message_id: UUID | None = None
     terminal_reason: str | None = None
+    execution_mode: str = "interactive"
+    phase: str | None = None
+    updated_at: datetime | None = None
+    pending_action: PendingActionResponse | None = None
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)

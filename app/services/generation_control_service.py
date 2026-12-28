@@ -33,6 +33,7 @@ from typing import Any
 
 from app.core.producer_identity import current_producer_token
 from app.models.generation import (
+    APPROVAL_PAUSE_REASON,
     TERMINAL_STATUSES,
     GenerationCommandAction,
     GenerationStatus,
@@ -62,13 +63,12 @@ __all__ = [
     "StaleCommand",
 ]
 
-#: The block reason an approval pause is recorded with. The turn holds no
-#: worker while a human decides, so it must leave the active statuses or the
-#: conversation refuses every other message; ``continuable`` is the one paused
-#: status outside them. The block reason is what keeps it from being mistaken
-#: for a budget pause: Continue is refused, and only the approval resume
-#: (:meth:`GenerationControlService.mark_resumed_after_approval`) moves it on.
-APPROVAL_PAUSE_REASON = "tool_approval_required"
+# An approval pause is recorded with ``APPROVAL_PAUSE_REASON``. The turn holds no
+# worker while a human decides, so it must leave the active statuses or the
+# conversation refuses every other message; ``continuable`` is the one paused
+# status outside them. The block reason is what keeps it from being mistaken
+# for a budget pause: Continue is refused, and only the approval resume
+# (:meth:`GenerationControlService.mark_resumed_after_approval`) moves it on.
 
 #: Statuses a worker may report a stop from. Broad on purpose: a stop can land
 #: while the turn is still starting, and refusing it there would leave the row

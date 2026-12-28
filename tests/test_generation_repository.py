@@ -61,8 +61,8 @@ def test_every_status_persists_its_value_not_its_member_name():
     }
 
 
-def test_command_actions_are_the_two_the_api_exposes():
-    assert {member.value for member in GenerationCommandAction} == {"stop", "continue"}
+def test_command_actions_are_the_three_the_api_exposes():
+    assert {member.value for member in GenerationCommandAction} == {"stop", "continue", "resume"}
 
 
 def test_the_status_sets_partition_every_status():
@@ -320,7 +320,8 @@ def test_the_migration_declares_every_status_the_enum_has():
     migration = _migration_module()
 
     assert sorted(migration._STATUS_VALUES) == sorted(member.value for member in GenerationStatus)
-    assert sorted(migration._ACTION_VALUES) == sorted(
+    # ``resume`` was added by the durable-chat revision, for background jobs.
+    assert sorted([*migration._ACTION_VALUES, "resume"]) == sorted(
         member.value for member in GenerationCommandAction
     )
 

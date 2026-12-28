@@ -85,6 +85,14 @@ class ToolExecutionReceipt(Base):
     tool_call_id = Column(String(255), nullable=False)
     qualified_tool_id = Column(String(512), nullable=False, index=True)
     provider_idempotency = Column(Boolean, nullable=False, default=False)
+    # What was approved, hashed: arguments plus the resolved tool, device and
+    # instance. NULL on rows older than this column, which therefore never
+    # license a re-execution.
+    operation_digest = Column(String(64), nullable=True)
+    # The background lease that reserved the call. It separates a call another
+    # worker is still making from one its worker died making. Never part of the
+    # execution key, which has to survive a takeover.
+    claim_token = Column(UUID(as_uuid=True), nullable=True)
 
     # --- outcome ---------------------------------------------------------
     # Bounded by construction: a large result is offloaded and only its

@@ -10,12 +10,20 @@ response a client can read.
 
 from __future__ import annotations
 
-from typing import Any
+from datetime import UTC, datetime
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.models.generation import GenerationCommandAction, GenerationStatus
+from app.models.generation import (
+    APPROVAL_PAUSE_REASON,
+    DEVICE_PAUSE_REASON,
+    REVIEW_BLOCK_REASON,
+    TERMINAL_STATUSES,
+    GenerationCommandAction,
+    GenerationStatus,
+)
 
 __all__ = [
     "CommandClaim",
@@ -26,6 +34,7 @@ __all__ = [
     "MarkCompleted",
     "MarkContinuable",
     "MarkStopped",
+    "PendingAction",
     "StopGenerationCommand",
 ]
 
@@ -35,6 +44,57 @@ def _require_text(value: str, field: str) -> str:
     if not cleaned:
         raise ValueError(f"{field} must not be blank")
     return cleaned
+
+
+ExecutionMode = Literal["interactive", "background"]
+GenerationPhase = Literal[
+    "queued",
+    "working",
+    "waiting_for_approval",
+    "waiting_for_device",
+    "waiting_to_continue",
+    "needs_review",
+    "finished",
+]
+
+_PAUSE_PHASES: dict[str | None, GenerationPhase] = {
+    APPROVAL_PAUSE_REASON: "waiting_for_approval",
+    DEVICE_PAUSE_REASON: "waiting_for_device",
+}
+
+
+class PendingAction(BaseModel):
+    """What a parked generation is waiting for a person to do, redacted.
+
+    An interrupt reference and tool names only. The arguments are in the saved
+    approval message, which history already serves to the owner.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["approval", "device", "continue"]
+    interrupt_id: str | None = None
+    interrupt_ids: list[str] = Field(default_factory=list)
+    tool_names: list[str] = Field(default_factory=list)
+    device_id: UUID | None = None
+    expires_at: datetime | None = None
+
+
+def _lease_is_live(work: Any, now: datetime | None) -> bool:
+    expires_at = getattr(work, "lease_expires_at", None)
+    return expires_at is not None and expires_at > (now or datetime.now(UTC))
+
+
+def _phase(row: Any, work: Any, *, background: bool, now: datetime | None) -> GenerationPhase:
+    """Read the phase off stored facts. A missing socket is never one of them."""
+    reason = getattr(row, "continuation_block_reason", None)
+    if row.status in TERMINAL_STATUSES:
+        return "needs_review" if background and reason == REVIEW_BLOCK_REASON else "finished"
+    if row.status is GenerationStatus.CONTINUABLE:
+        return _PAUSE_PHASES.get(reason, "waiting_to_continue")
+    if background and not _lease_is_live(work, now):
+        return "queued"
+    return "working"
 
 
 class GenerationSnapshot(BaseModel):
@@ -53,14 +113,29 @@ class GenerationSnapshot(BaseModel):
     continuation_block_reason: str | None = None
     assistant_message_id: UUID | None = None
     terminal_reason: str | None = None
+    # Defaulted, because command results recorded before these fields existed
+    # are replayed through this model.
+    execution_mode: ExecutionMode = "interactive"
+    phase: GenerationPhase | None = None
+    updated_at: datetime | None = None
+    pending_action: PendingAction | None = None
 
     @classmethod
-    def from_row(cls, row: Any) -> GenerationSnapshot:
+    def from_row(
+        cls,
+        row: Any,
+        *,
+        work: Any = None,
+        pending_action: PendingAction | None = None,
+        now: datetime | None = None,
+    ) -> GenerationSnapshot:
         """Project a ``Generation`` row, naming every field that crosses over.
 
         Written out rather than derived from the model so that adding a column
-        does not silently start publishing it.
+        does not silently start publishing it. ``work`` contributes one derived
+        word, whether a worker holds the job, and none of its columns.
         """
+        background = getattr(row, "submission_key", None) is not None
         return cls(
             generation_id=row.id,
             logical_turn_id=row.logical_turn_id,
@@ -73,6 +148,10 @@ class GenerationSnapshot(BaseModel):
             continuation_block_reason=row.continuation_block_reason,
             assistant_message_id=row.assistant_message_id,
             terminal_reason=row.terminal_reason,
+            execution_mode="background" if background else "interactive",
+            phase=_phase(row, work, background=background, now=now),
+            updated_at=getattr(row, "updated_at", None),
+            pending_action=pending_action,
         )
 
 

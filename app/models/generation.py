@@ -27,12 +27,14 @@ import uuid
 
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     ForeignKey,
     Index,
     Integer,
     String,
+    Text,
     func,
     text,
 )
@@ -44,13 +46,26 @@ from app.models.enums import enum_values
 
 __all__ = [
     "ACTIVE_STATUSES",
+    "APPROVAL_PAUSE_REASON",
     "CONTINUABLE_STATUSES",
+    "DEVICE_PAUSE_REASON",
+    "REVIEW_BLOCK_REASON",
     "TERMINAL_STATUSES",
     "Generation",
     "GenerationCommand",
     "GenerationCommandAction",
     "GenerationStatus",
+    "GenerationWork",
+    "WorkOperation",
 ]
+
+
+#: Why a generation that holds no worker cannot simply be continued. Stored in
+#: ``continuation_block_reason``; the first two are answered by a resume and the
+#: third by nobody, because the effect it reports may already have happened.
+APPROVAL_PAUSE_REASON = "tool_approval_required"
+DEVICE_PAUSE_REASON = "device_unavailable"
+REVIEW_BLOCK_REASON = "mutation_outcome_unknown"
 
 
 class GenerationStatus(str, enum.Enum):
@@ -69,10 +84,12 @@ class GenerationStatus(str, enum.Enum):
 
 
 class GenerationCommandAction(str, enum.Enum):
-    """The two commands a client may issue against a live generation."""
+    """The commands a client may issue against a generation."""
 
     STOP = "stop"
     CONTINUE = "continue"
+    #: An approval or device decision on a background generation.
+    RESUME = "resume"
 
 
 #: A worker is doing work, or is being asked to stop doing it. The partial
@@ -202,6 +219,17 @@ class Generation(Base):
     )
     continuation_block_reason = Column(String(128), nullable=True)
 
+    # --- background submission -------------------------------------------
+    # All three are NULL on a foreground turn, and a non-null ``submission_key``
+    # is what makes a turn background work. The digest is what tells a repeat of
+    # the same send from a different send that reused its key.
+    submission_key = Column(String(160), nullable=True)
+    submission_digest = Column(String(64), nullable=True)
+    # The id the answer will be saved under, reserved at acceptance so a second
+    # worker publishes the same message rather than another one. Kept apart from
+    # ``assistant_message_id``, which references a row that does not exist yet.
+    reserved_reply_id = Column(UUID(as_uuid=True), nullable=True)
+
     __table_args__ = (
         Index("uq_generations_logical_turn_id", "logical_turn_id", unique=True),
         # One turn in flight per conversation. ``continuable`` is excluded, so a
@@ -217,6 +245,15 @@ class Generation(Base):
         Index("ix_generations_continuation_id", "continuation_id"),
         # Serves the ``SET NULL`` when an assistant message is deleted.
         Index("ix_generations_assistant_message_id", "assistant_message_id"),
+        # One accepted send per key. Partial, so foreground rows never compete.
+        Index(
+            "uq_generation_submission",
+            "user_id",
+            "conversation_id",
+            "submission_key",
+            unique=True,
+            postgresql_where=text("submission_key IS NOT NULL"),
+        ),
     )
 
     def __repr__(self) -> str:
@@ -260,6 +297,9 @@ class GenerationCommand(Base):
         nullable=False,
     )
     fence = Column(Integer, nullable=False)
+    # What the command asked for, hashed. A key repeated with other content is a
+    # conflict, not a replay. NULL on commands whose key already names the ask.
+    request_fingerprint = Column(String(64), nullable=True)
     result = Column(JSONB, nullable=True)
 
     __table_args__ = (
@@ -276,3 +316,89 @@ class GenerationCommand(Base):
             f"<GenerationCommand(generation={self.generation_id}, "
             f"action={self.action.value if self.action else None}, fence={self.fence})>"
         )
+
+
+class WorkOperation(str, enum.Enum):
+    """What the next claim of a background generation has to do."""
+
+    START = "start"
+    RESUME = "resume"
+    CONTINUE = "continue"
+
+
+_WORK_OPERATIONS_SQL = ", ".join(f"'{operation.value}'" for operation in WorkOperation)
+
+
+class GenerationWork(Base):
+    """The delivery and ownership half of one background generation.
+
+    Its own table because none of it is lifecycle: a foreground turn has no
+    lease and nothing to dispatch, and a renewal every few seconds must not
+    touch the row whose ``version`` fences client commands.
+
+    ``next_dispatch_at`` is the scheduling intent, committed with the acceptance
+    that created it. A lost publish, a lost message and an unavailable broker all
+    leave it due, so the recovery scan finds the job again. NULL means parked:
+    waiting on a person, a device, or nothing because the turn is over.
+    """
+
+    __tablename__ = "generation_work"
+
+    generation_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("generations.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    # --- what to run -----------------------------------------------------
+    operation = Column(
+        String(16),
+        nullable=False,
+        default=WorkOperation.START.value,
+        server_default=WorkOperation.START.value,
+    )
+    options = Column(JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb"))
+    attachments = Column(JSONB, nullable=True)
+    # A comparison value, never a foreign key: a parked job must not be able to
+    # veto deleting the message it was accepted after.
+    expected_head_message_id = Column(UUID(as_uuid=True), nullable=True)
+
+    # --- what it is waiting for ------------------------------------------
+    pause_reason = Column(String(128), nullable=True)
+    interrupt_id = Column(String(255), nullable=True)
+    pending_interrupt_ids = Column(JSONB, nullable=True)
+    pending_checkpoint_id = Column(String(255), nullable=True)
+    # Ciphertext, and only between acceptance and the checkpoint consuming it.
+    pending_decision = Column(Text, nullable=True)
+
+    # --- who may run it --------------------------------------------------
+    lease_token = Column(UUID(as_uuid=True), nullable=True)
+    lease_expires_at = Column(DateTime(timezone=True), nullable=True)
+    next_dispatch_at = Column(DateTime(timezone=True), nullable=True)
+    recovery_count = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    deadline_at = Column(DateTime(timezone=True), nullable=True)
+    usage_counters = Column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            f"operation IN ({_WORK_OPERATIONS_SQL})", name="ck_generation_work_operation"
+        ),
+        CheckConstraint(
+            "(lease_token IS NULL) = (lease_expires_at IS NULL)",
+            name="ck_generation_work_lease_fields_together",
+        ),
+        Index(
+            "ix_generation_work_due",
+            "next_dispatch_at",
+            postgresql_where=text("next_dispatch_at IS NOT NULL"),
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return f"<GenerationWork(generation={self.generation_id}, operation={self.operation})>"
