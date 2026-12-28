@@ -6,6 +6,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
 
 from app.models.chat_image import ChatImage
 
@@ -27,38 +28,56 @@ class ChatImageRepository:
         that index instead of raising, and the loser gets the winner's row.
         """
         with self.session_factory() as db:
-            dialect = db.get_bind().dialect.name
-            insert = _DIALECT_INSERTS.get(dialect)
-            if insert is None:
-                raise NotImplementedError(f"chat image insert has no {dialect!r} conflict clause")
-            statement = (
-                insert(ChatImage)
-                .values(**data)
-                .on_conflict_do_nothing(
-                    index_elements=["user_id", "sha256"],
-                    index_where=ChatImage.deleted_at.is_(None),
-                )
-                .returning(ChatImage.id)
-            )
-            inserted_id = db.execute(statement).scalar_one_or_none()
+            row = self.insert_in_session(db, data)
             db.commit()
-            if inserted_id is not None:
-                return db.get(ChatImage, inserted_id)
-            existing = self._live_row(db, data["user_id"], data["sha256"])
-            if existing is None:
-                # The conflicting row was soft-deleted between the insert and
-                # this read; the caller's retry will insert cleanly.
-                raise RuntimeError("chat image conflict row disappeared before it could be read")
-            return existing
+            return row
+
+    @classmethod
+    def insert_in_session(cls, db: Session, data: dict[str, Any]) -> ChatImage:
+        """:meth:`create` in the caller's transaction, which the caller commits."""
+        dialect = db.get_bind().dialect.name
+        insert = _DIALECT_INSERTS.get(dialect)
+        if insert is None:
+            raise NotImplementedError(f"chat image insert has no {dialect!r} conflict clause")
+        statement = (
+            insert(ChatImage)
+            .values(**data)
+            .on_conflict_do_nothing(
+                index_elements=["user_id", "sha256"],
+                index_where=ChatImage.deleted_at.is_(None),
+            )
+            .returning(ChatImage.id)
+        )
+        inserted_id = db.execute(statement).scalar_one_or_none()
+        if inserted_id is not None:
+            return db.get(ChatImage, inserted_id)
+        existing = cls._live_row(db, data["user_id"], data["sha256"])
+        if existing is None:
+            # The conflicting row was soft-deleted between the insert and
+            # this read; the caller's retry will insert cleanly.
+            raise RuntimeError("chat image conflict row disappeared before it could be read")
+        return existing
 
     def get_for_user(self, image_id: UUID, user_id: UUID) -> ChatImage | None:
         with self.session_factory() as db:
-            statement = select(ChatImage).where(
-                ChatImage.id == image_id,
-                ChatImage.user_id == user_id,
-                ChatImage.deleted_at.is_(None),
+            return self.owned_in_session(db, image_id, user_id)
+
+    @staticmethod
+    def owned_in_session(db: Session, image_id: UUID, user_id: UUID) -> ChatImage | None:
+        statement = select(ChatImage).where(
+            ChatImage.id == image_id,
+            ChatImage.user_id == user_id,
+            ChatImage.deleted_at.is_(None),
+        )
+        return db.execute(statement).scalars().first()
+
+    def content_is_referenced(self, sha256: str) -> bool:
+        """Whether any live row, of any user, still points at these bytes."""
+        with self.session_factory() as db:
+            statement = select(ChatImage.id).where(
+                ChatImage.sha256 == sha256, ChatImage.deleted_at.is_(None)
             )
-            return db.execute(statement).scalars().first()
+            return db.execute(statement.limit(1)).first() is not None
 
     def get_by_user_and_sha(self, user_id: UUID, sha256: str) -> ChatImage | None:
         """Earliest non-deleted row owned by ``user_id`` for this content hash.

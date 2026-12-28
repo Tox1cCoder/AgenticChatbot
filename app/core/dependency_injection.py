@@ -20,6 +20,7 @@ from app.interfaces import (
 from app.interfaces.task_plan_service_interface import ITaskPlanService
 from app.repositories.hitl_interrupt import HITLInterruptRepository
 from app.services.ai_service import AIService
+from app.services.background_generation import BackgroundGenerationService
 from app.services.conversation_fork_service import ConversationForkService
 from app.services.custom_agent_service import CustomAgentService
 from app.services.document_processing_service import DocumentProcessingService
@@ -62,6 +63,7 @@ class AppAutoInjector(AutoInjector):
             HITLInterruptRepository: container_ref.hitl_interrupt_repository,
             ProjectService: container_ref.project_service,
             ConversationForkService: container_ref.conversation_fork_service,
+            BackgroundGenerationService: container_ref.background_generation_service,
         }
 
     @classmethod

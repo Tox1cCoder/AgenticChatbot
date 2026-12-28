@@ -411,6 +411,46 @@ async def continue_generation(
     return _build_sse_response(get_server_client().continue_generation(normalized_payload))
 
 
+@router.post("/messages/background")
+async def submit_background_message(
+    payload: dict[str, Any],
+    _session: LocalSessionPayload = Depends(require_local_session),
+) -> Response:
+    """Proxy a background send, ``202`` included.
+
+    The runtime bridge is ensured first, as for an interactive turn: the job
+    records which device it may use from the id stamped here.
+    """
+    try:
+        await _ensure_runtime_bridge_for_message_flow()
+        return await _build_upstream_json_response(
+            method="POST",
+            path="/messages/background",
+            json=add_device_context(payload),
+        )
+    except Exception as exc:
+        raise_server_error(exc)
+
+
+@router.get("/messages/background")
+async def list_background_messages(
+    conversation_id: str,
+    limit: int | None = None,
+    before: str | None = None,
+    _session: LocalSessionPayload = Depends(require_local_session),
+) -> Response:
+    """Proxy the recent background jobs of one conversation."""
+    params = {"conversation_id": conversation_id, "limit": limit, "before": before}
+    try:
+        return await _build_upstream_json_response(
+            method="GET",
+            path="/messages/background",
+            params={key: value for key, value in params.items() if value is not None},
+        )
+    except Exception as exc:
+        raise_server_error(exc)
+
+
 # Declared before ``/messages/{message_id}``: FastAPI matches in order, so the
 # parameterized route would otherwise capture "generations" as a message id and
 # this endpoint would be unreachable.

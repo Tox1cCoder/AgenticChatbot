@@ -39,6 +39,7 @@ from app.observability.rich_images import rich_image_metrics as rich_image_metri
 from app.observability.routing import get_routing_metrics_recorder
 from app.observability.web_research import web_research_metrics as web_research_metrics_singleton
 from app.repositories.agent_model_config import AgentModelConfigRepository
+from app.repositories.background_generation import BackgroundGenerationRepository
 from app.repositories.chat_image import ChatImageRepository
 from app.repositories.conversation import ConversationRepository
 from app.repositories.conversation_compaction import ConversationCompactionRepository
@@ -67,6 +68,7 @@ from app.repositories.user_memory import UserMemoryRepository
 from app.repositories.web_image_reference import WebImageReferenceRepository
 from app.services.ai_service import AIService
 from app.services.auth_service import AuthService
+from app.services.background_generation import BackgroundGenerationService
 from app.services.chat_image_service import ChatImageStorageService
 from app.services.conversation_fork_memory import ForkMemoryPreparer
 from app.services.conversation_fork_service import ConversationForkService
@@ -523,6 +525,12 @@ class Container(containers.DeclarativeContainer):
         async_session_factory=db.provided.async_session,
     )
 
+    background_generation_repository = providers.Factory(
+        BackgroundGenerationRepository,
+        session_factory=db.provided.session,
+        async_session_factory=db.provided.async_session,
+    )
+
     # One bus per process. A Singleton because it owns a Redis connection and a
     # subscriber task: a Factory here would open one of each per request and
     # deliver a stop signal to a subscriber nobody is listening to.
@@ -598,6 +606,16 @@ class Container(containers.DeclarativeContainer):
         ),
         timeout_seconds=providers.Object(settings.conversation_turn_lock_timeout_seconds),
         production=providers.Object(True),
+    )
+
+    background_generation_service = providers.Factory(
+        BackgroundGenerationService,
+        repository=background_generation_repository,
+        conversation_validation_utils=conversation_validation_utils,
+        turn_coordinator=conversation_turn_coordinator,
+        chat_image_service=chat_image_service,
+        enabled=providers.Object(settings.background_chat_enabled),
+        history_invalidator=history_provider.provided.invalidate,
     )
 
     # Fork: one repeatable-read snapshot transaction on the async transport,
@@ -773,6 +791,7 @@ class Container(containers.DeclarativeContainer):
         web_image_service=web_image_service,
         turn_coordinator=conversation_turn_coordinator,
         generation_control_service=generation_control_service,
+        background_generation_repository=background_generation_repository,
         fork_memory_preparer=fork_memory_preparer,
         project_context_service=project_context_service,
     )

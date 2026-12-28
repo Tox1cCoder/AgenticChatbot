@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -32,13 +32,20 @@ from app.models.generation import (
     GenerationCommand,
     GenerationCommandAction,
     GenerationStatus,
+    GenerationWork,
 )
 from app.repositories.session_transport import RepositorySessionMixin
 from app.schemas.generation import CommandClaim, CreateGeneration, GenerationSnapshot
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["GenerationRepository", "ResumeContext"]
+__all__ = [
+    "GenerationRepository",
+    "ResumeContext",
+    "has_active_background_job",
+    "insert_generation",
+    "read_snapshot",
+]
 
 
 @dataclass(frozen=True)
@@ -55,6 +62,53 @@ _RETURNED = tuple(Generation.__table__.c)
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def insert_generation(session: Session, command: CreateGeneration, **columns: Any) -> Any:
+    """Insert a lifecycle row in the caller's transaction, which the caller commits."""
+    return session.execute(
+        insert(Generation)
+        .values(
+            id=uuid.uuid4(),
+            logical_turn_id=command.logical_turn_id,
+            checkpoint_thread_id=command.checkpoint_thread_id,
+            user_id=command.user_id,
+            conversation_id=command.conversation_id,
+            status=GenerationStatus.STARTING,
+            version=1,
+            execution_epoch=0,
+            active_agent_id=command.active_agent_id,
+            continuation_available=False,
+            **columns,
+        )
+        .returning(*_RETURNED)
+    ).one()
+
+
+def read_snapshot(session: Session, row: Any) -> GenerationSnapshot:
+    """Project a row, reading the work record when it is background work.
+
+    The lease is judged by the database clock that wrote it: a host whose clock
+    is off would otherwise report a running job as queued.
+    """
+    if row.submission_key is None:
+        return GenerationSnapshot.from_row(row)
+    work, now = session.execute(
+        select(GenerationWork, func.clock_timestamp()).where(
+            GenerationWork.generation_id == row.id
+        )
+    ).one()
+    return GenerationSnapshot.from_row(row, work=work, now=now)
+
+
+def has_active_background_job(session: Session, conversation_id: uuid.UUID) -> bool:
+    """Queued or running background work. A paused job blocks nothing."""
+    statement = select(Generation.id).where(
+        Generation.conversation_id == conversation_id,
+        Generation.submission_key.is_not(None),
+        Generation.status.in_(tuple(ACTIVE_STATUSES)),
+    )
+    return session.execute(statement.limit(1)).first() is not None
 
 
 class GenerationRepository(RepositorySessionMixin):
@@ -74,27 +128,11 @@ class GenerationRepository(RepositorySessionMixin):
         """
 
         def work(session: Session) -> GenerationSnapshot:
-            row = session.execute(
-                insert(Generation)
-                .values(
-                    id=uuid.uuid4(),
-                    logical_turn_id=command.logical_turn_id,
-                    checkpoint_thread_id=command.checkpoint_thread_id,
-                    user_id=command.user_id,
-                    conversation_id=command.conversation_id,
-                    status=GenerationStatus.STARTING,
-                    version=1,
-                    execution_epoch=0,
-                    active_agent_id=command.active_agent_id,
-                    continuation_available=False,
-                    # Stamped here rather than taken from the command: the
-                    # producer is whichever process is doing the writing, and
-                    # a caller able to name someone else's could have its rows
-                    # reclaimed out from under it.
-                    producer_token=current_producer_token(),
-                )
-                .returning(*_RETURNED)
-            ).one()
+            # The producer is stamped here rather than taken from the command:
+            # it is whichever process is doing the writing, and a caller able
+            # to name someone else's could have its rows reclaimed out from
+            # under it.
+            row = insert_generation(session, command, producer_token=current_producer_token())
             session.commit()
             return GenerationSnapshot.from_row(row)
 
@@ -116,7 +154,7 @@ class GenerationRepository(RepositorySessionMixin):
                     Generation.conversation_id == conversation_id,
                 )
             ).first()
-            return None if row is None else GenerationSnapshot.from_row(row)
+            return None if row is None else read_snapshot(session, row)
 
         return await self._arun(work)
 
@@ -181,7 +219,7 @@ class GenerationRepository(RepositorySessionMixin):
                     Generation.conversation_id == conversation_id,
                 )
             ).first()
-            return None if row is None else GenerationSnapshot.from_row(row)
+            return None if row is None else read_snapshot(session, row)
 
         return await self._arun(work)
 
@@ -221,15 +259,15 @@ class GenerationRepository(RepositorySessionMixin):
                 .values(**values, version=Generation.version + 1, updated_at=_now())
                 .returning(*_RETURNED)
             ).first()
+            snapshot = None if row is None else read_snapshot(session, row)
             session.commit()
-            if row is None:
+            if snapshot is None:
                 logger.info(
                     "Generation %s not transitioned: version %s or status no longer matched",
                     generation_id,
                     expected_version,
                 )
-                return None
-            return GenerationSnapshot.from_row(row)
+            return snapshot
 
         return await self._arun(work)
 

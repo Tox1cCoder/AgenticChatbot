@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import contextlib
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -97,6 +97,29 @@ class MessageCreate(BaseModel):
     @classmethod
     def _normalize_model_request(cls, value: Any) -> dict[str, Any] | None:
         return normalize_message_model_request(value)
+
+
+class BackgroundSubmit(MessageCreate):
+    """One send to be answered in the background.
+
+    The same message an interactive send carries, plus the key that names the
+    intent. A client generates the key once per send and repeats it on every
+    retry; the server answers every repeat with the job the first one created.
+    """
+
+    role: Literal[MessageRole.user] = Field(
+        default=MessageRole.user, description="Always a user message"
+    )
+    idempotency_key: str = Field(
+        ..., min_length=8, max_length=160, description="Identifies this send across retries"
+    )
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def _key_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("idempotencyKey must not be blank")
+        return value
 
 
 class MessageUpdate(BaseModel):
@@ -366,5 +389,22 @@ class GenerationSnapshotResponse(BaseModel):
     phase: str | None = None
     updated_at: datetime | None = None
     pending_action: PendingActionResponse | None = None
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+class BackgroundJobResponse(GenerationSnapshotResponse):
+    """A background job, and where to read its state from now on."""
+
+    status_url: str
+
+
+class BackgroundJobPage(BaseModel):
+    """Recent background jobs, newest first."""
+
+    items: list[BackgroundJobResponse]
+    next_before: UUID | None = Field(
+        default=None, description="Pass as `before` for the next page; null on the last one"
+    )
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)

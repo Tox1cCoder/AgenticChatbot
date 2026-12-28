@@ -28,7 +28,13 @@ from app.ai.workflow.errors import (
     workflow_error_payload,
 )
 from app.core.config import settings
-from app.core.exceptions import CustomHTTPException, PauseReason
+from app.core.exceptions import (
+    AuthorizationException,
+    ConversationTurnConflictError,
+    CustomHTTPException,
+    PauseReason,
+    ResourceNotFoundException,
+)
 from app.core.response_constants import (
     ERROR_RESPONSE_AFTER_RESUME,
     NO_RESPONSE_GENERATED,
@@ -521,6 +527,7 @@ class MessageService(IMessageService):
         web_image_service=None,
         turn_coordinator: ConversationTurnCoordinator | None = None,
         generation_control_service: Any | None = None,
+        background_generation_repository: Any | None = None,
         project_context_service: Any | None = None,
         fork_memory_preparer: Any | None = None,
     ):
@@ -547,6 +554,8 @@ class MessageService(IMessageService):
         # when the command lands on a different worker than the stream, and
         # Continue resume the exact checkpoint a pause left behind.
         self.generation_control_service = generation_control_service
+        # Lets a foreground entry point see background work before it writes.
+        self.background_generation_repository = background_generation_repository
         # Resolves project instructions into the system prompt when wired;
         # None preserves plain persona-only behavior.
         self.project_context_service = project_context_service
@@ -565,6 +574,55 @@ class MessageService(IMessageService):
         cannot pass unnoticed.
         """
         return getattr(self, "generation_control_service", None)
+
+    async def _arefuse_during_background_work(
+        self, conversation_id: UUID, *, request_id: str
+    ) -> None:
+        """Refuse a foreground turn while a background one owns the conversation.
+
+        A background job does not hold the turn lock, which would tie up a
+        connection for as long as it is queued. Without this check the turn
+        would save the user's message and only then lose on the lifecycle index,
+        leaving a question in the history that nobody is going to answer.
+        """
+        repository = getattr(self, "background_generation_repository", None)
+        if repository is None or not await repository.ahas_active(conversation_id):
+            return
+        raise WorkflowRoutingException(
+            workflow_error(
+                "conversation_turn_conflict",
+                request_id=request_id,
+                details={"reason": "background_generation_active"},
+            )
+        )
+
+    async def _abackground_control_event(
+        self, action: str, *, user_id: UUID, conversation_id: UUID, **identity: Any
+    ) -> V3StreamEvent | None:
+        """The refusal for streaming control of a background job, or ``None``.
+
+        Its worker is elsewhere, so a stream opened here would run the graph a
+        second time. The refusal names the route that does work.
+        """
+        repository = getattr(self, "background_generation_repository", None)
+        if repository is None:
+            return None
+        job = await repository.afind_owned(
+            user_id=user_id, conversation_id=conversation_id, **identity
+        )
+        if job is None:
+            return None
+        return make_event(
+            "error",
+            sequence=0,
+            conversation_id=str(conversation_id),
+            data={
+                "error": "This turn runs in the background and is controlled over JSON.",
+                "error_code": "background_control_required",
+                "status_code": 409,
+                "control_url": f"/messages/background/{job.generation_id}/{action}",
+            },
+        )
 
     async def _astart_generation(
         self,
@@ -1998,6 +2056,12 @@ class MessageService(IMessageService):
         await self.conversation_validation_utils.avalidate_conversation_access(
             user_id, message_create_data.conversation_id
         )
+        try:
+            await self._arefuse_during_background_work(
+                message_create_data.conversation_id, request_id=str(uuid4())
+            )
+        except WorkflowRoutingException as exc:
+            raise ConversationTurnConflictError from exc
 
         message_entity = MessageFactory.create_from_schema_with_role(
             message_create_data, message_create_data.role
@@ -2163,6 +2227,9 @@ class MessageService(IMessageService):
         # token but every other in-flight stream sharing the event loop.
         await self.conversation_validation_utils.avalidate_conversation_access(
             user_id, message_create_data.conversation_id
+        )
+        await self._arefuse_during_background_work(
+            message_create_data.conversation_id, request_id=str(bot_message_id)
         )
 
         # Create and persist the user message
@@ -3267,6 +3334,16 @@ class MessageService(IMessageService):
             interrupt_id=interrupt_id,
             bot_message_id=bot_message_id,
         )
+        refusal = await self._abackground_control_event(
+            "resume",
+            user_id=user_id,
+            conversation_id=conversation_id,
+            checkpoint_thread_id=thread_id,
+        )
+        if refusal is not None:
+            yield refusal
+            return
+        await self._arefuse_during_background_work(conversation_id, request_id=thread_id)
 
         fetched_interrupt_record = self._validate_and_claim_interrupt_resume(
             thread_id=thread_id,
@@ -3912,6 +3989,19 @@ class MessageService(IMessageService):
             GenerationControlError,
         )
 
+        refusal = await self._abackground_control_event(
+            "continue",
+            user_id=user_id,
+            conversation_id=conversation_id,
+            generation_id=generation_id,
+        )
+        if refusal is not None:
+            yield refusal
+            return
+        await self._arefuse_during_background_work(
+            conversation_id, request_id=str(bot_message_id)
+        )
+
         control = self._generation_control()
         try:
             # Run to completion: the lease commits `continuing` before it
@@ -4429,7 +4519,12 @@ class MessageService(IMessageService):
         control = self._generation_control()
         if control is None:
             return None
-        self.conversation_validation_utils.validate_conversation_access(user_id, conversation_id)
+        try:
+            self.conversation_validation_utils.validate_conversation_access(
+                user_id, conversation_id
+            )
+        except (AuthorizationException, ResourceNotFoundException):
+            return None
         return await control.aget_snapshot(
             generation_id=generation_id,
             user_id=user_id,

@@ -401,6 +401,14 @@ class MessageRepository(RepositorySessionMixin):
         self._publish_compaction_notification(message)
         return message
 
+    def insert_in_session(self, session: Session, message_data: dict[str, Any]) -> Message:
+        """Insert a message in the caller's transaction.
+
+        For work that must commit a message together with other rows. The caller
+        commits, and then publishes whatever follows from an assistant message.
+        """
+        return self._compaction_repository.insert_message(session, message_data)
+
     async def acreate(self, input_schema: MessageCreate) -> Message:
         """Async twin of :meth:`create`.
 

@@ -1,4 +1,11 @@
 from .auth import AuthenticationException, AuthorizationException, TokenExpiredException
+from .background import (
+    AttachmentNotFoundError,
+    BackgroundUnavailableError,
+    ConversationTurnConflictError,
+    IdempotencyKeyConflictError,
+    InvalidAttachmentError,
+)
 from .custom_agent import (
     CustomAgentForbiddenError,
     CustomAgentInUseError,
@@ -25,6 +32,11 @@ from .validation import FileValidationError, ValidationException
 
 __all__ = [
     "CustomHTTPException",
+    "AttachmentNotFoundError",
+    "BackgroundUnavailableError",
+    "ConversationTurnConflictError",
+    "IdempotencyKeyConflictError",
+    "InvalidAttachmentError",
     "AuthenticationException",
     "AuthorizationException",
     "TokenExpiredException",

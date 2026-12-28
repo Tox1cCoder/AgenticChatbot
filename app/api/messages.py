@@ -11,7 +11,11 @@ from fastapi.responses import StreamingResponse
 from app.core.dependency_injection import AppAutoInjector
 from app.core.exceptions import CustomHTTPException
 from app.interfaces.message_service_interface import IMessageService
+from app.schemas.generation import GenerationSnapshot
 from app.schemas.message import (
+    BackgroundJobPage,
+    BackgroundJobResponse,
+    BackgroundSubmit,
     ContinueGenerationRequest,
     GenerationSnapshotResponse,
     InterruptResumeRequest,
@@ -22,6 +26,7 @@ from app.schemas.message import (
 from app.schemas.pagination import MessagePaginationParams
 from app.schemas.responses import ApiResponse
 from app.schemas.responses.paginated_response import PaginatedApiResponse
+from app.services.background_generation import BackgroundGenerationService
 from app.services.event_streaming.events import V3StreamEvent
 from app.services.event_streaming.internal_sse import legacy_event_from_v3
 from app.services.message_service import _client_error_text
@@ -271,6 +276,63 @@ async def _stop_generation_result(
         expected_version=expected_version,
     )
     return message_service._legacy_stop_result(settled, user_id=user_id)
+
+
+def _background_job(snapshot: GenerationSnapshot) -> BackgroundJobResponse:
+    return BackgroundJobResponse(
+        **snapshot.model_dump(),
+        status_url=(
+            f"/messages/generations/{snapshot.generation_id}"
+            f"?conversation_id={snapshot.conversation_id}"
+        ),
+    )
+
+
+@router.post(
+    "/background",
+    response_model=ApiResponse[BackgroundJobResponse],
+    status_code=status.HTTP_202_ACCEPTED,
+)
+@AppAutoInjector.auto_inject()
+async def submit_background_message(
+    submission: BackgroundSubmit,
+    background_service: BackgroundGenerationService,
+    user_id: UUID,
+) -> ApiResponse:
+    """Accept a message to be answered without a connection to hold it.
+
+    ``202`` means the send is stored and will run; it says nothing about the
+    answer. Poll ``statusUrl``. Repeating the request with the same
+    ``idempotencyKey`` returns the same job, finished or not; the same key with
+    other inputs is a ``409``.
+    """
+    snapshot = await background_service.submit(user_id=user_id, request=submission)
+    return ApiResponse(
+        success=True, message="Accepted for background work", data=_background_job(snapshot)
+    )
+
+
+@router.get("/background", response_model=ApiResponse[BackgroundJobPage])
+@AppAutoInjector.auto_inject()
+async def list_background_messages(
+    conversation_id: UUID,
+    background_service: BackgroundGenerationService,
+    user_id: UUID,
+    limit: int = Query(default=20, ge=1, le=100),
+    before: UUID | None = None,
+) -> ApiResponse:
+    """Recent background jobs in a conversation, newest first, in any state."""
+    page = await background_service.recent(
+        user_id=user_id, conversation_id=conversation_id, limit=limit, before=before
+    )
+    return ApiResponse(
+        success=True,
+        message="Background jobs",
+        data=BackgroundJobPage(
+            items=[_background_job(snapshot) for snapshot in page.items],
+            next_before=page.next_before,
+        ),
+    )
 
 
 @router.get(

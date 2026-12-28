@@ -531,6 +531,14 @@ class Settings(BaseSettings):
             "cannot starve the sync repositories."
         ),
     )
+    background_chat_enabled: bool = Field(
+        default=False,
+        description=(
+            "Accept new background chat submissions. Off refuses new keys only: "
+            "jobs already accepted keep running and stay readable and controllable. "
+            "Turn on once a chat worker and Celery Beat are running."
+        ),
+    )
     image_generator_tool_model: str = Field(
         default="gemini-3-flash-preview",
         description="Gemini model identifier used for image-agent tool calling",

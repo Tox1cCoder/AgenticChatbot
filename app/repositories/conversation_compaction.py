@@ -343,6 +343,13 @@ class ConversationCompactionRepository(RepositorySessionMixin):
         Session-taking body shared by :meth:`persist_message` and
         :meth:`apersist_message`. Runs unchanged under ``AsyncSession.run_sync``.
         """
+        message = self.insert_message(session, message_data)
+        session.commit()
+        session.expunge(message)
+        return message
+
+    def insert_message(self, session: Session, message_data: Mapping[str, Any]) -> Message:
+        """Insert a message in the caller's transaction, which the caller commits."""
         data = dict(message_data)
         conversation_id = data["conversation_id"]
         data.pop("sequence", None)
@@ -370,8 +377,6 @@ class ConversationCompactionRepository(RepositorySessionMixin):
                     reopen=False,
                 )
             )
-        session.commit()
-        session.expunge(message)
         return message
 
     def persist_message(self, message_data: Mapping[str, Any]) -> Message:
