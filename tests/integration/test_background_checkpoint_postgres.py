@@ -308,7 +308,9 @@ async def test_a_worker_finishing_after_a_takeover_records_no_result(chat, pool)
 
     class LosesTheJob(RecordingWorkerRuntime):
         async def run(self, task, state, writer=None):
-            _taken_over(chat, lease)
+            # Off this loop, as another process would do it: a checkpoint being saved
+            # on the loop can hold the row's lock.
+            await asyncio.to_thread(_taken_over, chat, lease)
             return await super().run(task, state, writer)
 
     graph = _build_graph(saver, LosesTheJob(done))
