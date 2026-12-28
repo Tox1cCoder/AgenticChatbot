@@ -24,12 +24,14 @@ from app.factories.message_factory import MessageFactory
 from app.models.conversation import Conversation
 from app.models.generation import (
     APPROVAL_PAUSE_REASON,
+    BUDGET_PAUSE_REASON,
     DEVICE_PAUSE_REASON,
     REVIEW_BLOCK_REASON,
     Generation,
     GenerationStatus,
     GenerationWork,
 )
+from app.models.hitl_interrupt import HITLInterruptStatus
 from app.models.message import Message
 from app.models.tool_execution_receipt import UNDECIDED_RECEIPTS, ToolExecutionReceipt
 from app.repositories.conversation_compaction import ConversationCompactionRepository
@@ -41,6 +43,7 @@ __all__ = [
     "DeviceReconnect",
     "HeldJob",
     "TurnReply",
+    "close_reply",
     "end",
     "lock_conversation_of",
     "publish",
@@ -51,6 +54,22 @@ __all__ = [
 
 COMPLETED_REASON = "completed"
 CONTINUED_REASON = "continued"
+
+STOPPED_TEXT = "This task was stopped before it finished."
+FAILED_TEXT = "This task ended before it finished."
+
+#: What a saved reply says about a pause, and must not say once it is over.
+_PAUSE_KEYS = frozenset(
+    {
+        "continuable",
+        "interrupt",
+        "next",
+        "pause_reason",
+        "paused",
+        "pending_tool_calls",
+        "waiting_for_device",
+    }
+)
 
 
 def _nothing(_session: Session, _metadata: dict[str, Any]) -> None:
@@ -168,6 +187,14 @@ def publish(
     generation.assistant_message_id = message_id
     generation.active_agent_id = reply.active_agent_id or generation.active_agent_id
     _clear_pending(generation, work)
+    # The turn got past the question it was given an answer to.
+    HITLInterruptRepository.close_in_session(
+        session,
+        generation.checkpoint_thread_id,
+        HITLInterruptStatus.RESOLVING,
+        HITLInterruptStatus.RESOLVED,
+        resolution_source="user",
+    )
     if undecided:
         end(held, GenerationStatus.COMPLETED_PARTIAL, REVIEW_BLOCK_REASON, needs_review=True)
     elif isinstance(reply.pause, ApprovalRequest):
@@ -194,7 +221,7 @@ def publish(
         work.interrupt_id = waits[0]
         work.pending_interrupt_ids = waits
     elif isinstance(reply.pause, ContinuationOffer):
-        _park(held, "execution_budget_exhausted", message_id, reply.checkpoint_id)
+        _park(held, BUDGET_PAUSE_REASON, message_id, reply.checkpoint_id)
         generation.continuation_available = True
         generation.continuation_id = uuid.uuid4()
         generation.execution_epoch = reply.pause.execution_epoch
@@ -232,6 +259,32 @@ def write_review_notice(
     content, metadata = _review_reply(session, generation, undecided)
     generation.assistant_message_id = _save_reply(
         session, messages, generation, content, metadata
+    )
+
+
+def close_reply(
+    session: Session,
+    messages: ConversationCompactionRepository,
+    generation: Generation,
+    note: str = "",
+    **facts: Any,
+) -> None:
+    """Take a pause out of the saved reply, if there is a reply.
+
+    What it said of the answer stays. When it said nothing, ``note`` takes its place.
+    """
+    saved = session.get(Message, generation.reserved_reply_id)
+    if saved is None:
+        return
+    before = saved.message_metadata or {}
+    metadata = {key: value for key, value in before.items() if key not in _PAUSE_KEYS}
+    # The text of a wait is about the wait.
+    content = "" if "waiting_for_device" in before else saved.content
+    messages.rewrite_message(
+        session,
+        saved.id,
+        content=content if content.strip() else note,
+        metadata={**metadata, "partial": True, **facts},
     )
 
 

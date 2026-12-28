@@ -183,6 +183,10 @@ class BackgroundJob(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict)
     attachments: list[dict[str, Any]] = Field(default_factory=list)
     recovery_count: int = 0
+    active_agent_id: str | None = None
+    research_accounting: dict[str, Any] | None = None
+    #: Ciphertext of the answer to the pause this operation resumes from.
+    pending_decision: str | None = Field(default=None, repr=False)
 
     @classmethod
     def from_rows(cls, lease: BackgroundLease, generation: Any, work: Any) -> BackgroundJob:
@@ -197,6 +201,9 @@ class BackgroundJob(BaseModel):
             options=dict(work.options or {}),
             attachments=list(work.attachments or []),
             recovery_count=work.recovery_count,
+            active_agent_id=generation.active_agent_id,
+            research_accounting=generation.research_accounting,
+            pending_decision=work.pending_decision,
         )
 
 

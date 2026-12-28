@@ -67,9 +67,13 @@ class Script:
     before: Callable[[str], Any] = lambda _step: None
     #: When set, the turn runs out of budget with this text.
     partial: dict[str, Any] | None = None
+    #: And again after each Continue, with these.
+    partials: list[dict[str, Any]] = field(default_factory=list)
 
     asked: list[str] = field(default_factory=list)
     worked: list[str] = field(default_factory=list)
+    #: What each budget pause was answered with.
+    resumed: list[Any] = field(default_factory=list)
     answered: int = 0
 
 
@@ -103,8 +107,10 @@ def _turn_graph(script: Script, saver: Any, **_: Any) -> Any:
         return await model(state)
 
     async def validate_output(state):
-        if script.partial is not None:
-            interrupt({"type": "execution_budget_exhausted", **script.partial})
+        for partial in [script.partial, *script.partials]:
+            if partial is not None:
+                answer = interrupt({"type": "execution_budget_exhausted", **partial})
+                script.resumed.append(answer)
         return {}
 
     async def finalize(state):

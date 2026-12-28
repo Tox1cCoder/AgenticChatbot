@@ -26,6 +26,11 @@ from app.models.generation import GenerationStatus
 from app.schemas.generation import GenerationSnapshot
 from app.schemas.message import BackgroundSubmit
 from app.services.background_generation import RecentJobs, submission_digest
+from app.services.generation_control_service import (
+    GenerationNotFound,
+    IllegalTransition,
+    StaleCommand,
+)
 from app.utils.exception_handler import register_exception_handlers
 from client_backend.api import common as sidecar_common
 from client_backend.api import messages as sidecar_messages
@@ -55,7 +60,20 @@ class _Jobs:
     def __init__(self) -> None:
         self.submitted: list[tuple[UUID, BackgroundSubmit]] = []
         self.listed: list[dict[str, Any]] = []
+        self.commands: list[tuple[str, UUID, UUID, Any]] = []
         self.error: Exception | None = None
+
+    async def resume(self, *, user_id: UUID, generation_id: UUID, request: Any) -> Any:
+        return self._command("resume", user_id, generation_id, request)
+
+    async def continue_(self, *, user_id: UUID, generation_id: UUID, request: Any) -> Any:
+        return self._command("continue", user_id, generation_id, request)
+
+    def _command(self, *command: Any) -> GenerationSnapshot:
+        if self.error is not None:
+            raise self.error
+        self.commands.append(command)
+        return _snapshot()
 
     async def submit(self, *, user_id: UUID, request: BackgroundSubmit) -> GenerationSnapshot:
         if self.error is not None:
@@ -257,6 +275,69 @@ def test_an_invalid_submission_is_refused_before_the_service(server, jobs, broke
 
     assert response.status_code == 422
     assert jobs.submitted == []
+
+
+# --- answering a parked job ----------------------------------------------------
+
+COMMAND = {
+    "conversationId": str(CONVERSATION_ID),
+    "expectedVersion": 4,
+    "idempotencyKey": "answer-intent-0001",
+}
+RESUME = {
+    **COMMAND,
+    "interruptId": "interrupt-1",
+    "decisions": [{"type": "approve", "toolCallId": "call-1"}],
+}
+CONTINUE = {**COMMAND, "continuationId": str(UUID(int=9))}
+COMMANDS = pytest.mark.parametrize(("name", "body"), [("resume", RESUME), ("continue", CONTINUE)])
+
+
+def _path(name: str) -> str:
+    return f"/messages/background/{GENERATION_ID}/{name}"
+
+
+@COMMANDS
+def test_an_accepted_command_is_a_202_with_the_job(server, jobs, name, body):
+    response = server.post(_path(name), json=body)
+
+    assert response.status_code == 202
+    assert response.json()["data"]["generationId"] == str(GENERATION_ID)
+    ((asked, user_id, generation_id, request),) = jobs.commands
+    assert (asked, user_id, generation_id) == (name, UUID(int=7), GENERATION_ID)
+    assert (request.expected_version, request.idempotency_key) == (4, "answer-intent-0001")
+
+
+@COMMANDS
+@pytest.mark.parametrize(
+    ("error", "status", "code"),
+    [
+        (GenerationNotFound("gone"), 404, "GENERATION_NOT_FOUND"),
+        (StaleCommand("moved on"), 409, StaleCommand.code),
+        (IllegalTransition("not paused"), 409, IllegalTransition.code),
+        (
+            IllegalTransition("new head", detail={"reason": "conversation_moved_on"}),
+            409,
+            "conversation_moved_on",
+        ),
+    ],
+)
+def test_a_refused_command_says_why(server, jobs, name, body, error, status, code):
+    jobs.error = error
+
+    response = server.post(_path(name), json=body)
+
+    assert response.status_code == status
+    assert code in response.text
+
+
+@COMMANDS
+@pytest.mark.parametrize("missing", ["conversationId", "expectedVersion", "idempotencyKey"])
+def test_a_command_must_be_fenced_and_keyed(server, jobs, name, body, missing):
+    unfenced = {key: value for key, value in body.items() if key != missing}
+
+    assert server.post(_path(name), json=unfenced).status_code == 422
+    assert jobs.commands == []
 
 
 # --- what counts as the same send -----------------------------------------------

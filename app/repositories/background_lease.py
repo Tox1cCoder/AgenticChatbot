@@ -26,9 +26,13 @@ from app.models.generation import (
     GenerationStatus,
     GenerationWork,
 )
+from app.models.hitl_interrupt import HITLInterruptStatus
 from app.repositories.background_settlement import (
+    FAILED_TEXT,
+    STOPPED_TEXT,
     HeldJob,
     TurnReply,
+    close_reply,
     end,
     lock_conversation_of,
     publish,
@@ -37,6 +41,7 @@ from app.repositories.background_settlement import (
     write_review_notice,
 )
 from app.repositories.conversation_compaction import ConversationCompactionRepository
+from app.repositories.hitl_interrupt import HITLInterruptRepository
 from app.schemas.generation import BackgroundJob, BackgroundLease
 
 __all__ = [
@@ -45,6 +50,8 @@ __all__ = [
     "RECOVERY_REASON",
     "BackgroundLeases",
     "LeaseLost",
+    "LockedJob",
+    "lock_job",
     "require_lease",
 ]
 
@@ -62,7 +69,7 @@ class LeaseLost(Exception):
     """This worker may no longer act for the job. Nothing was written."""
 
 
-class _Held(HeldJob):
+class LockedJob(HeldJob):
     """A locked job, asked who owns it."""
 
     def owned_by(self, lease: BackgroundLease) -> bool:
@@ -73,11 +80,17 @@ class _Held(HeldJob):
         )
 
     @property
+    def leased(self) -> bool:
+        """Whether a worker may be running it at this moment."""
+        expires_at = self.work.lease_expires_at
+        return expires_at is not None and expires_at > self.now
+
+    @property
     def past_deadline(self) -> bool:
         return self.work.deadline_at is not None and self.work.deadline_at <= self.now
 
 
-def _lock(session: Session, generation_id: uuid.UUID) -> _Held | None:
+def lock_job(session: Session, generation_id: uuid.UUID) -> LockedJob | None:
     """Lock generation, then work. ``None`` for a foreground or unknown id."""
     generation = session.scalars(
         select(Generation)
@@ -94,22 +107,22 @@ def _lock(session: Session, generation_id: uuid.UUID) -> _Held | None:
     # Asked for after the locks: a clock read while waiting for them would call
     # an expired lease live.
     now = session.execute(select(func.clock_timestamp())).scalar_one()
-    return _Held(generation, work, now)
+    return LockedJob(generation, work, now)
 
 
-def require_lease(session: Session, lease: BackgroundLease) -> _Held:
+def require_lease(session: Session, lease: BackgroundLease) -> LockedJob:
     """Lock the job and prove ``lease`` may still act for it, or raise.
 
     For use inside the transaction that does the acting: the locks are what keep
     a takeover or a Stop out until that transaction ends.
     """
-    held = _lock(session, lease.generation_id)
+    held = lock_job(session, lease.generation_id)
     if held is None or not held.owned_by(lease) or held.generation.status not in WORKING_STATUSES:
         raise LeaseLost(str(lease.generation_id))
     return held
 
 
-def _extend(held: _Held) -> None:
+def _extend(held: LockedJob) -> None:
     held.work.lease_expires_at = held.now + timedelta(seconds=LEASE_SECONDS)
     # The scan finds a dead owner's job the moment its lease runs out.
     held.work.next_dispatch_at = held.work.lease_expires_at
@@ -131,7 +144,7 @@ class BackgroundLeases:
 
         def work(session: Session) -> BackgroundLease | None:
             lock_conversation_of(session, generation_id)
-            held = _lock(session, generation_id)
+            held = lock_job(session, generation_id)
             if held is None or not _is_claimable(held):
                 return None
             ending = _reason_to_end(held)
@@ -215,7 +228,7 @@ class BackgroundLeases:
 
         def work(session: Session) -> GenerationStatus | None:
             lock_conversation_of(session, lease.generation_id)
-            held = _lock(session, lease.generation_id)
+            held = lock_job(session, lease.generation_id)
             if held is None or not held.owned_by(lease):
                 return None
             ending = _reason_to_end(held) or failure
@@ -227,7 +240,7 @@ class BackgroundLeases:
 
         return await self._arun(work)
 
-    def _settle(self, session: Session, held: _Held, reason: str) -> GenerationStatus:
+    def _settle(self, session: Session, held: LockedJob, reason: str) -> GenerationStatus:
         """End a job that will produce no more output. The caller commits.
 
         A Stop that is already on record wins over any other reason to end. A
@@ -236,14 +249,26 @@ class BackgroundLeases:
         """
         generation = held.generation
         undecided = undecided_writes(session, generation)
-        if undecided:
-            write_review_notice(session, self._messages, generation, undecided)
-        if generation.status is GenerationStatus.STOP_REQUESTED:
+        stopped = generation.status is GenerationStatus.STOP_REQUESTED
+        if stopped:
             status, reason = GenerationStatus.STOPPED, "stopped"
         elif undecided:
             status = GenerationStatus.COMPLETED_PARTIAL
         else:
             status = GenerationStatus.FAILED
+        if undecided:
+            write_review_notice(session, self._messages, generation, undecided)
+        elif stopped:
+            close_reply(session, self._messages, generation, STOPPED_TEXT, stopped=True)
+        else:
+            close_reply(session, self._messages, generation, FAILED_TEXT)
+        HITLInterruptRepository.close_in_session(
+            session,
+            generation.checkpoint_thread_id,
+            HITLInterruptStatus.RESOLVING,
+            HITLInterruptStatus.FAILED,
+            resolution_source=reason,
+        )
         end(held, status, reason, needs_review=bool(undecided))
         return status
 
@@ -251,7 +276,7 @@ class BackgroundLeases:
         """Hand the job back, due now, without spending one of its recoveries."""
 
         def work(session: Session) -> bool:
-            held = _lock(session, lease.generation_id)
+            held = lock_job(session, lease.generation_id)
             if held is None or not held.owned_by(lease):
                 return False
             release(held.work, due=held.now)
@@ -289,14 +314,13 @@ class BackgroundLeases:
         return self._run(work)
 
 
-def _is_claimable(held: _Held) -> bool:
-    work = held.work
-    if held.generation.status not in ACTIVE_STATUSES or work.next_dispatch_at is None:
+def _is_claimable(held: LockedJob) -> bool:
+    if held.generation.status not in ACTIVE_STATUSES or held.work.next_dispatch_at is None:
         return False
-    return work.lease_expires_at is None or work.lease_expires_at <= held.now
+    return not held.leased
 
 
-def _reason_to_end(held: _Held) -> str | None:
+def _reason_to_end(held: LockedJob) -> str | None:
     if held.generation.status is GenerationStatus.STOP_REQUESTED:
         return "stopped"
     if held.past_deadline:

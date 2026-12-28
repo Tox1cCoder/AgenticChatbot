@@ -10,14 +10,12 @@ from __future__ import annotations
 import asyncio
 from contextlib import contextmanager
 from datetime import timedelta
-from functools import partial
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 from langchain_core.messages import AIMessage
-from langgraph.types import Command
 
 import app.ai.workflow.background_tools as background_tools
 from app.ai.client_runtime_tools import get_client_runtime_tools
@@ -32,14 +30,13 @@ from app.models.enums import MessageRole
 from app.models.generation import (
     APPROVAL_PAUSE_REASON,
     DEVICE_PAUSE_REASON,
-    Generation,
     GenerationStatus,
     GenerationWork,
-    WorkOperation,
 )
 from app.models.tool_execution_receipt import ReceiptStatus, ToolExecutionReceipt
 from app.services import client_runtime_store
 from app.services.tool_execution_receipt_service import ToolExecutionReceiptService
+from tests.background_command_support import resume
 from tests.background_effects_support import (
     Device,
     Specialist,
@@ -117,66 +114,20 @@ async def _accepted(chat: DurableChat, **submission) -> UUID:
     return snapshot.generation_id
 
 
-async def _run(chat: DurableChat, generation_id: UUID, script: Specialist, answer=None) -> str:
-    """One worker process, from its start to its end. ``answer`` resolves the pause it finds."""
+async def _run(chat: DurableChat, generation_id: UUID, script: Specialist) -> str:
+    """One worker process, from its start to its end."""
     async with worker(chat, script, specialist_graph) as process:
-        if answer is not None:
-            ai_service = process.messages.ai_service
-            ai_service.advance_turn = partial(ai_service.advance_turn, answer=answer)
         return await process.run(generation_id)
 
 
-async def _crash(
-    chat: DurableChat, generation_id: UUID, script: Specialist, answer=None
-) -> None:
+async def _crash(chat: DurableChat, generation_id: UUID, script: Specialist) -> None:
     """A worker that dies, and the time until anybody notices."""
     with pytest.raises(BaseException) as died:
-        await _run(chat, generation_id, script, answer)
+        await _run(chat, generation_id, script)
     assert died.group_contains(Crash)
     past = chat.database_now() - timedelta(seconds=1)
     chat.set(GenerationWork, generation_id, lease_expires_at=past, next_dispatch_at=past)
     reset_deferred_tool_state()
-
-
-def _queue_again(chat: DurableChat, generation_id: UUID) -> None:
-    """What accepting the user's decision does to the job."""
-    chat.set(Generation, generation_id, status=GenerationStatus.CONTINUING)
-    chat.set(
-        GenerationWork,
-        generation_id,
-        operation=WorkOperation.RESUME,
-        next_dispatch_at=chat.database_now(),
-        deadline_at=None,
-        recovery_count=0,
-    )
-
-
-def _decide(kind: str = "approve", **overrides):
-    """A person's decision about every call in the pause, as the API records it."""
-
-    def answer(state):
-        if state.approval is None:
-            return None
-        payload = state.approval.to_interrupt_payload()
-        provenance = (payload.get("metadata") or {}).get("tool_provenance") or {}
-        decisions = [
-            {
-                "type": kind,
-                "tool_call_id": call_id,
-                "tool_instance_id": provenance.get(call_id, {}).get("tool_instance_id"),
-                **overrides,
-            }
-            for call_id in (request["id"] for request in payload["action_requests"])
-        ]
-        return Command(resume=dict.fromkeys(state.approval.interrupt_ids, decisions))
-
-    return answer
-
-
-def _device_is_back(state):
-    if state.device is None:
-        return None
-    return Command(resume=dict.fromkeys(state.device.interrupt_ids, True))
 
 
 def _once(action):
@@ -502,11 +453,11 @@ async def test_an_approved_write_runs_once_in_another_worker(chat):
     await _paused_for_approval(chat, script, generation_id)
     assert world == []
 
-    _queue_again(chat, generation_id)
+    await resume(chat, generation_id)
     # The decision stays with the job until its turn gets somewhere, so the worker
     # that takes over has it too.
-    await _crash(chat, generation_id, script, answer=_decide())
-    assert await _run(chat, generation_id, script, answer=_decide()) == "finished"
+    await _crash(chat, generation_id, script)
+    assert await _run(chat, generation_id, script) == "finished"
 
     assert world == ["hello"]
     assert _reply(chat).content == "It is done."
@@ -518,9 +469,8 @@ async def test_a_rejected_write_is_never_sent(chat):
     generation_id = await _accepted(chat)
     await _paused_for_approval(chat, script, generation_id)
 
-    _queue_again(chat, generation_id)
-    refusal = _decide("reject", message="No.")
-    assert await _run(chat, generation_id, script, answer=refusal) == "finished"
+    await resume(chat, generation_id, "reject", args={"message": "No."})
+    assert await _run(chat, generation_id, script) == "finished"
     assert world == []
     assert _receipts(chat) == []
 
@@ -531,9 +481,8 @@ async def test_an_edited_write_is_sent_as_the_person_wrote_it(chat):
     generation_id = await _accepted(chat)
     await _paused_for_approval(chat, script, generation_id)
 
-    _queue_again(chat, generation_id)
-    edit = _decide("edit", args={"text": "goodbye"})
-    assert await _run(chat, generation_id, script, answer=edit) == "finished"
+    await resume(chat, generation_id, "edit", args={"text": "goodbye"})
+    assert await _run(chat, generation_id, script) == "finished"
     assert world == ["goodbye"]
 
 
@@ -549,18 +498,19 @@ async def test_an_approval_is_for_the_connection_that_was_shown(chat, device):
     await device.connect()
 
     # Approved as it was shown: for a connection that is gone. So it asks again.
-    shown_before = {"tool_instance_id": "the-old-connection"}
-    _queue_again(chat, generation_id)
-    await _run(chat, generation_id, script, answer=_decide(**shown_before))
+    await resume(chat, generation_id)
+    await _run(chat, generation_id, script)
     assert _pause_reason(chat, generation_id) == APPROVAL_PAUSE_REASON
     assert device.received == []
 
-    _queue_again(chat, generation_id)
-    assert await _run(chat, generation_id, script, answer=_decide()) == "finished"
+    await resume(chat, generation_id)
+    assert await _run(chat, generation_id, script) == "finished"
     assert [request.arguments for request in device.received] == [{"text": "hello"}]
 
 
-async def test_a_connection_made_after_the_approval_does_not_inherit_it(chat, device):
+async def test_a_connection_made_after_the_approval_does_not_inherit_it(
+    chat, device, monkeypatch
+):
     """Nobody can be asked about a device that is away, so it is noticed at the call."""
     generation_id, script = await _device_turn(
         chat, device, policy=approval_for("client__files__save_file")
@@ -568,14 +518,18 @@ async def test_a_connection_made_after_the_approval_does_not_inherit_it(chat, de
     await _paused_for_approval(chat, script, generation_id)
     await device.disconnect()
 
-    def approve_and_return(state):
-        asyncio.get_running_loop().call_later(
-            0.05, lambda: asyncio.ensure_future(device.connect())
-        )
-        return _decide()(state)
+    wait = background_tools.BackgroundToolGate._wait_for_device
 
-    _queue_again(chat, generation_id)
-    await _run(chat, generation_id, script, answer=approve_and_return)
+    async def come_back_during_the_wait(gate, call):
+        await device.connect()
+        await wait(gate, call)
+
+    monkeypatch.setattr(
+        background_tools.BackgroundToolGate, "_wait_for_device", come_back_during_the_wait
+    )
+
+    await resume(chat, generation_id)
+    await _run(chat, generation_id, script)
 
     assert device.received == []
     assert script.shown == [background_tools.APPROVED_CONNECTION_GONE_TEXT]
@@ -656,8 +610,8 @@ async def test_a_device_that_left_before_the_call_pauses_the_turn(chat, device):
     assert _receipts(chat) == []
 
     await device.connect()
-    _queue_again(chat, generation_id)
-    assert await _run(chat, generation_id, script, answer=_device_is_back) == "finished"
+    await resume(chat, generation_id, None)
+    assert await _run(chat, generation_id, script) == "finished"
     assert len(device.received) == 1
 
 
@@ -667,13 +621,13 @@ async def test_a_turn_resumed_while_the_device_is_still_away_waits_again(chat, d
     await _run(chat, generation_id, script)
 
     # The device drops out again between the user's click and the worker.
-    _queue_again(chat, generation_id)
-    await _run(chat, generation_id, script, answer=_device_is_back)
+    await resume(chat, generation_id, None)
+    await _run(chat, generation_id, script)
     assert _pause_reason(chat, generation_id) == DEVICE_PAUSE_REASON
 
     await device.connect()
-    _queue_again(chat, generation_id)
-    assert await _run(chat, generation_id, script, answer=_device_is_back) == "finished"
+    await resume(chat, generation_id, None)
+    assert await _run(chat, generation_id, script) == "finished"
     assert len(device.received) == 1
 
 
@@ -729,8 +683,8 @@ async def test_a_write_does_not_overtake_one_that_waits_for_the_device(chat, dev
     assert world == []
 
     await device.connect()
-    _queue_again(chat, generation_id)
-    assert await _run(chat, generation_id, script, answer=_device_is_back) == "finished"
+    await resume(chat, generation_id, None)
+    assert await _run(chat, generation_id, script) == "finished"
     assert world == ["first", "second"]
 
 
@@ -756,8 +710,8 @@ async def test_a_skill_that_only_reads_is_loaded_again_after_a_crash(chat, devic
     await _run(chat, generation_id, script)
     assert _pause_reason(chat, generation_id) == DEVICE_PAUSE_REASON
     await device.connect()
-    _queue_again(chat, generation_id)
-    assert await _run(chat, generation_id, script, answer=_device_is_back) == "finished"
+    await resume(chat, generation_id, None)
+    assert await _run(chat, generation_id, script) == "finished"
 
     assert script.shown == ["Write it in the past tense."]
     assert _receipts(chat) == []
@@ -829,6 +783,6 @@ async def test_a_tool_found_by_search_can_be_approved_in_another_process(chat):
     await _paused_for_approval(chat, script, generation_id)
 
     reset_deferred_tool_state()
-    _queue_again(chat, generation_id)
-    assert await _run(chat, generation_id, script, answer=_decide()) == "finished"
+    await resume(chat, generation_id)
+    assert await _run(chat, generation_id, script) == "finished"
     assert world == ["hello"]

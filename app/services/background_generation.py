@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from uuid import UUID
 
+from app.ai.utils import build_interrupt_resume_payload
 from app.ai.workflow.contracts import WorkflowRoutingException
 from app.ai.workflow.state import build_checkpoint_thread_id
 from app.core.exceptions import (
@@ -23,21 +24,37 @@ from app.core.exceptions import (
     AuthorizationException,
     BackgroundUnavailableError,
     ConversationTurnConflictError,
+    CustomHTTPException,
     IdempotencyKeyConflictError,
     InvalidAttachmentError,
     ResourceNotFoundException,
 )
 from app.factories.message_factory import MessageFactory
+from app.models.generation import GenerationCommandAction
+from app.repositories.background_commands import (
+    ActiveTurnExists,
+    ApprovalExpired,
+    CommandKeyReused,
+    CommandOutcome,
+    ControlCommand,
+    ParkedJob,
+)
 from app.repositories.background_generation import (
     AcceptedSubmission,
-    ActiveTurnExists,
     AttachmentMissing,
     ConversationMissing,
     NewSubmission,
 )
 from app.schemas.generation import GenerationSnapshot
-from app.schemas.message import BackgroundSubmit
+from app.schemas.message import (
+    BackgroundContinueRequest,
+    BackgroundResumeRequest,
+    BackgroundSubmit,
+)
+from app.schemas.workflow import InterruptDecision
+from app.services.background_answer import AcceptedAnswer, fingerprint
 from app.services.chat_image_service import StagedImage
+from app.services.message_service import MessageService
 from app.utils.cancellation import run_to_completion
 
 logger = logging.getLogger(__name__)
@@ -100,8 +117,51 @@ def submission_digest(request: BackgroundSubmit) -> str:
         "attachments": [_attachment_identity(item) for item in request.attachments or []],
         "options": _turn_options(request),
     }
-    canonical = json.dumps(semantic, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return fingerprint(semantic)
+
+
+def _command(
+    user_id: UUID,
+    generation_id: UUID,
+    request: BackgroundResumeRequest | BackgroundContinueRequest,
+    contents: dict[str, Any],
+) -> ControlCommand:
+    return ControlCommand(
+        generation_id=generation_id,
+        user_id=user_id,
+        conversation_id=request.conversation_id,
+        key=request.idempotency_key,
+        expected_version=request.expected_version,
+        fingerprint=fingerprint(contents),
+    )
+
+
+def _answer(parked: ParkedJob, decisions: list[InterruptDecision]) -> AcceptedAnswer:
+    """The user's decisions, checked against what was asked and addressed to each call."""
+    if parked.asked is None:
+        if decisions:
+            raise CustomHTTPException(
+                status_code=422,
+                detail="This job waits for a device. There is no tool call to decide on.",
+                error_code="INTERRUPT_UNKNOWN_DECISION",
+            )
+        return AcceptedAnswer.to(parked, kind="device")
+    MessageService._validate_complete_interrupt_decisions(
+        record=parked.asked, decisions=decisions
+    )
+    provenance = (parked.asked.interrupt_metadata_json or {}).get("tool_provenance") or {}
+    addressed = [
+        {
+            **decision,
+            # The connection the person saw. The worker compares it with the one it
+            # finds, and asks again when they differ.
+            "tool_instance_id": (provenance.get(decision["tool_call_id"]) or {}).get(
+                "tool_instance_id"
+            ),
+        }
+        for decision in build_interrupt_resume_payload(decisions)
+    ]
+    return AcceptedAnswer.to(parked, kind="approval", decisions=addressed)
 
 
 class BackgroundGenerationService:
@@ -117,7 +177,9 @@ class BackgroundGenerationService:
         enabled: bool,
         publisher: Callable[[UUID], Any] | None = None,
         history_invalidator: Callable[[str], Any] | None = None,
+        messages: MessageService | None = None,
     ) -> None:
+        self._messages = messages
         self._repository = repository
         self._access = conversation_validation_utils
         self._turns = turn_coordinator
@@ -143,8 +205,7 @@ class BackgroundGenerationService:
 
         accepted = await self._accept(user_id, request, digest)
         snapshot = self._replay(accepted, digest)
-        if self._invalidate_history is not None:
-            self._invalidate_history(str(request.conversation_id))
+        self._forget_history(request.conversation_id)
         await self._publish(snapshot.generation_id)
         return snapshot
 
@@ -165,6 +226,103 @@ class BackgroundGenerationService:
         return RecentJobs(
             items=items, next_before=items[-1].generation_id if len(found) > limit else None
         )
+
+    async def resume(
+        self, *, user_id: UUID, generation_id: UUID, request: BackgroundResumeRequest
+    ) -> GenerationSnapshot:
+        """Answer an approval request, or say that a device is back."""
+        decisions = build_interrupt_resume_payload(request.decisions)
+        command = _command(
+            user_id,
+            generation_id,
+            request,
+            {"interrupt_id": request.interrupt_id, "decisions": decisions},
+        )
+        asked = []
+
+        def seal(parked: ParkedJob) -> str:
+            asked.append(parked.asked)
+            return _answer(parked, request.decisions).seal()
+
+        outcome = await self._control(
+            command,
+            GenerationCommandAction.RESUME,
+            partial(
+                self._repository.aresume, command, interrupt_id=request.interrupt_id, seal=seal
+            ),
+        )
+        if request.decisions and not outcome.replayed:
+            await asyncio.to_thread(
+                self._messages._audit_interrupt_resume_decisions,
+                conversation_id=request.conversation_id,
+                user_id=user_id,
+                decisions=request.decisions,
+                interrupt_id=request.interrupt_id,
+                fetched_interrupt_record=asked[-1],
+            )
+        return outcome.snapshot
+
+    async def continue_(
+        self, *, user_id: UUID, generation_id: UUID, request: BackgroundContinueRequest
+    ) -> GenerationSnapshot:
+        """Go on with an answer that ran out of budget, in a new epoch."""
+        continuation_id = request.continuation_id
+        command = _command(
+            user_id, generation_id, request, {"continuation_id": str(continuation_id)}
+        )
+
+        def seal(parked: ParkedJob) -> str:
+            return AcceptedAnswer.to(
+                parked, kind="continue", continuation_id=continuation_id
+            ).seal()
+
+        outcome = await self._control(
+            command,
+            GenerationCommandAction.CONTINUE,
+            partial(
+                self._repository.acontinue, command, continuation_id=continuation_id, seal=seal
+            ),
+        )
+        return outcome.snapshot
+
+    async def _control(
+        self,
+        command: ControlCommand,
+        action: GenerationCommandAction,
+        apply: Callable[[], Awaitable[CommandOutcome]],
+    ) -> CommandOutcome:
+        """Run a command that sets a parked job going again.
+
+        Under the lock of the conversation's turn, because a foreground turn writes
+        the user's message before it has a row that would show it is there.
+        """
+        await self._require_access(command.user_id, command.conversation_id)
+        try:
+            outcome = await self._repository.afind_command(command, action)
+            if outcome is None:
+                async with self._turns.hold(
+                    str(command.conversation_id), request_id=command.key
+                ):
+                    outcome = await apply()
+        except CommandKeyReused as exc:
+            raise IdempotencyKeyConflictError from exc
+        except ApprovalExpired as exc:
+            self._forget_history(command.conversation_id)
+            raise CustomHTTPException(
+                status_code=410,
+                detail="This approval request has expired. Please send a new message to try again.",
+                error_code="INTERRUPT_EXPIRED",
+            ) from exc
+        except (ActiveTurnExists, WorkflowRoutingException) as exc:
+            raise ConversationTurnConflictError from exc
+        if not outcome.replayed:
+            self._forget_history(command.conversation_id)
+            await self._publish(command.generation_id)
+        return outcome
+
+    def _forget_history(self, conversation_id: UUID) -> None:
+        if self._invalidate_history is not None:
+            self._invalidate_history(str(conversation_id))
 
     async def _accept(
         self, user_id: UUID, request: BackgroundSubmit, digest: str

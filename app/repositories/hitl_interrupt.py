@@ -5,9 +5,10 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.orm import Session
 
+from app.models.generation import Generation
 from app.models.hitl_interrupt import HITLInterrupt, HITLInterruptStatus
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,28 @@ class HITLInterruptRepository:
         record.resolved_by_user_id = None
         record.resolution_source = None
         return record
+
+    @staticmethod
+    def close_in_session(
+        session: Session,
+        thread_id: str,
+        status: HITLInterruptStatus,
+        outcome: HITLInterruptStatus,
+        *,
+        resolution_source: str,
+    ) -> None:
+        """Move a turn's requests on in the caller's transaction, which the caller commits."""
+        now = datetime.now(UTC)
+        session.execute(
+            update(HITLInterrupt)
+            .where(HITLInterrupt.thread_id == thread_id, HITLInterrupt.status == status)
+            .values(
+                status=outcome,
+                resolution_source=resolution_source,
+                resolved_at=now,
+                updated_at=now,
+            )
+        )
 
     def try_transition_to_resolving(
         self,
@@ -249,6 +272,10 @@ class HITLInterruptRepository:
         Called when a sidecar reconnects with a new session to prevent stale
         interrupts from being resumed against the wrong session.
 
+        Requests of background turns are left alone. Their worker compares the
+        connection itself before it runs anything, and asks again if it changed;
+        expiring the request would end a job the user is about to answer.
+
         Returns the number of records expired.
         """
         now = datetime.now(UTC)
@@ -260,6 +287,10 @@ class HITLInterruptRepository:
                     HITLInterrupt.status == HITLInterruptStatus.PENDING,
                     HITLInterrupt.session_id != current_session_id,
                     HITLInterrupt.session_id.is_not(None),
+                    ~exists().where(
+                        Generation.checkpoint_thread_id == HITLInterrupt.thread_id,
+                        Generation.submission_key.is_not(None),
+                    ),
                 )
                 .values(
                     status=HITLInterruptStatus.EXPIRED,

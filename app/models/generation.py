@@ -67,6 +67,8 @@ __all__ = [
 APPROVAL_PAUSE_REASON = "tool_approval_required"
 DEVICE_PAUSE_REASON = "device_unavailable"
 REVIEW_BLOCK_REASON = "mutation_outcome_unknown"
+#: Why a background job waits when it can be continued. Never a block reason.
+BUDGET_PAUSE_REASON = "execution_budget_exhausted"
 
 
 class GenerationStatus(str, enum.Enum):

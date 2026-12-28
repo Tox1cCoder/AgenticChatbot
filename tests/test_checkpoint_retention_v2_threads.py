@@ -257,9 +257,15 @@ async def test_a_message_repository_failure_falls_back_to_the_conversation_threa
 
 
 class FakeBackgroundRepository:
-    def __init__(self, held=(), *, failing=False):
+    def __init__(self, held=(), *, failing=False, unanswered=()):
         self._held = set(held)
         self._failing = failing
+        self._unanswered = set(unanswered)
+
+    def end_expired_approvals(self):
+        if self._failing:
+            raise ConnectionError("database restarting")
+        self._held -= self._unanswered
 
     def held_threads(self, thread_ids):
         if self._failing:
@@ -286,6 +292,16 @@ async def test_the_checkpoint_of_an_unfinished_background_turn_is_kept():
 
     assert manager.deleted == ["finished"]
     assert counts["hitl_checkpoint_threads_deleted"] == 1
+
+
+async def test_a_job_whose_approval_expired_is_ended_before_its_checkpoint_is_collected():
+    manager = FakeCheckpointManager()
+    jobs = FakeBackgroundRepository({"unanswered", "running"}, unanswered={"unanswered"})
+    service = _background_service(manager, jobs, expired=["unanswered", "running"])
+
+    await service.cleanup_expired_and_deleted_threads(now=NOW)
+
+    assert manager.deleted == ["unanswered"]
 
 
 async def test_nothing_is_deleted_while_it_is_unknown_what_is_in_use():

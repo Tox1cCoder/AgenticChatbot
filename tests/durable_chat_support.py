@@ -9,6 +9,7 @@ doubles.
 
 from __future__ import annotations
 
+import base64
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import sessionmaker
 
 import app.models  # noqa: F401 - registers every table before create_all
+from app.core.config import settings
 from app.models.base import Base
 from app.models.chat_image import ChatImage
 from app.models.client_device import ClientDevice
@@ -53,6 +55,9 @@ from tests.database_isolation import run_on_psycopg_loop
 PNG_BASE64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 )
+
+
+ENCRYPTION_KEY = base64.urlsafe_b64encode(b"k" * 32).decode()
 
 
 def async_url(database_url: str) -> str:
@@ -231,6 +236,9 @@ def durable_chat(engines: Engines, storage_root: Path) -> Iterator[DurableChat]:
     chat = DurableChat(engines=engines, storage_root=storage_root)
     chat.seed()
     try:
-        yield chat
+        with pytest.MonkeyPatch.context() as patch:
+            # Without one, the key is looked for in the application's own database.
+            patch.setattr(settings, "model_encryption_key", ENCRYPTION_KEY)
+            yield chat
     finally:
         chat.cleanup()

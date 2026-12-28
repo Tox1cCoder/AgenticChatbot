@@ -31,9 +31,8 @@ from app.models.task_plan import TaskPlan
 from app.models.tool_execution_receipt import ReceiptStatus, ToolExecutionReceipt
 from app.models.web_image_reference import WebImageReference
 from app.repositories.background_lease import LeaseLost
-from app.schemas.generation import StopGenerationCommand
-from app.services.generation_control_bus import InMemoryGenerationControlBus
-from app.services.generation_control_service import GenerationControlService
+from app.services.background_answer import AcceptedAnswer
+from tests.background_command_support import stop
 from tests.background_turn_support import Crash, Script, worker
 from tests.durable_chat_support import PNG_BASE64, DurableChat, durable_chat, open_engines
 
@@ -486,21 +485,10 @@ async def test_a_stop_just_before_the_commit_wins(chat):
 
     async with worker(chat, Script()) as process:
         prepare = process.messages._prepare_answer
-        control = GenerationControlService(
-            repository=chat.generations, bus=InMemoryGenerationControlBus()
-        )
 
         async def stopped_meanwhile(*args, **kwargs):
             prepared = await prepare(*args, **kwargs)
-            await control.request_stop(
-                StopGenerationCommand(
-                    generation_id=generation_id,
-                    conversation_id=chat.conversation_id,
-                    user_id=chat.owner_id,
-                    idempotency_key="stop-key-0001",
-                    expected_version=chat.generation(generation_id).version,
-                )
-            )
+            await stop(chat, generation_id)
             return prepared
 
         process.messages._prepare_answer = stopped_meanwhile
@@ -600,7 +588,11 @@ async def test_a_second_pause_forgets_what_the_first_one_waited_for(chat):
         generation_id,
         interrupt_id="answered",
         pending_interrupt_ids=["answered"],
-        pending_decision="ciphertext",
+        pending_decision=AcceptedAnswer(
+            kind="approval",
+            generation_id=generation_id,
+            thread_id=chat.generation(generation_id).checkpoint_thread_id,
+        ).seal(),
     )
     script = Script(
         partial={

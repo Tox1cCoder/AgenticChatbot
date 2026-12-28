@@ -127,6 +127,7 @@ class CheckpointRetentionService:
             if thread_id:
                 expired_thread_ids.append(thread_id)
 
+        self._end_unanswered_jobs()
         counts["hitl_checkpoint_threads_deleted"] = await self.delete_threads(expired_thread_ids)
 
         soft_deleted_conversations = self.conversation_repository.get_soft_deleted()
@@ -147,6 +148,15 @@ class CheckpointRetentionService:
         )
 
         return counts
+
+    def _end_unanswered_jobs(self) -> None:
+        """End background jobs whose approval expired. Until then they hold their thread."""
+        if self.background_repository is None:
+            return
+        try:
+            self.background_repository.end_expired_approvals()
+        except Exception:
+            logger.warning("Could not end jobs with an expired approval", exc_info=True)
 
     def _turn_ids_for(self, conversation_id: str) -> list[str]:
         """Persisted user-message IDs, which are this conversation's turn IDs.

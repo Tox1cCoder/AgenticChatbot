@@ -19,6 +19,7 @@ from uuid import UUID
 
 from sqlalchemy.orm import Session
 
+from app.ai import research_budget
 from app.ai.client_runtime_tools import get_active_client_runtime_session
 from app.ai.durable_execution import CheckpointMissing, TurnState
 from app.ai.schemas import GraphStateView
@@ -39,6 +40,7 @@ from app.repositories.web_image_reference import WebImageReferenceRepository
 from app.schemas.generation import BackgroundJob
 from app.schemas.message import MessageCreate
 from app.schemas.workflow import WorkflowExecutionRequest, WorkflowResponse
+from app.services.background_answer import AcceptedAnswer, AnswerUnusable
 from app.services.background_runner import TurnFailed
 from app.services.chat_image_service import ChatImageStorageService, StagedImage
 from app.services.message_service import MessageService, _InterruptPersistContext
@@ -106,6 +108,12 @@ class BackgroundTurnExecutor:
     ) -> tuple[TurnState, WorkflowResponse | None]:
         starts = job.operation is WorkOperation.START
         try:
+            answer = AcceptedAnswer.open(job)
+        except AnswerUnusable as exc:
+            raise TurnFailed("decision_unusable") from exc
+        if job.operation is WorkOperation.CONTINUE:
+            self._remember_research(job)
+        try:
             return await self._ai.advance_turn(
                 thread_id=job.checkpoint_thread_id,
                 usage=UsageContext(
@@ -116,19 +124,43 @@ class BackgroundTurnExecutor:
                     operation="workflow",
                 ),
                 start=partial(self._request, job, question) if starts else None,
-                before_resuming=partial(self._refuse_unknown_write, job),
+                answer=answer.command_for if answer is not None else lambda _state: None,
+                before_resuming=partial(self._require_same_world, job),
             )
         except CheckpointMissing as exc:
             raise TurnFailed("checkpoint_missing") from exc
         except _DeviceAway:
             return TurnState({}, device=DeviceWait(job.options["device_id"])), None
 
-    async def _refuse_unknown_write(self, job: BackgroundJob) -> None:
-        """End a turn whose last run may have changed something it cannot account for.
+    @staticmethod
+    def _remember_research(job: BackgroundJob) -> None:
+        """Restore what earlier epochs searched for, so this one does not repeat it."""
+        if job.research_accounting is None:
+            return
+        try:
+            research_budget.install_research_budget(
+                job.research_accounting,
+                logical_turn_id=job.logical_turn_id,
+                conversation_id=str(job.conversation_id),
+            )
+        except research_budget.ResearchAccountingUnreadable as exc:
+            raise TurnFailed("research_accounting_unreadable") from exc
 
-        Going on would let the model act on a history in which the action never
-        happened.
+    async def _require_same_world(self, job: BackgroundJob) -> None:
+        """End a turn that may not go on: its agent is gone, or a write is unaccounted for.
+
+        Going on after such a write would let the model act on a history in which the
+        action never happened.
         """
+        try:
+            await asyncio.to_thread(
+                self._messages._revalidate_resume_custom_agent,
+                job.user_id,
+                job.conversation_id,
+                job.active_agent_id,
+            )
+        except CustomHTTPException as exc:
+            raise TurnFailed(exc.error_code or "execution_failed") from exc
         if await self._ai.turn_has_unresolved_write(
             user_id=job.user_id,
             conversation_id=job.conversation_id,

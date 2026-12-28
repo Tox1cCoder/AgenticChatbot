@@ -353,6 +353,52 @@ class ContinueGenerationRequest(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
 
+class _BackgroundCommandRequest(BaseModel):
+    """What every command to a background job carries. The job itself is in the path."""
+
+    conversation_id: UUID = Field(..., description="Conversation ID")
+    idempotency_key: str = Field(
+        ...,
+        min_length=8,
+        max_length=160,
+        description="Generated once per command; a repeat returns the recorded result",
+    )
+    expected_version: int = Field(
+        ..., ge=1, description="Lifecycle version this command was issued against"
+    )
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+class BackgroundResumeRequest(_BackgroundCommandRequest):
+    """Answer what a parked background job waits for.
+
+    For an approval, one decision for each pending tool call. For a device that was
+    reconnected, no decisions: being back approves nothing.
+    """
+
+    interrupt_id: str = Field(
+        ..., min_length=1, max_length=255, description="`pendingAction.interruptId`"
+    )
+    decisions: list[InterruptDecision] = Field(default_factory=list)
+
+    @field_validator("decisions", mode="before")
+    @classmethod
+    def _normalize_decisions_keys(cls, value):
+        if not isinstance(value, list):
+            return value
+        return [
+            convert_dict_keys_to_snake_case(item) if isinstance(item, dict) else item
+            for item in value
+        ]
+
+
+class BackgroundContinueRequest(_BackgroundCommandRequest):
+    """Go on with an answer that ran out of budget."""
+
+    continuation_id: UUID = Field(..., description="Single-use ID from the job's status")
+
+
 class PendingActionResponse(BaseModel):
     """What a parked generation needs from its owner. References, never arguments."""
 

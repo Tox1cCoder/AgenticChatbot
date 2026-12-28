@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import json
 import logging
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterator
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Request, Response, status
@@ -13,8 +13,10 @@ from app.core.exceptions import CustomHTTPException
 from app.interfaces.message_service_interface import IMessageService
 from app.schemas.generation import GenerationSnapshot
 from app.schemas.message import (
+    BackgroundContinueRequest,
     BackgroundJobPage,
     BackgroundJobResponse,
+    BackgroundResumeRequest,
     BackgroundSubmit,
     ContinueGenerationRequest,
     GenerationSnapshotResponse,
@@ -29,6 +31,7 @@ from app.schemas.responses.paginated_response import PaginatedApiResponse
 from app.services.background_generation import BackgroundGenerationService
 from app.services.event_streaming.events import V3StreamEvent
 from app.services.event_streaming.internal_sse import legacy_event_from_v3
+from app.services.generation_control_service import GenerationControlError, GenerationNotFound
 from app.services.message_service import _client_error_text
 
 logger = logging.getLogger(__name__)
@@ -215,7 +218,8 @@ async def stop_message_generation(
     worker may be mid-provider-call in another process; reporting a stop it has
     not confirmed is the one thing this endpoint must never do.
     """
-    result = await _stop_generation_result(message_service, stop_request, user_id)
+    with _refusals_as_http():
+        result = await _stop_generation_result(message_service, stop_request, user_id)
 
     # Each status gets its own sentence. Reporting a pending stop as "stopped"
     # is the claim this endpoint must not make.
@@ -333,6 +337,66 @@ async def list_background_messages(
             next_before=page.next_before,
         ),
     )
+
+
+@contextlib.contextmanager
+def _refusals_as_http() -> Iterator[None]:
+    """Give a refused lifecycle command its status: 404 for no such job, 409 otherwise."""
+    try:
+        yield
+    except GenerationNotFound as exc:
+        raise CustomHTTPException(
+            status_code=404, detail="Generation not found.", error_code="GENERATION_NOT_FOUND"
+        ) from exc
+    except GenerationControlError as exc:
+        raise CustomHTTPException(
+            status_code=409, detail=str(exc), error_code=exc.detail.get("reason") or exc.code
+        ) from exc
+
+
+@router.post(
+    "/background/{generation_id}/resume",
+    response_model=ApiResponse[BackgroundJobResponse],
+    status_code=status.HTTP_202_ACCEPTED,
+)
+@AppAutoInjector.auto_inject()
+async def resume_background_message(
+    generation_id: UUID,
+    resume_request: BackgroundResumeRequest,
+    background_service: BackgroundGenerationService,
+    user_id: UUID,
+) -> ApiResponse:
+    """Answer a parked job's approval request, or say that its device is back.
+
+    ``202`` means the answer is stored and the job will go on. A tool on a device
+    that reconnected since the request was made is not run on the strength of it:
+    the job asks again. ``410`` ends a job whose request expired.
+    """
+    with _refusals_as_http():
+        snapshot = await background_service.resume(
+            user_id=user_id, generation_id=generation_id, request=resume_request
+        )
+    return ApiResponse(success=True, message="Answer accepted", data=_background_job(snapshot))
+
+
+@router.post(
+    "/background/{generation_id}/continue",
+    response_model=ApiResponse[BackgroundJobResponse],
+    status_code=status.HTTP_202_ACCEPTED,
+)
+@AppAutoInjector.auto_inject()
+async def continue_background_message(
+    generation_id: UUID,
+    continue_request: BackgroundContinueRequest,
+    background_service: BackgroundGenerationService,
+    user_id: UUID,
+) -> ApiResponse:
+    """Go on with an answer that ran out of budget. ``continuationId`` works once."""
+    with _refusals_as_http():
+        snapshot = await background_service.continue_(
+            user_id=user_id, generation_id=generation_id, request=continue_request
+        )
+    return ApiResponse(success=True, message="Continuing", data=_background_job(snapshot))
 
 
 @router.get(

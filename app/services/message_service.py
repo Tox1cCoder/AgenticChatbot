@@ -4604,6 +4604,9 @@ class MessageService(IMessageService):
             self._release_stopped_approval_entry(generation_id, settled)
             return settled
 
+        if requested.execution_mode == "background":
+            # The saved reply changes with the row, and this process may hold it.
+            self.ai_service.invalidate_history_cache(str(conversation_id))
         if self._release_stopped_approval_entry(generation_id, requested):
             return requested
 
@@ -4678,7 +4681,11 @@ class MessageService(IMessageService):
             GenerationStatus.COMPLETED_PARTIAL,
             GenerationStatus.COMPLETED,
         }
-        status = "cancelled" if snapshot.status in confirmed else "stop_requested"
+        if snapshot.status is GenerationStatus.FAILED:
+            # It ended by itself. No worker is left to confirm a pending stop.
+            status = "not_inflight"
+        else:
+            status = "cancelled" if snapshot.status in confirmed else "stop_requested"
 
         message = None
         if snapshot.assistant_message_id is not None:

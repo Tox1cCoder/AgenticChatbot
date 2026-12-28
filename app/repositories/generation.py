@@ -28,14 +28,22 @@ from sqlalchemy.orm import Session
 from app.core.producer_identity import current_producer_token
 from app.models.generation import (
     ACTIVE_STATUSES,
+    BUDGET_PAUSE_REASON,
+    DEVICE_PAUSE_REASON,
     Generation,
     GenerationCommand,
     GenerationCommandAction,
     GenerationStatus,
     GenerationWork,
 )
+from app.models.hitl_interrupt import HITLInterrupt
 from app.repositories.session_transport import RepositorySessionMixin
-from app.schemas.generation import CommandClaim, CreateGeneration, GenerationSnapshot
+from app.schemas.generation import (
+    CommandClaim,
+    CreateGeneration,
+    GenerationSnapshot,
+    PendingAction,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -98,7 +106,33 @@ def read_snapshot(session: Session, row: Any) -> GenerationSnapshot:
             GenerationWork.generation_id == row.id
         )
     ).one()
-    return GenerationSnapshot.from_row(row, work=work, now=now)
+    return GenerationSnapshot.from_row(
+        row, work=work, now=now, pending_action=_pending_action(session, row, work)
+    )
+
+
+def _pending_action(session: Session, row: Any, work: GenerationWork) -> PendingAction | None:
+    """What a parked job waits for. Names and references, and never an argument."""
+    if row.status is not GenerationStatus.CONTINUABLE:
+        return None
+    if work.pause_reason == BUDGET_PAUSE_REASON:
+        return PendingAction(kind="continue")
+    waits = {
+        "interrupt_id": work.interrupt_id,
+        "interrupt_ids": list(work.pending_interrupt_ids or ()),
+    }
+    if work.pause_reason == DEVICE_PAUSE_REASON:
+        return PendingAction(kind="device", device_id=work.options.get("device_id"), **waits)
+    asked = session.get(HITLInterrupt, work.interrupt_id) if work.interrupt_id else None
+    if asked is None:
+        return None
+    return PendingAction(
+        kind="approval",
+        tool_names=[str(request.get("action")) for request in asked.action_requests_json],
+        device_id=asked.device_id,
+        expires_at=asked.expires_at,
+        **waits,
+    )
 
 
 def has_active_background_job(session: Session, conversation_id: uuid.UUID) -> bool:

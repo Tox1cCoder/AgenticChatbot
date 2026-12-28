@@ -553,6 +553,7 @@ class Container(containers.DeclarativeContainer):
     generation_control_service = providers.Factory(
         GenerationControlService,
         hitl_interrupt_repository=hitl_interrupt_repository,
+        background_repository=background_generation_repository,
         repository=generation_repository,
         bus=generation_control_bus,
         stop_wait_seconds=settings.generation_stop_wait_seconds,
@@ -614,17 +615,6 @@ class Container(containers.DeclarativeContainer):
         ),
         timeout_seconds=providers.Object(settings.conversation_turn_lock_timeout_seconds),
         production=providers.Object(True),
-    )
-
-    background_generation_service = providers.Factory(
-        BackgroundGenerationService,
-        repository=background_generation_repository,
-        conversation_validation_utils=conversation_validation_utils,
-        turn_coordinator=conversation_turn_coordinator,
-        chat_image_service=chat_image_service,
-        enabled=providers.Object(settings.background_chat_enabled),
-        publisher=providers.Object(_publish_background_generation),
-        history_invalidator=history_provider.provided.invalidate,
     )
 
     # Fork: one repeatable-read snapshot transaction on the async transport,
@@ -803,6 +793,18 @@ class Container(containers.DeclarativeContainer):
         background_generation_repository=background_generation_repository,
         fork_memory_preparer=fork_memory_preparer,
         project_context_service=project_context_service,
+    )
+
+    background_generation_service = providers.Factory(
+        BackgroundGenerationService,
+        repository=background_generation_repository,
+        conversation_validation_utils=conversation_validation_utils,
+        turn_coordinator=conversation_turn_coordinator,
+        chat_image_service=chat_image_service,
+        enabled=providers.Object(settings.background_chat_enabled),
+        publisher=providers.Object(_publish_background_generation),
+        history_invalidator=history_provider.provided.invalidate,
+        messages=message_service,
     )
 
     feedback_service: providers.Provider[IFeedbackService] = providers.Factory(

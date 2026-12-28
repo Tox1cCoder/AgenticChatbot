@@ -28,6 +28,7 @@ from app.models.generation import (
     GenerationWork,
     WorkOperation,
 )
+from app.repositories.background_commands import ActiveTurnExists, BackgroundCommands
 from app.repositories.background_lease import BackgroundLeases
 from app.repositories.chat_image import ChatImageRepository
 from app.repositories.conversation_compaction import ConversationCompactionRepository
@@ -52,10 +53,6 @@ __all__ = [
 
 class ConversationMissing(Exception):
     """No live conversation with this id belongs to this user."""
-
-
-class ActiveTurnExists(Exception):
-    """The conversation already has a generation in progress."""
 
 
 class AttachmentMissing(Exception):
@@ -84,7 +81,9 @@ class AcceptedSubmission:
     digest: str
 
 
-class BackgroundGenerationRepository(BackgroundLeases, RepositorySessionMixin):
+class BackgroundGenerationRepository(
+    BackgroundCommands, BackgroundLeases, RepositorySessionMixin
+):
     """Storage of background jobs: addressed by their owner, run under a lease."""
 
     def __init__(
