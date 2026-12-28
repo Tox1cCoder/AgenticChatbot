@@ -57,18 +57,14 @@ def _with_repository(monkeypatch: pytest.MonkeyPatch, repository: object) -> Non
 
 
 def test_the_startup_sweep_runs_before_the_application_serves():
-    """A conversation blocked by an abandoned turn must be usable on boot."""
+    """A conversation blocked by an abandoned turn must be usable on boot.
+
+    The other end is ``test_running_turns_end_first_and_the_database_goes_last``.
+    """
     startup, _, shutdown = inspect.getsource(main.lifespan).partition("yield")
 
     assert "await _reclaim_orphaned_generations()" in startup
     assert "await _reclaim_orphaned_generations()" not in shutdown
-
-
-def test_shutdown_terminalizes_this_workers_own_turns():
-    """The reload case is resolved by the process that knows it is leaving."""
-    _, _, shutdown = inspect.getsource(main.lifespan).partition("yield")
-
-    assert "await _terminalize_own_generations()" in shutdown
 
 
 # ----------------------------------------------------------------------
@@ -88,13 +84,10 @@ async def test_the_startup_helper_reclaims_a_departed_workers_turn(
     assert repository.failed == []
 
 
-async def test_the_shutdown_helper_names_this_process(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_the_shutdown_helper_names_this_process() -> None:
     repository = _Repository()
-    _with_repository(monkeypatch, repository)
 
-    await main._terminalize_own_generations()
+    await main._terminalize_own_generations(repository)
 
     assert repository.failed == [([current_producer_token()], "producer_shutdown")]
 
@@ -112,9 +105,5 @@ async def test_a_failing_sweep_does_not_stop_the_application_starting(
     assert any("RuntimeError" in record.getMessage() for record in caplog.records)
 
 
-async def test_a_failing_shutdown_terminalization_does_not_break_shutdown(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _with_repository(monkeypatch, _Exploding())
-
-    await main._terminalize_own_generations()
+async def test_a_failing_shutdown_terminalization_does_not_break_shutdown() -> None:
+    await main._terminalize_own_generations(_Exploding())

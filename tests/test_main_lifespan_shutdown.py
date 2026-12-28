@@ -1,13 +1,14 @@
-"""API shutdown closes the process-wide clients startup opened.
+"""The API closes what startup opened, however far startup got.
 
-The checkpoint manager's psycopg pool, the generation stop bus's Redis
-subscriber and the Qdrant client were left open at exit. The sidecar's
-equivalent is ``tests/client_backend/test_lifespan_shutdown.py``.
+Everything goes through the public context manager. The sidecar's equivalent is
+``tests/client_backend/test_lifespan_shutdown.py``.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,12 +16,15 @@ from app import main
 
 
 class _Closable:
-    def __init__(self, *, fail: bool = False) -> None:
+    def __init__(self, name: str, order: list[str], *, fail: bool = False) -> None:
         self.closed = 0
+        self._name = name
+        self._order = order
         self._fail = fail
 
     def _close(self) -> None:
         self.closed += 1
+        self._order.append(self._name)
         if self._fail:
             raise ConnectionError("redis://:hunter2@10.0.0.5 went away")
 
@@ -50,9 +54,10 @@ class _IndexService:
 
 class _Container:
     def __init__(self, *, failing_bus: bool = False) -> None:
-        self.checkpoint = _CheckpointManager()
-        self.bus = _Bus(fail=failing_bus)
-        self.qdrant = _Qdrant()
+        self.order: list[str] = []
+        self.checkpoint = _CheckpointManager("checkpoint", self.order)
+        self.bus = _Bus("bus", self.order, fail=failing_bus)
+        self.qdrant = _Qdrant("qdrant", self.order)
         self.resolved: list[str] = []
 
     def _resolve(self, name: str, instance):
@@ -68,6 +73,9 @@ class _Container:
     def qdrant_client(self):
         return self._resolve("qdrant_client", self.qdrant)
 
+    def generation_repository(self):
+        return self._resolve("generation_repository", object())
+
     def document_index_service(self):
         return _IndexService()
 
@@ -76,9 +84,16 @@ async def _noop(*_args, **_kwargs) -> None:
     return None
 
 
+async def _build_nothing():
+    raise AssertionError("shutdown asked for an MCP manager that did not exist")
+
+
 @pytest.fixture
 def lifespan_with(monkeypatch):
-    """Run the real lifespan against a fake container, database work stubbed."""
+    """Run the real lifespan against a fake container, database work stubbed.
+
+    What it closes besides the clients reports to ``container.order`` too.
+    """
     import app.ai.mcp_registry as mcp_registry
     import app.database.async_session as async_session
     import app.services.generation_stop_subscriber as stop_subscriber
@@ -87,19 +102,29 @@ def lifespan_with(monkeypatch):
         "_verify_async_database_ready",
         "init_database_migrations",
         "_reclaim_orphaned_generations",
+        "init_server_secrets",
         "init_agents",
-        "_terminalize_own_generations",
-        "close_client_runtime_store",
     ):
         monkeypatch.setattr(main, name, _noop)
     monkeypatch.setattr(main, "_ensure_selector_event_loop", lambda: None)
     monkeypatch.setattr(main, "_log_widget_runtime_status", lambda: None)
     monkeypatch.setattr(main.settings, "enable_client_runtime_bridge", False)
-    monkeypatch.setattr(mcp_registry, "get_global_mcp_manager", _noop)
-    monkeypatch.setattr(async_session, "dispose_async_engine", _noop)
+    monkeypatch.setattr(main, "open_event_tally", lambda _url: None)
+    monkeypatch.setattr(mcp_registry.MCPRegistry, "_instance", None)
+    monkeypatch.setattr(mcp_registry, "get_global_mcp_manager", _build_nothing)
     monkeypatch.setattr(stop_subscriber, "install_generation_stop_subscriber", _noop)
 
     def _use(container: _Container, *, checkpoints: bool = True) -> None:
+        def closes(name: str):
+            async def close(*_args) -> None:
+                container.order.append(name)
+
+            return close
+
+        monkeypatch.setattr(main, "_terminalize_own_generations", closes("generations"))
+        monkeypatch.setattr(main, "close_client_runtime_store", closes("runtime_store"))
+        monkeypatch.setattr(async_session, "dispose_async_engine", closes("engine"))
+        monkeypatch.setattr(main, "close_event_tally", lambda: container.order.append("tally"))
         monkeypatch.setattr(main.settings, "enable_langgraph_checkpoints", checkpoints)
         monkeypatch.setattr(main, "get_container", lambda: container)
 
@@ -148,16 +173,158 @@ async def test_shutdown_never_builds_a_client_startup_did_not(lifespan_with):
     assert container.bus.closed == 1
 
 
-async def test_a_second_shutdown_does_not_close_twice(lifespan_with):
+async def test_a_second_run_closes_only_its_own_clients(lifespan_with):
+    first, second = _Container(), _Container()
+
+    for container in (first, second):
+        lifespan_with(container)
+        async with main.lifespan(main.app):
+            pass
+
+    for container in (first, second):
+        closed = (container.bus.closed, container.qdrant.closed, container.checkpoint.closed)
+        assert closed == (1, 1, 1)
+
+
+async def test_exception_in_lifespan_still_closes(lifespan_with):
+    container = _Container()
+    lifespan_with(container)
+
+    with pytest.raises(RuntimeError, match="abort"):
+        async with main.lifespan(main.app):
+            raise RuntimeError("abort")
+
+    assert (container.bus.closed, container.qdrant.closed, container.checkpoint.closed) == (1, 1, 1)
+
+
+async def test_a_failed_startup_closes_what_it_had_opened(lifespan_with, monkeypatch):
+    container = _Container()
+    lifespan_with(container)
+
+    async def fail() -> None:
+        raise RuntimeError("no agents")
+
+    monkeypatch.setattr(main, "init_agents", fail)
+
+    with pytest.raises(RuntimeError, match="no agents"):
+        async with main.lifespan(main.app):
+            raise AssertionError("served without agents")
+
+    assert container.order == ["checkpoint", "runtime_store", "engine"]
+    # Nothing later in startup was built just to be closed.
+    assert container.resolved == ["checkpoint_manager"]
+
+
+async def test_the_database_that_refused_startup_is_let_go(lifespan_with, monkeypatch):
+    container = _Container()
+    lifespan_with(container)
+
+    async def fail() -> None:
+        raise RuntimeError("no database")
+
+    monkeypatch.setattr(main, "_verify_async_database_ready", fail)
+
+    with pytest.raises(RuntimeError, match="no database"):
+        async with main.lifespan(main.app):
+            raise AssertionError("served without a database")
+
+    assert container.order[-1] == "engine"
+
+
+async def test_failing_closes_do_not_hide_why_the_server_stopped(
+    lifespan_with, monkeypatch, caplog
+):
+    container = _Container(failing_bus=True)
+    lifespan_with(container)
+    monkeypatch.setattr(main.settings, "enable_client_runtime_bridge", True)
+
+    def refuse() -> None:
+        raise ConnectionError("no Redis")
+
+    async def break_down(*_args, **_kwargs) -> None:
+        raise ValueError("sweep")
+
+    monkeypatch.setattr(main, "close_event_tally", refuse)
+    monkeypatch.setattr(main, "periodic_session_cleanup_task", break_down)
+
+    with (
+        caplog.at_level(logging.WARNING, logger="app.main"),
+        pytest.raises(RuntimeError, match="abort") as stopped,
+    ):
+        async with main.lifespan(main.app):
+            await asyncio.sleep(0)
+            raise RuntimeError("abort")
+
+    assert stopped.value.__context__ is None
+    assert container.checkpoint.closed == container.qdrant.closed == 1
+    assert container.order[-1] == "engine"
+    for name in ("generation_control_bus", "event tally", "device session sweep"):
+        assert name in caplog.text
+
+
+async def test_running_turns_end_first_and_the_database_goes_last(lifespan_with):
     container = _Container()
     lifespan_with(container)
 
     async with main.lifespan(main.app):
-        pass
-    await main._close_startup_clients()
+        assert container.order == []
 
-    assert container.bus.closed == 1
-    assert container.qdrant.closed == 1
+    assert container.order[0] == "generations"
+    assert container.order[-1] == "engine"
+    assert sorted(container.order) == sorted(
+        ["generations", "tally", "bus", "qdrant", "checkpoint", "runtime_store", "engine"]
+    )
+
+
+async def test_the_repository_that_ends_turns_was_resolved_at_startup(lifespan_with):
+    container = _Container()
+    lifespan_with(container)
+
+    async with main.lifespan(main.app):
+        built = list(container.resolved)
+
+    assert "generation_repository" in built
+    assert container.resolved == built
+
+
+async def test_the_session_cleanup_task_has_ended_when_the_lifespan_has(
+    lifespan_with, monkeypatch
+):
+    container = _Container()
+    lifespan_with(container)
+    monkeypatch.setattr(main.settings, "enable_client_runtime_bridge", True)
+
+    async def clean_forever(*_args, **_kwargs) -> None:
+        container.order.append("cleaning")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            container.order.append("cleaned")
+
+    monkeypatch.setattr(main, "periodic_session_cleanup_task", clean_forever)
+
+    async with main.lifespan(main.app):
+        await asyncio.sleep(0)
+
+    assert container.order.index("cleaned") < container.order.index("runtime_store")
+
+
+async def test_an_existing_mcp_manager_is_cleaned_up(lifespan_with, monkeypatch):
+    from app.ai.mcp_registry import MCPRegistry
+
+    container = _Container()
+    lifespan_with(container)
+
+    async def cleanup() -> None:
+        container.order.append("mcp")
+
+    async with main.lifespan(main.app):
+        # Built by the first turn that needed it.
+        monkeypatch.setattr(MCPRegistry, "_instance", SimpleNamespace(cleanup=cleanup))
+
+    assert "mcp" in container.order
+    assert container.order.index("mcp") < container.order.index("engine")
 
 
 async def test_checkpoint_manager_is_closed_even_when_its_setup_failed(lifespan_with):

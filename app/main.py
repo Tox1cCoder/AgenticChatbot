@@ -2,8 +2,10 @@ import asyncio
 import inspect
 import logging
 import sys
-from contextlib import asynccontextmanager, suppress
+from collections.abc import Callable
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any
 
 import uvicorn
@@ -52,38 +54,43 @@ from app.utils.exception_handler import register_exception_handlers
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
-_client_runtime_cleanup_task: asyncio.Task | None = None
-
-# Process-wide clients startup resolved from the container, closed at shutdown
-# in this order. Recorded as startup resolves them because the container cannot
-# say whether a Singleton was built without building it, and building one at
-# exit (a Qdrant client checks the server version on construction) is worse
-# than leaving it alone.
-_SHUTDOWN_CLOSE_METHODS = (
-    ("generation_control_bus", "close"),
-    ("checkpoint_manager", "cleanup"),
-    ("qdrant_client", "close"),
-)
-_startup_clients: dict[str, Any] = {}
 
 
-def _remember_for_shutdown(name: str, client: Any) -> Any:
-    _startup_clients[name] = client
-    return client
+async def _close(name: str, close: Callable[[], Any]) -> None:
+    """Close one thing startup opened.
+
+    A failure is only logged: raised from a callback of the exit stack it would
+    replace the reason the server is stopping.
+    """
+    try:
+        result = close()
+        if inspect.isawaitable(result):
+            await result
+    except Exception as exc:  # noqa: BLE001 - shutdown proceeds regardless
+        logger.warning("%s did not close cleanly at shutdown: %s", name, type(exc).__name__)
 
 
-async def _close_startup_clients() -> None:
-    """Close each remembered client; one failure never skips the rest."""
-    for name, method in _SHUTDOWN_CLOSE_METHODS:
-        client = _startup_clients.pop(name, None)
-        if client is None:
-            continue
-        try:
-            result = getattr(client, method)()
-            if inspect.isawaitable(result):
-                await result
-        except Exception as exc:  # noqa: BLE001 - shutdown proceeds regardless
-            logger.warning("%s did not close cleanly at shutdown: %s", name, type(exc).__name__)
+async def _close_mcp_manager() -> None:
+    from app.ai.mcp_registry import MCPRegistry
+
+    # The one that exists, if any. Asking for "the" manager would start its servers.
+    manager = MCPRegistry.get_manager_sync()
+    if manager is not None:
+        await manager.cleanup()
+        logger.info("MCP sessions closed cleanly")
+
+
+async def _dispose_async_engine() -> None:
+    from app.database.async_session import dispose_async_engine
+
+    await dispose_async_engine()
+    logger.info("Async database connections closed cleanly")
+
+
+async def _stop_task(task: asyncio.Task) -> None:
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
 
 
 async def init_database_migrations():
@@ -100,17 +107,16 @@ async def init_server_secrets():
     await asyncio.to_thread(resolve_server_secrets)
 
 
-async def init_checkpoint_tables():
+async def init_checkpoint_tables(resources: AsyncExitStack) -> None:
     """Initialize LangGraph checkpoint tables at application startup."""
     if not settings.enable_langgraph_checkpoints:
         logger.info("LangGraph checkpoints disabled in settings")
         return
 
     try:
-        container = get_container()
-        checkpoint_manager = _remember_for_shutdown(
-            "checkpoint_manager", container.checkpoint_manager()
-        )
+        checkpoint_manager = get_container().checkpoint_manager()
+        # Before setup: one that fails can leave a pool half-built.
+        resources.push_async_callback(_close, "checkpoint_manager", checkpoint_manager.cleanup)
         await checkpoint_manager.setup()
     except Exception as e:
         logger.warning(f"Checkpoint table setup failed (non-fatal): {e}")
@@ -146,7 +152,7 @@ def _log_widget_runtime_status():
         logger.warning("Widget runtime: Redis unavailable (%s) - widget flows will be degraded", e)
 
 
-def _ensure_qdrant_collection():
+def _ensure_qdrant_collection(resources: AsyncExitStack) -> None:
     """Bootstrap the Qdrant collection through DocumentIndexService.
 
     Single owner of collection bootstrap after Phase 11. Reads
@@ -157,7 +163,7 @@ def _ensure_qdrant_collection():
     try:
         container = get_container()
         # The same Singleton the index service below is built with.
-        _remember_for_shutdown("qdrant_client", container.qdrant_client())
+        resources.push_async_callback(_close, "qdrant_client", container.qdrant_client().close)
         index_service = container.document_index_service()
         index_service.ensure_collection()
         logger.info(
@@ -254,7 +260,7 @@ async def _verify_async_database_ready() -> None:
         logger.info("Verified %s", description)
 
 
-async def _subscribe_generation_stop_signals() -> None:
+async def _subscribe_generation_stop_signals(resources: AsyncExitStack) -> None:
     """Attach this worker's registry to the generation stop bus.
 
     Without it the bus published into a void: a Stop landing on a worker other
@@ -267,8 +273,8 @@ async def _subscribe_generation_stop_signals() -> None:
     from app.services.generation_stop_subscriber import install_generation_stop_subscriber
 
     try:
-        container = get_container()
-        bus = _remember_for_shutdown("generation_control_bus", container.generation_control_bus())
+        bus = get_container().generation_control_bus()
+        resources.push_async_callback(_close, "generation_control_bus", bus.close)
         await install_generation_stop_subscriber(bus)
     except Exception as exc:  # noqa: BLE001 - degrades to the durable path
         logger.warning(
@@ -303,7 +309,7 @@ async def _reclaim_orphaned_generations() -> None:
         )
 
 
-async def _terminalize_own_generations() -> None:
+async def _terminalize_own_generations(repository: Any) -> None:
     """Fail this worker's still-active generations before the process exits.
 
     The ordinary case, not an exceptional one: uvicorn's reloader replaces the
@@ -314,8 +320,7 @@ async def _terminalize_own_generations() -> None:
     from app.services.generation_reaper import terminalize_own_generations
 
     try:
-        container = get_container()
-        await terminalize_own_generations(container.generation_repository())
+        await terminalize_own_generations(repository)
     except Exception as exc:  # noqa: BLE001 - shutdown proceeds regardless
         logger.warning(
             "This worker's active generations were not terminalized: %s",
@@ -325,59 +330,46 @@ async def _terminalize_own_generations() -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _client_runtime_cleanup_task
-    # Startup
+    """Start the process, and close in reverse whatever that opened.
+
+    Each cleanup is registered before the step that could fail after opening
+    something, so a startup that stops halfway leaves nothing behind either.
+    """
     _ensure_selector_event_loop()
-    await _verify_async_database_ready()
-    await init_database_migrations()
-    await init_server_secrets()
-    await _reclaim_orphaned_generations()
-    await init_checkpoint_tables()
-    await init_agents()
-    _log_widget_runtime_status()
-    _ensure_qdrant_collection()
-    await _subscribe_generation_stop_signals()
-    open_event_tally(settings.redis_url or settings.celery_broker_url)
-    if settings.enable_client_runtime_bridge:
-        _client_runtime_cleanup_task = asyncio.create_task(
-            periodic_session_cleanup_task(
+    async with AsyncExitStack() as resources:
+        # Last to go: the cleanups above it may still write to the database.
+        resources.push_async_callback(_close, "async database engine", _dispose_async_engine)
+        await _verify_async_database_ready()
+        await init_database_migrations()
+        await init_server_secrets()
+        await _reclaim_orphaned_generations()
+        # Built by whoever first needs them, from init_agents to the last turn.
+        resources.push_async_callback(_close, "client runtime store", close_client_runtime_store)
+        resources.push_async_callback(_close, "MCP manager", _close_mcp_manager)
+        await init_checkpoint_tables(resources)
+        await init_agents()
+        _log_widget_runtime_status()
+        _ensure_qdrant_collection(resources)
+        await _subscribe_generation_stop_signals(resources)
+        resources.push_async_callback(
+            _close, "event tally", partial(asyncio.to_thread, close_event_tally)
+        )
+        open_event_tally(settings.redis_url or settings.celery_broker_url)
+        if settings.enable_client_runtime_bridge:
+            sweep = periodic_session_cleanup_task(
                 SessionLocal,
                 interval_seconds=settings.client_runtime_heartbeat_interval_seconds,
             )
+            task = asyncio.create_task(sweep)
+            resources.push_async_callback(_close, "device session sweep", partial(_stop_task, task))
+        # First to go, while the database is certainly still reachable: a turn
+        # still streaming when the process was told to leave would otherwise
+        # block its conversation until the next startup swept it. Background
+        # turns belong to their workers and are not touched.
+        resources.push_async_callback(
+            _terminalize_own_generations, get_container().generation_repository()
         )
-    yield
-    # Shutdown
-    # First, while the database is certainly still reachable: a turn still
-    # streaming when the process was told to leave would otherwise block its
-    # conversation until the next startup swept it.
-    await _terminalize_own_generations()
-    await asyncio.to_thread(close_event_tally)
-    if _client_runtime_cleanup_task is not None:
-        _client_runtime_cleanup_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await _client_runtime_cleanup_task
-        _client_runtime_cleanup_task = None
-    try:
-        from app.ai.mcp_registry import get_global_mcp_manager
-
-        mcp_manager = await get_global_mcp_manager()
-        if mcp_manager:
-            await mcp_manager.cleanup()
-            logger.info("MCP sessions closed cleanly")
-    except Exception as e:
-        logger.debug(f"MCP cleanup during shutdown (non-fatal): {e}")
-    try:
-        await close_client_runtime_store()
-    except Exception as e:
-        logger.debug(f"Client runtime store cleanup during shutdown (non-fatal): {e}")
-    await _close_startup_clients()
-    try:
-        from app.database.async_session import dispose_async_engine
-
-        await dispose_async_engine()
-        logger.info("Async database connections closed cleanly")
-    except Exception as e:
-        logger.debug(f"Async engine disposal during shutdown (non-fatal): {e}")
+        yield
 
 
 def create_app() -> FastAPI:
