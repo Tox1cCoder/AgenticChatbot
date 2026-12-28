@@ -21,6 +21,7 @@ from app.core.exceptions import CustomHTTPException
 from app.core.rich_response import select_transient_upsert_items
 from app.models.generation import GenerationStatus
 from app.observability.streaming import StreamingMetrics, streaming_metrics
+from shared.streaming import drain_one_at_a_time
 
 from .ai_sdk_projection import (
     VisualMarkerStreamFilter,
@@ -100,47 +101,6 @@ _ACTIVITY_FRAME_PREFIXES = (
     'data: {"type":"data-subagent"',
     'data: {"type":"data-image-preview"',
 )
-
-
-async def _drain_one_at_a_time(
-    queue: asyncio.Queue[Any],
-    producer: asyncio.Task[None],
-    interval: float,
-) -> AsyncGenerator[Any, None]:
-    """Yield queued items in order, or ``_HEARTBEAT`` after ``interval`` of silence.
-
-    Ends once the producer has finished and everything it queued is delivered.
-    Completion is read from the task itself, never from a sentinel the producer
-    would have to enqueue -- into a full queue, from ``finally``, possibly while
-    being cancelled.
-    """
-    getter: asyncio.Future[Any] | None = None
-    try:
-        while True:
-            if getter is None:
-                if not queue.empty():
-                    yield queue.get_nowait()
-                    continue
-                if producer.done():
-                    return
-                getter = asyncio.ensure_future(queue.get())
-            waiting = {getter} if producer.done() else {getter, producer}
-            await asyncio.wait(waiting, timeout=interval, return_when=asyncio.FIRST_COMPLETED)
-            if getter.done():
-                item = getter.result()
-                getter = None
-                yield item
-            elif producer.done():
-                if queue.empty():
-                    return
-            else:
-                yield _HEARTBEAT
-    finally:
-        if getter is not None:
-            getter.cancel()
-            # Let it finish unwinding, so no task outlives the stream.
-            with contextlib.suppress(asyncio.CancelledError):
-                await getter
 
 
 def _frame_exceeds(frame: str, limit: int) -> bool:
@@ -548,7 +508,9 @@ class AISDKV6StreamAdapter:
 
         producer = asyncio.create_task(produce_events())
         try:
-            drained = _drain_one_at_a_time(queue, producer, self._heartbeat_interval)
+            drained = drain_one_at_a_time(
+                queue, producer, self._heartbeat_interval, _HEARTBEAT
+            )
             async with contextlib.aclosing(drained) as items:
                 async for item in items:
                     yield make_event("heartbeat", sequence=0) if item is _HEARTBEAT else item
