@@ -45,6 +45,7 @@ from .agents.planning_agent import PlanningAgent
 from .agents.rag_agent import RAGAgent
 from .agents.search_agent import SearchAgent, build_search_specialist_definition
 from .canvas_state import CANVAS_EDIT_DENIED_TOOL_NAMES, CanvasArtifactSnapshot
+from .durable_execution import TurnState, advance_turn
 from .history import ConversationHistoryProvider
 from .hitl_config import (
     build_interrupt_response,
@@ -2083,14 +2084,26 @@ class MultiAgentWorkflow(
                 else None
             )
             agent_response = self._finalized_response(final_state)
+        return self._with_planning_metadata(agent_response, final_state)
 
-        final_agent_id = (
-            final_state.get("active_agent_id") if isinstance(final_state, dict) else None
-        )
-        if agent_response and final_agent_id == "planning_agent":
-            agent_response = self._attach_planning_state_metadata(agent_response, final_state)
+    def _with_planning_metadata(
+        self, response: AgentResponse | None, final_state: dict[str, Any] | None
+    ) -> AgentResponse | None:
+        if (
+            response is not None
+            and isinstance(final_state, dict)
+            and final_state.get("active_agent_id") == "planning_agent"
+        ):
+            return self._attach_planning_state_metadata(response, final_state)
+        return response
 
-        return agent_response
+    def _final_response(self, final_state: dict[str, Any]) -> AgentResponse | None:
+        """The answer a finished turn's state holds, ready for the service layer."""
+        return self._with_planning_metadata(self._finalized_response(final_state), final_state)
+
+    async def advance_turn(self, **turn: Any) -> TurnState:
+        """Continue a turn from its checkpoint; see :mod:`app.ai.durable_execution`."""
+        return await advance_turn(self, **turn)
 
     async def resume_with_decisions_stream(
         self,
@@ -2393,8 +2406,7 @@ class MultiAgentWorkflow(
 
         if not ctx.internal_content_only:
             apply_accumulated_thinking(response, ctx.accumulated_thinking)
-        if isinstance(final_state, dict) and final_state.get("active_agent_id") == "planning_agent":
-            response = self._attach_planning_state_metadata(response, final_state)
+        response = self._with_planning_metadata(response, final_state)
 
         yield make_event("complete", sequence=0, data={"response": response})
 

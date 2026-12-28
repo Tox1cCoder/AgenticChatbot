@@ -26,10 +26,15 @@ import app.models  # noqa: F401 - registers every table before create_all
 from app.models.base import Base
 from app.models.chat_image import ChatImage
 from app.models.conversation import Conversation
+from app.models.conversation_memory_summary import ConversationMemorySummary
+from app.models.conversation_summary_job import ConversationSummaryJob
 from app.models.generation import Generation, GenerationWork
+from app.models.hitl_interrupt import HITLInterrupt
 from app.models.message import Message
+from app.models.task_plan import TaskPlan
 from app.models.tool_execution_receipt import ToolExecutionReceipt
 from app.models.user import User
+from app.models.web_image_reference import WebImageReference
 from app.repositories.background_generation import BackgroundGenerationRepository
 from app.repositories.chat_image import ChatImageRepository
 from app.repositories.generation import GenerationRepository
@@ -70,9 +75,12 @@ def open_engines() -> Iterator[Engines]:
     async_engine = create_async_engine(async_url(database_url))
     try:
         yield Engines(
-            sync=sessionmaker(bind=engine, expire_on_commit=False),
+            # As the application configures them: nothing flushes on its own.
+            sync=sessionmaker(bind=engine, autoflush=False, expire_on_commit=False),
             asynchronous=async_engine,
-            async_sessions=async_sessionmaker(bind=async_engine, expire_on_commit=False),
+            async_sessions=async_sessionmaker(
+                bind=async_engine, autoflush=False, expire_on_commit=False
+            ),
         )
     finally:
         engine.dispose()
@@ -203,6 +211,14 @@ class DurableChat:
             )
             session.execute(delete(Generation).where(Generation.user_id.in_(users)))
             session.execute(delete(ChatImage).where(ChatImage.user_id.in_(users)))
+            for model in (
+                ConversationSummaryJob,
+                ConversationMemorySummary,
+                HITLInterrupt,
+                TaskPlan,
+                WebImageReference,
+            ):
+                session.execute(delete(model).where(model.conversation_id.in_(conversations)))
             session.execute(delete(Message).where(Message.conversation_id.in_(conversations)))
             session.execute(delete(Conversation).where(Conversation.owner_id.in_(users)))
             session.execute(delete(User).where(User.id.in_(users)))

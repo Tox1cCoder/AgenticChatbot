@@ -2,9 +2,11 @@
 
 import logging
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select, update
+from sqlalchemy.orm import Session
 
 from app.models.hitl_interrupt import HITLInterrupt, HITLInterruptStatus
 
@@ -57,6 +59,31 @@ class HITLInterruptRepository:
             db.commit()
             db.refresh(record)
             return record
+
+    @staticmethod
+    def open_in_session(session: Session, interrupt_id: str, **fields: Any) -> HITLInterrupt:
+        """Ask for a decision in the caller's transaction, which the caller commits.
+
+        LangGraph derives an interrupt id from the task that raised it, so a task
+        that pauses twice asks under the same id. The second question replaces
+        the first one, which has been answered.
+        """
+        record = session.get(HITLInterrupt, interrupt_id, with_for_update=True)
+        if record is None:
+            record = HITLInterrupt(id=interrupt_id)
+            session.add(record)
+        elif (record.user_id, record.conversation_id) != (
+            fields["user_id"],
+            fields["conversation_id"],
+        ):
+            raise ValueError("interrupt_belongs_to_another_conversation")
+        for name, value in fields.items():
+            setattr(record, name, value)
+        record.status = HITLInterruptStatus.PENDING
+        record.resolved_at = None
+        record.resolved_by_user_id = None
+        record.resolution_source = None
+        return record
 
     def try_transition_to_resolving(
         self,

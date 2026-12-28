@@ -51,6 +51,7 @@ __all__ = [
     "DEVICE_PAUSE_REASON",
     "REVIEW_BLOCK_REASON",
     "TERMINAL_STATUSES",
+    "WORKING_STATUSES",
     "Generation",
     "GenerationCommand",
     "GenerationCommandAction",
@@ -103,6 +104,12 @@ ACTIVE_STATUSES = frozenset(
         GenerationStatus.CONTINUING,
         GenerationStatus.STOP_REQUESTED,
     }
+)
+
+#: An owner may still change something. ``stop_requested`` is missing on purpose:
+#: from there the only thing left to do is settle.
+WORKING_STATUSES = frozenset(
+    {GenerationStatus.RUNNING, GenerationStatus.FINALIZING_AFTER_LIMIT}
 )
 
 #: Nothing further happens on its own. Some of these can still be continued.

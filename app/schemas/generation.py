@@ -181,6 +181,7 @@ class BackgroundJob(BaseModel):
     reserved_reply_id: UUID
     operation: WorkOperation
     options: dict[str, Any] = Field(default_factory=dict)
+    attachments: list[dict[str, Any]] = Field(default_factory=list)
     recovery_count: int = 0
 
     @classmethod
@@ -194,6 +195,7 @@ class BackgroundJob(BaseModel):
             reserved_reply_id=generation.reserved_reply_id,
             operation=WorkOperation(work.operation),
             options=dict(work.options or {}),
+            attachments=list(work.attachments or []),
             recovery_count=work.recovery_count,
         )
 

@@ -80,6 +80,45 @@ class WebImageReferenceRepository(RepositorySessionMixin):
             state="released",
         )
 
+    @classmethod
+    def select_in_session(
+        cls,
+        db: Session,
+        image_ids: list[UUID] | tuple[UUID, ...],
+        *,
+        user_id: UUID,
+        conversation_id: UUID,
+    ) -> int:
+        """:meth:`amark_selected` in the caller's transaction, which the caller commits."""
+        return cls._set_lifecycle(
+            db, image_ids, user_id=user_id, conversation_id=conversation_id, state="selected"
+        )
+
+    @staticmethod
+    def _set_lifecycle(
+        db: Session,
+        image_ids: list[UUID] | tuple[UUID, ...],
+        *,
+        user_id: UUID,
+        conversation_id: UUID,
+        state: str,
+    ) -> int:
+        values: dict[str, Any] = {"lifecycle_state": state, "expires_at": None}
+        if state == "released":
+            values["deleted_at"] = func.now()
+        result = db.execute(
+            update(WebImageReference)
+            .where(
+                WebImageReference.id.in_(image_ids),
+                WebImageReference.user_id == user_id,
+                WebImageReference.conversation_id == conversation_id,
+                WebImageReference.lifecycle_state == "pending",
+                WebImageReference.deleted_at.is_(None),
+            )
+            .values(**values)
+        )
+        return int(result.rowcount or 0)
+
     async def _aupdate_lifecycle(
         self,
         image_ids: list[UUID] | tuple[UUID, ...],
@@ -92,26 +131,11 @@ class WebImageReferenceRepository(RepositorySessionMixin):
             return 0
 
         def work(db: Session) -> int:
-            values: dict[str, Any] = {
-                "lifecycle_state": state,
-                "expires_at": None,
-            }
-            if state == "released":
-                values["deleted_at"] = func.now()
-            statement = (
-                update(WebImageReference)
-                .where(
-                    WebImageReference.id.in_(image_ids),
-                    WebImageReference.user_id == user_id,
-                    WebImageReference.conversation_id == conversation_id,
-                    WebImageReference.lifecycle_state == "pending",
-                    WebImageReference.deleted_at.is_(None),
-                )
-                .values(**values)
+            changed = self._set_lifecycle(
+                db, image_ids, user_id=user_id, conversation_id=conversation_id, state=state
             )
-            result = db.execute(statement)
             db.commit()
-            return int(result.rowcount or 0)
+            return changed
 
         return await self._arun(work)
 

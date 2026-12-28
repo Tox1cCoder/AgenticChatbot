@@ -24,7 +24,15 @@ from app.utils.cancellation import await_to_completion
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["BackgroundRunner", "RunnerTiming"]
+__all__ = ["BackgroundRunner", "RunnerTiming", "TurnFailed"]
+
+
+class TurnFailed(Exception):
+    """The turn ended without an answer, for a reason worth telling the client."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -33,6 +41,8 @@ class RunnerTiming:
     lease_seconds: float = LEASE_SECONDS
     #: How often a job notices that its process is shutting down.
     tick_seconds: float = 1.0
+    #: For what comes after the answer is saved, and holds no lease.
+    follow_up_seconds: float = 45.0
 
 
 class BackgroundRunner:
@@ -40,14 +50,15 @@ class BackgroundRunner:
 
     ``execute`` runs the graph and settles the job itself, in one transaction
     with the answer. Whatever it leaves unsettled is ended or handed back here,
-    so no outcome keeps a conversation blocked.
+    so no outcome keeps a conversation blocked. It returns what is left to do
+    afterwards, which runs without the heartbeat: there is no lease to keep.
     """
 
     def __init__(
         self,
         *,
         repository: Any,
-        execute: Callable[[BackgroundJob], Awaitable[Any]],
+        execute: Callable[[BackgroundJob], Awaitable[Callable[[], Awaitable[None]] | None]],
         registry: Any,
         timing: RunnerTiming | None = None,
         draining: Callable[[], bool] = lambda: False,
@@ -83,16 +94,22 @@ class BackgroundRunner:
 
     async def _run_claimed(self, lease: BackgroundLease, claimed_at: float) -> str:
         failure: str | None = "unsettled"
+        follow_up = None
         try:
             job = await self._repository.aload(lease)
-            cancelled = await self._work_with_heartbeat(job, claimed_at)
+            work = await self._work_with_heartbeat(job, claimed_at)
+            cancelled = work.cancelled()
+            follow_up = None if cancelled else work.result()
         except Exception as error:  # noqa: BLE001 - every failure is accounted for below
             causes = _leaves(error)
             # A write refused for its lease ends like a cancellation: by a Stop,
             # the deadline, or another worker.
             cancelled = any(isinstance(cause, LeaseLost) for cause in causes)
             if not cancelled:
-                failure = "execution_failed"
+                failure = next(
+                    (cause.reason for cause in causes if isinstance(cause, TurnFailed)),
+                    "execution_failed",
+                )
                 # Names only: an error's message can quote the user.
                 names = sorted({type(cause).__name__ for cause in causes})
                 logger.error("Background generation %s failed: %s", lease.generation_id, names)
@@ -103,14 +120,33 @@ class BackgroundRunner:
         if status is not None:
             return status.value
         if not cancelled:
+            await self._finish(lease, follow_up)
             return "finished"
         # Cancelled with nothing on record to explain it, or already someone
         # else's. Only the first of those still has a lease to give back.
         handed_back = await self._repository.arelinquish(lease)
         return "relinquished" if handed_back else "lease_lost"
 
-    async def _work_with_heartbeat(self, job: BackgroundJob, claimed_at: float) -> bool:
-        """Run the work to its end; whether it was cancelled on the way."""
+    async def _finish(
+        self, lease: BackgroundLease, follow_up: Callable[[], Awaitable[None]] | None
+    ) -> None:
+        """Do what the saved answer is complete without, for as long as it is worth."""
+        if follow_up is None:
+            return
+        try:
+            async with asyncio.timeout(self._timing.follow_up_seconds):
+                await follow_up()
+        except Exception as error:  # noqa: BLE001 - the answer is already saved
+            logger.warning(
+                "Follow-up of background generation %s was cut short: %s",
+                lease.generation_id,
+                type(error).__name__,
+            )
+
+    async def _work_with_heartbeat(
+        self, job: BackgroundJob, claimed_at: float
+    ) -> asyncio.Task[Any]:
+        """Run the work to its end, or until it has to stop. Returns it finished."""
         lease = job.lease
         entry = self._registry.register(lease.generation_id, job.conversation_id, job.user_id)
         try:
@@ -121,7 +157,7 @@ class BackgroundRunner:
                 work.add_done_callback(lambda _: heartbeat.cancel())
         finally:
             self._registry.remove(lease.generation_id)
-        return work.cancelled()
+        return work
 
     async def _keep_lease(
         self, lease: BackgroundLease, work: asyncio.Task[Any], claimed_at: float

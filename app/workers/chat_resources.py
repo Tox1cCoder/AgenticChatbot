@@ -12,7 +12,6 @@ import asyncio
 import logging
 from collections.abc import Callable
 from contextlib import AsyncExitStack
-from typing import Any
 
 from app.core.config import settings
 from app.services.background_runner import BackgroundRunner
@@ -37,6 +36,7 @@ async def open_background_jobs(
     from app.core.server_secrets import resolve_server_secrets
     from app.database.async_session import dispose_async_engine
     from app.database.session import get_engine
+    from app.services.background_turn import BackgroundTurnExecutor
     from app.services.client_runtime_store import close_client_runtime_store
     from app.services.generation_registry import get_generation_registry
     from app.services.generation_stop_subscriber import install_generation_stop_subscriber
@@ -51,6 +51,7 @@ async def open_background_jobs(
     checkpoints = container.checkpoint_manager()
     resources.push_async_callback(checkpoints.cleanup)
     await checkpoints.setup()
+    checkpoints.guard_writes()
 
     resources.push_async_callback(close_client_runtime_store)
     resources.push_async_callback(_close_mcp_sessions)
@@ -61,9 +62,12 @@ async def open_background_jobs(
     resources.push_async_callback(bus.close)
     await install_generation_stop_subscriber(bus)
 
+    repository = container.background_generation_repository()
     return BackgroundRunner(
-        repository=container.background_generation_repository(),
-        execute=_execution_not_installed,
+        repository=repository,
+        execute=BackgroundTurnExecutor(
+            messages=container.message_service(), repository=repository
+        ),
         registry=get_generation_registry(),
         draining=draining,
         write_in_flight=lambda: ai_service.write_in_flight,
@@ -76,7 +80,3 @@ async def _close_mcp_sessions() -> None:
     manager = await get_global_mcp_manager()
     if manager:
         await manager.cleanup()
-
-
-async def _execution_not_installed(job: Any) -> None:
-    raise NotImplementedError("background execution is not installed in this build")

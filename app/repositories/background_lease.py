@@ -13,8 +13,7 @@ Celery may deliver an id twice, late, or never. Delivery only suggests looking;
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import func, select, update
@@ -22,12 +21,22 @@ from sqlalchemy.orm import Session
 
 from app.models.generation import (
     ACTIVE_STATUSES,
-    REVIEW_BLOCK_REASON,
+    WORKING_STATUSES,
     Generation,
     GenerationStatus,
     GenerationWork,
 )
-from app.models.tool_execution_receipt import UNDECIDED_RECEIPTS, ToolExecutionReceipt
+from app.repositories.background_settlement import (
+    HeldJob,
+    TurnReply,
+    end,
+    lock_conversation_of,
+    publish,
+    release,
+    undecided_writes,
+    write_review_notice,
+)
+from app.repositories.conversation_compaction import ConversationCompactionRepository
 from app.schemas.generation import BackgroundJob, BackgroundLease
 
 __all__ = [
@@ -48,22 +57,13 @@ MAX_ACTIVE_SECONDS = 30 * 60
 DEADLINE_REASON = "deadline_exceeded"
 RECOVERY_REASON = "recovery_exhausted"
 
-#: Statuses in which an owner may still change something. ``stop_requested`` is
-#: missing on purpose: from there the only thing left to do is settle.
-_WORKING = (GenerationStatus.RUNNING, GenerationStatus.FINALIZING_AFTER_LIMIT)
-
 
 class LeaseLost(Exception):
     """This worker may no longer act for the job. Nothing was written."""
 
 
-@dataclass
-class _Held:
-    """Both rows of one job, locked, and the database's clock after locking."""
-
-    generation: Generation
-    work: GenerationWork
-    now: datetime
+class _Held(HeldJob):
+    """A locked job, asked who owns it."""
 
     def owned_by(self, lease: BackgroundLease) -> bool:
         return (
@@ -104,58 +104,9 @@ def require_lease(session: Session, lease: BackgroundLease) -> _Held:
     a takeover or a Stop out until that transaction ends.
     """
     held = _lock(session, lease.generation_id)
-    if held is None or not held.owned_by(lease) or held.generation.status not in _WORKING:
+    if held is None or not held.owned_by(lease) or held.generation.status not in WORKING_STATUSES:
         raise LeaseLost(str(lease.generation_id))
     return held
-
-
-def _has_undecided_write(session: Session, generation: Generation) -> bool:
-    receipt = ToolExecutionReceipt
-    return (
-        session.execute(
-            select(receipt.id)
-            .where(
-                receipt.user_id == generation.user_id,
-                receipt.conversation_id == generation.conversation_id,
-                receipt.thread_id == generation.checkpoint_thread_id,
-                receipt.status.in_(UNDECIDED_RECEIPTS),
-            )
-            .limit(1)
-        ).first()
-        is not None
-    )
-
-
-def _settle(session: Session, held: _Held, reason: str) -> GenerationStatus:
-    """End a job that will produce no more output. The caller commits.
-
-    A Stop that is already on record wins over any other reason to end. A write
-    nobody has decided is reported either way, and keeps the job from claiming
-    that nothing happened.
-    """
-    generation = held.generation
-    undecided = _has_undecided_write(session, generation)
-    if generation.status is GenerationStatus.STOP_REQUESTED:
-        generation.status, reason = GenerationStatus.STOPPED, "stopped"
-    elif undecided:
-        generation.status = GenerationStatus.COMPLETED_PARTIAL
-    else:
-        generation.status = GenerationStatus.FAILED
-    generation.terminal_reason = reason
-    generation.terminal_at = held.now
-    generation.continuation_available = False
-    generation.continuation_id = None
-    generation.continuation_block_reason = REVIEW_BLOCK_REASON if undecided else None
-    generation.version += 1
-    release(held.work)
-    return generation.status
-
-
-def release(work: GenerationWork, *, due: datetime | None = None) -> None:
-    """Drop the lease; ``due`` schedules another run, ``None`` parks the job."""
-    work.lease_token = None
-    work.lease_expires_at = None
-    work.next_dispatch_at = due
 
 
 def _extend(held: _Held) -> None:
@@ -169,6 +120,7 @@ class BackgroundLeases:
 
     _run: Any
     _arun: Any
+    _messages: ConversationCompactionRepository
 
     async def aclaim(self, generation_id: uuid.UUID) -> BackgroundLease | None:
         """Take the job, or ``None`` when there is nothing here to run.
@@ -178,12 +130,13 @@ class BackgroundLeases:
         """
 
         def work(session: Session) -> BackgroundLease | None:
+            lock_conversation_of(session, generation_id)
             held = _lock(session, generation_id)
             if held is None or not _is_claimable(held):
                 return None
             ending = _reason_to_end(held)
             if ending is not None:
-                _settle(session, held, ending)
+                self._settle(session, held, ending)
                 session.commit()
                 return None
             generation, job = held.generation, held.work
@@ -191,7 +144,7 @@ class BackgroundLeases:
                 job.recovery_count += 1
             if job.deadline_at is None:
                 job.deadline_at = held.now + timedelta(seconds=MAX_ACTIVE_SECONDS)
-            if generation.status not in _WORKING:
+            if generation.status not in WORKING_STATUSES:
                 generation.status = GenerationStatus.RUNNING
                 generation.version += 1
             job.lease_token = uuid.uuid4()
@@ -235,6 +188,22 @@ class BackgroundLeases:
 
         return await self._arun(work)
 
+    async def asettle(self, lease: BackgroundLease, reply: TurnReply) -> GenerationStatus:
+        """Save what a run of the graph produced, and end or park the job with it.
+
+        Raises :class:`LeaseLost` with nothing written when the job is no longer
+        this worker's. That includes a Stop: the answer it beat is not published.
+        """
+
+        def work(session: Session) -> GenerationStatus:
+            lock_conversation_of(session, lease.generation_id)
+            held = require_lease(session, lease)
+            publish(session, self._messages, held, reply)
+            session.commit()
+            return held.generation.status
+
+        return await self._arun(work)
+
     async def aconclude(
         self, lease: BackgroundLease, *, failure: str | None = None
     ) -> GenerationStatus | None:
@@ -245,17 +214,38 @@ class BackgroundLeases:
         """
 
         def work(session: Session) -> GenerationStatus | None:
+            lock_conversation_of(session, lease.generation_id)
             held = _lock(session, lease.generation_id)
             if held is None or not held.owned_by(lease):
                 return None
             ending = _reason_to_end(held) or failure
             if ending is None or held.generation.status not in ACTIVE_STATUSES:
                 return None
-            status = _settle(session, held, ending)
+            status = self._settle(session, held, ending)
             session.commit()
             return status
 
         return await self._arun(work)
+
+    def _settle(self, session: Session, held: _Held, reason: str) -> GenerationStatus:
+        """End a job that will produce no more output. The caller commits.
+
+        A Stop that is already on record wins over any other reason to end. A
+        write nobody has decided is reported either way, and keeps the job from
+        claiming that nothing happened.
+        """
+        generation = held.generation
+        undecided = undecided_writes(session, generation)
+        if undecided:
+            write_review_notice(session, self._messages, generation, undecided)
+        if generation.status is GenerationStatus.STOP_REQUESTED:
+            status, reason = GenerationStatus.STOPPED, "stopped"
+        elif undecided:
+            status = GenerationStatus.COMPLETED_PARTIAL
+        else:
+            status = GenerationStatus.FAILED
+        end(held, status, reason, needs_review=bool(undecided))
+        return status
 
     async def arelinquish(self, lease: BackgroundLease) -> bool:
         """Hand the job back, due now, without spending one of its recoveries."""

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from dataclasses import replace
 from uuid import UUID, uuid4
 
 import pytest
@@ -16,7 +17,7 @@ import pytest
 from app.models.generation import GenerationStatus, WorkOperation
 from app.repositories.background_lease import MAX_ACTIVE_SECONDS, LeaseLost
 from app.schemas.generation import BackgroundJob, BackgroundLease
-from app.services.background_runner import BackgroundRunner, RunnerTiming
+from app.services.background_runner import BackgroundRunner, RunnerTiming, TurnFailed
 from app.services.generation_registry import GenerationRegistry
 from app.workers import chat
 from app.workers.celery_app import celery_app
@@ -203,6 +204,66 @@ async def test_a_failure_is_reported_without_its_message(caplog):
     assert await _runner(leases, execute).run(leases.lease.generation_id) == "failed"
     assert leases.concluded == ["execution_failed"]
     assert "user text" not in caplog.text
+
+
+async def test_a_turn_that_names_its_reason_is_recorded_with_it():
+    leases = ScriptedLeases()
+    leases.ends_with = GenerationStatus.FAILED
+
+    async def execute(job):
+        raise TurnFailed("checkpoint_missing")
+
+    assert await _runner(leases, execute).run(leases.lease.generation_id) == "failed"
+    assert leases.concluded == ["checkpoint_missing"]
+
+
+async def test_the_follow_up_runs_once_the_job_is_settled_and_unleased():
+    leases = ScriptedLeases()
+    leases.ends_with = None
+
+    async def follow_up():
+        leases.calls.append("follow_up")
+        renewals = leases.calls.count("renew")
+        await asyncio.sleep(0.06)
+        assert leases.calls.count("renew") == renewals
+
+    async def execute(job):
+        return follow_up
+
+    assert await _runner(leases, execute).run(leases.lease.generation_id) == "finished"
+    assert leases.calls[-2:] == ["conclude", "follow_up"]
+
+
+async def test_a_turn_that_ended_otherwise_has_no_follow_up():
+    leases = ScriptedLeases()  # Concludes as stopped: the executor settled nothing.
+
+    async def follow_up():
+        raise AssertionError("enriched an answer that was never saved")
+
+    async def execute(job):
+        return follow_up
+
+    assert await _runner(leases, execute).run(leases.lease.generation_id) == "stopped"
+
+
+@pytest.mark.parametrize("trouble", ["hangs", "raises"])
+async def test_a_follow_up_cannot_undo_or_hold_up_a_finished_job(trouble):
+    leases = ScriptedLeases()
+    leases.ends_with = None
+
+    async def follow_up():
+        if trouble == "raises":
+            raise RuntimeError("title model is down")
+        await asyncio.Event().wait()
+
+    async def execute(job):
+        return follow_up
+
+    timing = replace(FAST, follow_up_seconds=0.05)
+    async with asyncio.timeout(2):
+        outcome = await _runner(leases, execute, timing=timing).run(leases.lease.generation_id)
+
+    assert outcome == "finished"
 
 
 async def test_a_write_refused_for_its_lease_is_not_reported_as_a_failure():

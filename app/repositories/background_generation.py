@@ -21,7 +21,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.conversation import Conversation
-from app.models.generation import ACTIVE_STATUSES, Generation, GenerationWork, WorkOperation
+from app.models.generation import (
+    ACTIVE_STATUSES,
+    Generation,
+    GenerationStatus,
+    GenerationWork,
+    WorkOperation,
+)
 from app.repositories.background_lease import BackgroundLeases
 from app.repositories.chat_image import ChatImageRepository
 from app.repositories.conversation_compaction import ConversationCompactionRepository
@@ -287,6 +293,27 @@ class BackgroundGenerationRepository(BackgroundLeases, RepositorySessionMixin):
             return [read_snapshot(session, row) for row in rows]
 
         return await self._arun(work)
+
+    def held_threads(self, thread_ids: Sequence[str]) -> set[str]:
+        """Which of these checkpoint threads a background turn may still read.
+
+        A pause keeps its thread for whoever answers it, unless the conversation
+        is deleted: nobody can answer there any more.
+        """
+        in_use = Generation.status.in_(tuple(ACTIVE_STATUSES)) | (
+            (Generation.status == GenerationStatus.CONTINUABLE) & Conversation.deleted_at.is_(None)
+        )
+        statement = (
+            select(Generation.checkpoint_thread_id)
+            .join(Conversation, Conversation.id == Generation.conversation_id)
+            .where(
+                Generation.checkpoint_thread_id.in_(tuple(thread_ids)),
+                Generation.submission_key.is_not(None),
+                in_use,
+            )
+        )
+        with self.session_factory() as session:
+            return set(session.scalars(statement))
 
     async def ahas_active(self, conversation_id: uuid.UUID) -> bool:
         """Whether a background job is queued or running in this conversation."""

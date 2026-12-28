@@ -165,6 +165,7 @@ def cleanup_abandoned_interrupts():
                         conversation_repo=conversation_repo,
                         redis_expired_thread_ids=redis_expired_threads,
                         message_repo=message_repo,
+                        background_repo=container.background_generation_repository(),
                     )
                 )
                 expired_web_images = loop.run_until_complete(web_image_repo.arelease_expired(now))
@@ -289,6 +290,7 @@ async def _run_checkpoint_retention_cleanup(
     conversation_repo,
     redis_expired_thread_ids: list[str],
     message_repo=None,
+    background_repo=None,
 ) -> tuple[dict[str, int], int]:
     """
     Run CheckpointRetentionService plus ad-hoc cleanup for Redis-sourced threads.
@@ -315,22 +317,10 @@ async def _run_checkpoint_retention_cleanup(
             hitl_interrupt_repository=hitl_repo,
             conversation_repository=conversation_repo,
             message_repository=message_repo,
+            background_repository=background_repo,
         )
         retention_counts = await retention_service.cleanup_expired_and_deleted_threads(now=now)
-
-        redis_checkpoints_cleaned = 0
-        for thread_id in dict.fromkeys(redis_expired_thread_ids):
-            try:
-                if await checkpoint_manager.delete_thread(thread_id):
-                    redis_checkpoints_cleaned += 1
-            except Exception:
-                logger.warning(
-                    "Failed to delete checkpoint thread %s (Redis-sourced expiry)",
-                    thread_id,
-                    exc_info=True,
-                )
-                continue
-
+        redis_checkpoints_cleaned = await retention_service.delete_threads(redis_expired_thread_ids)
         return retention_counts, redis_checkpoints_cleaned
     finally:
         await checkpoint_manager.cleanup()

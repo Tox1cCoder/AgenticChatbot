@@ -269,6 +269,10 @@ class TaskPlanRepository(RepositorySessionMixin):
         with self.session_factory() as session:
             return self._crud_strategy.get_active_or_next_task(session, conversation_id)
 
+    def next_task_in_session(self, session: Session, conversation_id: UUID) -> TaskPlan | None:
+        """:meth:`get_active_or_next_task` as the caller's transaction sees it."""
+        return self._crud_strategy.get_active_or_next_task(session, conversation_id)
+
     async def aget_active_or_next_task(self, conversation_id: UUID) -> TaskPlan | None:
         """Async twin of :meth:`get_active_or_next_task`."""
         return await self._arun(
