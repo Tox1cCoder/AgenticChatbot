@@ -1,9 +1,10 @@
 """What each process of the stack runs: the application's own entry points.
 
 ``python -m tests.background_stack.process api <port>`` and so on. Production code
-is used as it is, with three additions. The MCP configuration names the test's
+is used as it is, with four additions. The MCP configuration names the test's
 server. The moments a write is reserved, answered and recorded are announced, so a
-test can end the process exactly there. A worker logs which job it took.
+test can end the process exactly there. A worker logs which job it took, and can be
+told to renew its lease less often. The developer's ``.env`` is not read.
 """
 
 from __future__ import annotations
@@ -11,8 +12,17 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from functools import partial
 
 WORLD = os.environ["STACK_WORLD_URL"]
+
+
+def ignore_dotenv() -> None:
+    """Read no ``.env``. Call before ``app`` or ``pydantic_settings`` is imported."""
+    import dotenv
+
+    dotenv.load_dotenv = lambda *_args, **_options: False
+    dotenv.dotenv_values = lambda *_args, **_options: {}
 
 
 def _use_the_test_mcp_servers() -> None:
@@ -64,6 +74,17 @@ def _name_the_job() -> None:
     BackgroundRunner._run_claimed = named
 
 
+def _set_the_heartbeat() -> None:
+    """Renew as seldom as a test wants, so that no heartbeat notices a takeover."""
+    renew = os.environ.get("STACK_RENEW_SECONDS")
+    if renew:
+        from app.services import background_runner
+
+        background_runner.RunnerTiming = partial(
+            background_runner.RunnerTiming, renew_seconds=float(renew)
+        )
+
+
 def _api(port: str) -> None:
     import uvicorn
 
@@ -86,12 +107,14 @@ def _celery(*arguments: str) -> None:
 
 def main() -> None:
     role, *arguments = sys.argv[1:]
+    ignore_dotenv()
     _use_the_test_mcp_servers()
     _announce_receipts()
     if role == "api":
         _api(*arguments)
     else:
         _name_the_job()
+        _set_the_heartbeat()
         _celery(role, *arguments)
 
 

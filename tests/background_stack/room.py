@@ -55,9 +55,15 @@ class Room:
         self.conversation = self.person.conversation(**self.conversation_options)
         self.stack.rooms.append(self)
 
-    def model(self, steps: Any, agent: str = "chat_agent", worker: str = "") -> None:
+    def model(
+        self,
+        steps: Any,
+        agent: str = "chat_agent",
+        worker: str = "",
+        image_status: int | None = None,
+    ) -> None:
         marker = f"{self.case}/{worker}" if worker else self.case
-        self.world.scripts[marker] = Script(agent=agent, steps=steps)
+        self.world.scripts[marker] = Script(agent=agent, steps=steps, image_status=image_status)
 
     def submit(self, text: str = "Please do it.", **options: Any) -> dict[str, Any]:
         return self.person.submit(self.conversation, f"{self.case} {text}", **options)

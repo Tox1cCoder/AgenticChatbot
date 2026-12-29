@@ -23,9 +23,10 @@ import psutil
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.engine import make_url
 
+from app.core.config import Settings
 from tests import database_isolation
 from tests.background_stack.ports import free_port
-from tests.background_stack.world import World
+from tests.background_stack.world import MODEL, World
 
 ROOT = Path(__file__).resolve().parents[2]
 START_SECONDS = 180.0
@@ -50,6 +51,18 @@ _NO_PROVIDERS = {
         "GOOGLE_API_KEY",
     )
 }
+
+
+def neutral_environment() -> dict[str, str]:
+    """This process's environment without any setting of the application.
+
+    Whatever the developer configured has been loaded into it by now, their ``.env``
+    included. The test keys are the exception: conftest.py has already put them in
+    place of the real ones.
+    """
+    kept = {"secret_key", "model_encryption_key"}
+    settings = set(Settings.model_fields) - kept
+    return {name: value for name, value in os.environ.items() if name.lower() not in settings}
 
 
 class Process:
@@ -141,7 +154,7 @@ class Stack:
             for kind in ("TEMP", "DOCUMENT_IMAGES", "CHAT_IMAGES", "PARSE_ARTIFACTS")
         }
         return {
-            **os.environ,
+            **neutral_environment(),
             **_NO_PROVIDERS,
             **storage,
             "DATABASE_URL": self._database,
@@ -151,6 +164,8 @@ class Stack:
             "GEMINI_API_KEY": "test-key-not-real",
             "GOOGLE_GEMINI_BASE_URL": self.world.url,
             "QDRANT_URL": self.world.url,
+            # The one model the fake provider lists. The default is another one.
+            "RAG_AGENT_MODEL": MODEL,
             "BACKGROUND_CHAT_ENABLED": "true",
             # Offered at every step. One case finds a tool by search instead.
             "MCP_TOOL_SEARCH_PINNED_TOOLS": '["send_mail", "read_mail", "place_order"]',

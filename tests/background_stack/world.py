@@ -76,6 +76,16 @@ class Script:
     #: A string is an answer. A list is tool calls: ``(name, arguments)`` each.
     #: Or a function that is given each :class:`Ask` and returns one of the two.
     steps: list[Any] | Callable[[Ask], Any] = field(default_factory=lambda: ["Done."])
+    #: What the image model answers with after it made the picture, when not with it.
+    image_status: int | None = None
+
+
+class _Unavailable(Exception):
+    """The provider did the work, and answers with an error."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -169,7 +179,11 @@ def _case(text: str) -> str:
 async def _generate(world: World, model: str, body: dict[str, Any]) -> list[dict[str, Any]]:
     """The parts of the model's next message."""
     if "image" in model:
-        await world.accept("draw", json.dumps(body.get("contents")))
+        asked = json.dumps(body.get("contents"))
+        await world.accept("draw", asked)
+        script = world.scripts.get(_case(asked))
+        if script is not None and script.image_status is not None:
+            raise _Unavailable(script.image_status)
         return [{"inlineData": {"mimeType": "image/png", "data": PNG_BASE64}}]
     if not _field(body, "systemInstruction"):
         return [{"text": "A title"}]
@@ -276,7 +290,11 @@ def _provider(world: World) -> Callable[[Request], Any]:
             return JSONResponse({"embedding": vector})
         if method == "countTokens":
             return JSONResponse({"totalTokens": 10})
-        reply = _reply(await _generate(world, model, body))
+        try:
+            reply = _reply(await _generate(world, model, body))
+        except _Unavailable as failure:
+            error = {"code": failure.status, "message": "Overloaded.", "status": "UNAVAILABLE"}
+            return JSONResponse({"error": error}, status_code=failure.status)
         if method != "streamGenerateContent":
             return JSONResponse(reply)
 

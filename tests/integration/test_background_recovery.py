@@ -126,6 +126,19 @@ def test_a_write_that_failed_after_it_was_sent_is_reviewed(room):
     assert room.effects() == [room.case]
 
 
+def test_a_picture_answered_with_503_is_reviewed_and_asked_for_once(room):
+    """An overloaded provider does not say whether it made the picture. This one did."""
+    room.model(["A red square."], agent="image_generator_agent", image_status=503)
+
+    ended = room.person.follow(room.submit())
+
+    assert (ended["phase"], ended["status"]) == ("needs_review", "completed_partial")
+    (item,) = room.answer(ended)["messageMetadata"]["needs_review"]
+    assert item["tool"] == "image_generation"
+    _settle()
+    assert len(room.effects("draw")) == 1
+
+
 @pytest.mark.skipif(not PREFORK, reason="only a prefork worker outlives its child")
 @pytest.mark.parametrize("point", ["before-receipt", "after-receipt"])
 def test_a_pool_child_can_be_lost_without_its_worker(stack, room, point):
@@ -338,12 +351,9 @@ def _metric(stack, name: str) -> float:
     return float(line.split()[1])
 
 
-@pytest.mark.parametrize("late_reply", ["an answer", "a write"])
-def test_a_worker_that_wakes_up_after_a_takeover_changes_nothing(stack, room, late_reply):
-    """A machine slept in the middle of a model call. Its job was finished elsewhere."""
-    write = [("send_mail", {"text": f"{room.case} from the past"})]
-    late = write if late_reply == "a write" else "The late answer."
-    refused = _metric(stack, "background_generation_stale_writes_refused_total")
+def _wakes_up_after_a_takeover(stack, room, late) -> None:
+    """A machine sleeps in the middle of a model call, and its job is finished
+    elsewhere. Then it gets the model's ``late`` reply."""
     room.model(lambda ask: "The answer." if ask.earlier else late)
     gate = stack.world.gate("model", f"{room.case}:0")
     job = room.submit()
@@ -363,8 +373,26 @@ def test_a_worker_that_wakes_up_after_a_takeover_changes_nothing(stack, room, la
     assert room.answer(ended) == saved
     assert _checkpoints(stack, job) == checkpoints
     assert room.effects() == []
-    # The API and the workers count in one place.
-    _until(lambda: _metric(stack, "background_generation_stale_writes_refused_total") > refused)
+
+
+@pytest.mark.parametrize("late_reply", ["an answer", "a write"])
+def test_a_worker_that_wakes_up_after_a_takeover_changes_nothing(stack, room, late_reply):
+    """Whether its heartbeat stops it first, or the database refuses what it writes."""
+    write = [("send_mail", {"text": f"{room.case} from the past"})]
+    _wakes_up_after_a_takeover(stack, room, write if late_reply == "a write" else "Too late.")
+
+
+def test_a_write_refused_to_a_replaced_worker_is_counted(stack, room):
+    """No heartbeat comes in time here, so the late write is what finds out."""
+    name = "background_generation_stale_writes_refused_total"
+    refused = _metric(stack, name)
+    stack.replace_workers(2, STACK_RENEW_SECONDS="3600")
+    try:
+        _wakes_up_after_a_takeover(stack, room, "Too late.")
+        # The API and the workers count in one place.
+        _until(lambda: _metric(stack, name) == refused + 1)
+    finally:
+        stack.replace_workers()
 
 
 def _checkpoints(stack, job) -> list[str]:
