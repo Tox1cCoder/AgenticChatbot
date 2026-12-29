@@ -25,7 +25,6 @@ from __future__ import annotations
 import asyncio
 import os
 import socket
-import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from uuid import UUID, uuid4
@@ -53,6 +52,7 @@ from app.services.generation_reaper import (
     reclaim_orphaned_generations,
     terminalize_own_generations,
 )
+from tests.database_isolation import run_on_psycopg_loop
 
 pytestmark = pytest.mark.selector_event_loop
 
@@ -100,10 +100,7 @@ def engines():
         yield factory, async_factory
     finally:
         engine.dispose()
-        if sys.platform == "win32":
-            asyncio.run(async_engine.dispose(), loop_factory=asyncio.SelectorEventLoop)
-        else:
-            asyncio.run(async_engine.dispose())
+        run_on_psycopg_loop(async_engine.dispose())
 
 
 @pytest.fixture()

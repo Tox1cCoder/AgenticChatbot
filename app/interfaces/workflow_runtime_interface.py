@@ -49,6 +49,11 @@ class IWorkflowRuntime(ABC):
         pass
 
     @abstractmethod
+    async def advance_turn(self, *, thread_id: str, start: Any, answer: Any) -> Any:
+        """Run a turn on from wherever its checkpoint left it, to its end or a pause."""
+        pass
+
+    @abstractmethod
     async def compact_checkpoint_after_terminal_response(self, thread_id: str | None) -> None:
         """Clear transient checkpoint transcript after durable response persistence."""
         pass

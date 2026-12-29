@@ -168,6 +168,7 @@ def test_real_isolated_module_import_orders_preserve_schedule_union(modules):
         "reconcile-conversation-summaries",
         "backfill-conversation-summaries",
         "reconcile-model-usage",
+        "reconcile-background-generations",
         "cleanup-model-usage",
         "cleanup-temp-files",
         "cleanup-stuck-documents",

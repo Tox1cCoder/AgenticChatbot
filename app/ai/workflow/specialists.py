@@ -49,17 +49,20 @@ from app.ai.web_research.providers import (
     TavilyPageOpenProvider,
     TavilyTextSearchProvider,
 )
+from app.ai.workflow.background_tools import BackgroundToolGate, LoadedToolsMiddleware
 from app.ai.workflow.contracts import (
     OutcomeProvenance,
     ResponseOutcome,
     WorkerResult,
     WorkerTask,
     WorkflowError,
+    with_stated_scope,
 )
 from app.ai.workflow.execution_budget import (
     ExecutionBudgetAccountant,
     ExecutionBudgetLimits,
     ExecutionBudgetState,
+    WorkerAllowance,
 )
 from app.ai.workflow.execution_budget_middleware import SoftExecutionBudgetMiddleware
 from app.ai.workflow.inventory import (
@@ -75,10 +78,13 @@ from app.ai.workflow.middleware import (
     ToolApprovalMiddleware,
     ToolExecutionMiddleware,
     WorkerToolScopeMiddleware,
+    _mcp_manager,
     _stream_writer,
     build_specialist_middleware,
 )
+from app.ai.workflow.recorded_generation import RecordedGenerationMiddleware
 from app.core.answer_visuals import BAR_BASIS_GUIDANCE
+from app.core.background_context import current_lease
 from app.core.config import settings as app_settings
 from app.core.rich_response import (
     is_admitted_candidate,
@@ -86,6 +92,7 @@ from app.core.rich_response import (
     parse_inline_rich_references,
     validate_public_rich_item,
 )
+from app.core.turn_budget import current_turn_budget
 from app.observability.routing import get_routing_metrics_recorder
 
 PLANNING_AGENT_ID = "planning_agent"
@@ -321,6 +328,8 @@ def build_worker_request(task: WorkerTask, state: dict[str, Any]) -> SpecialistR
             "position": task.position,
             "parent_context": task.parent_context,
             "allowed_tool_ids": task.allowed_tool_ids,
+            "scope_mode": task.scope_mode,
+            "allowance": _task_allowance(task),
             "hitl_policy": _hitl_policy(context),
             "custom_agents": state.get("custom_agents") or {},
             # Receipt identity. Runtime-owned, so a mutation this worker makes
@@ -328,6 +337,15 @@ def build_worker_request(task: WorkerTask, state: dict[str, Any]) -> SpecialistR
             "thread_id": getattr(identity, "checkpoint_thread_id", None),
             "turn_id": getattr(identity, "turn_id", None),
         },
+    )
+
+
+def _task_allowance(task: WorkerTask) -> WorkerAllowance | None:
+    """The task's share, or nothing for one dispatched before shares existed."""
+    if task.max_model_calls is None:
+        return None
+    return WorkerAllowance(
+        model_calls=task.max_model_calls, tool_calls=int(task.max_tool_calls or 0)
     )
 
 
@@ -376,7 +394,7 @@ class SpecialistRuntimeContext:
 class SpecialistBuild:
     agent: Any
     tool_execution: ToolExecutionMiddleware
-    accountant: ExecutionBudgetAccountant
+    budget: SoftExecutionBudgetMiddleware
     web_research_session: Any = None
     grounding_parser: GroundingParser | None = None
 
@@ -418,6 +436,7 @@ class SpecialistFactory:
         receipt_service: Any = None,
         web_research_service: Any = None,
         custom_definition_resolver: CustomDefinitionResolver | None = None,
+        image_store: Callable[[], Any] = lambda: None,
     ) -> None:
         self._definitions = dict(definitions)
         self._runtime_model_resolver = runtime_model_resolver
@@ -428,6 +447,8 @@ class SpecialistFactory:
         self._receipt_service = receipt_service
         self._web_research_service = web_research_service
         self._custom_definition_resolver = custom_definition_resolver
+        #: Resolved per use: the storage service is attached after construction.
+        self._image_store = image_store
 
     # -- resolution ------------------------------------------------------
 
@@ -477,7 +498,9 @@ class SpecialistFactory:
                 config=self._run_config(request),
             )
             _reject_swallowed_interrupt(result, request.agent_id)
+            build.budget.restore(result)
             produced = self._produced_messages(request, result)
+            build.tool_execution.restore(produced)
             grounding = None
             parser = build.grounding_parser
             if parser is not None:
@@ -558,12 +581,13 @@ class SpecialistFactory:
             if web_research_session is not None:
                 await web_research_session.abort()
             raise
+        await build.tool_execution.note_unresolved_writes()
         outcome = self._to_outcome(
             definition,
             request,
             produced,
             build.tool_execution,
-            build.accountant,
+            build.budget.accountant,
             grounding=grounding,
             web_research_session=web_research_session,
         )
@@ -601,6 +625,7 @@ class SpecialistFactory:
         # records the tool pipeline wrote before the ceiling fired. Reporting a
         # bare failure there discarded them, which is the loss R1 objects to.
         tool_execution: ToolExecutionMiddleware | None = None
+        budget: SoftExecutionBudgetMiddleware | None = None
         web_research_session = None
         try:
             definition = self.definition_for(request)
@@ -609,6 +634,7 @@ class SpecialistFactory:
             # out would have been the R1 gap one level down.
             build = await self._build(definition, request)
             tool_execution = build.tool_execution
+            budget = build.budget
             web_research_session = build.web_research_session
             result = await build.agent.ainvoke(
                 {"messages": self._invocation_messages(request)},
@@ -626,27 +652,31 @@ class SpecialistFactory:
                 agent_id=task.agent_id, limit_kind=type(exc).__name__
             )
             return await self._with_effect_state(
-                _partial_worker(task, tool_execution), request, tool_execution
+                _spent(_partial_worker(task, tool_execution), budget), request, tool_execution
             )
         except TimeoutError:
             if web_research_session is not None:
                 await web_research_session.abort()
             return await self._with_effect_state(
-                _failed_worker(task, "worker_timeout"), request, tool_execution
+                _spent(_failed_worker(task, "worker_timeout"), budget), request, tool_execution
             )
         except UnavailableSpecialist:
             if web_research_session is not None:
                 await web_research_session.abort()
-            return _failed_worker(task, "agent_unavailable")
+            return _spent(_failed_worker(task, "agent_unavailable"), budget)
         except Exception as exc:  # noqa: BLE001 - normalized into a typed result
             if web_research_session is not None:
                 await web_research_session.abort()
             logger.warning("Worker %s failed for task %s: %s", request.agent_id, task.task_id, exc)
             return await self._with_effect_state(
-                _failed_worker(task, "tool_execution_failed"), request, tool_execution
+                _spent(_failed_worker(task, "tool_execution_failed"), budget),
+                request,
+                tool_execution,
             )
 
+        budget.restore(result)
         produced = self._produced_messages(request, result)
+        tool_execution.restore(produced)
         grounded_images = tuple(
             [*tool_execution.images, *self._inline_generated_images(definition, request, produced)]
         )
@@ -667,16 +697,20 @@ class SpecialistFactory:
         # has a fresh middleware that never saw an earlier call lose its
         # response, so its own flag cannot be the only witness.
         return await self._with_effect_state(
-            WorkerResult(
-                dispatch_id=task.dispatch_id,
-                task_id=task.task_id,
-                position=task.position,
-                agent_id=request.agent_id,
-                status="completed",
-                content=_final_text(produced) or ("Here is your image." if grounded_images else ""),
-                artifacts=tuple(tool_execution.artifacts),
-                evidence=grounded_sources,
-                images=grounded_images,
+            _spent(
+                WorkerResult(
+                    dispatch_id=task.dispatch_id,
+                    task_id=task.task_id,
+                    position=task.position,
+                    agent_id=request.agent_id,
+                    status="partial" if budget.out_of_calls else "completed",
+                    content=_final_text(produced)
+                    or ("Here is your image." if grounded_images else ""),
+                    artifacts=tuple(tool_execution.artifacts),
+                    evidence=grounded_sources,
+                    images=grounded_images,
+                ),
+                budget,
             ),
             request,
             tool_execution,
@@ -880,6 +914,7 @@ class SpecialistFactory:
             dispatch_id=_extra_str(request, "dispatch_id") or TOP_LEVEL_DISPATCH_ID,
             task_id=_extra_str(request, "task_id") or request.agent_id,
             web_research_session=web_research_session,
+            image_store=getattr(self._image_store(), "store", None),
         )
         # Seed the scope with the tools bound at build time. A resumed run
         # re-enters after the model call, so the refresh in the execution
@@ -909,8 +944,27 @@ class SpecialistFactory:
                 ]
             return live_tools
 
-        tool_execution = ToolExecutionMiddleware(scope=scope, tool_factory=_live_tools)
         hitl_policy = _effective_hitl_policy(request.hitl_policy)
+        in_background = current_lease() is not None
+        budget = SoftExecutionBudgetMiddleware(accountant=accountant)
+        tool_execution = ToolExecutionMiddleware(
+            scope=scope,
+            tool_factory=_live_tools,
+            gate=BackgroundToolGate(
+                scope=scope,
+                tool_factory=_live_tools,
+                hitl_policy=hitl_policy,
+                mcp_manager=_mcp_manager,
+            )
+            if in_background
+            else None,
+        )
+
+        recorded_generation = None
+        if in_background and definition.agent_type == AgentType.IMAGE_GENERATOR:
+            recorded_generation = RecordedGenerationMiddleware(
+                scope=scope, tool_execution=tool_execution, images=self._image_store()
+            )
 
         middleware = build_specialist_middleware(
             runtime_model_resolver=self._runtime_model_resolver,
@@ -930,7 +984,7 @@ class SpecialistFactory:
             max_model_calls=accountant.limits.hard_model_calls,
             max_tool_calls=accountant.limits.hard_tool_calls,
             tool_execution=tool_execution,
-            budget=SoftExecutionBudgetMiddleware(accountant=accountant),
+            budget=budget,
             approval=ToolApprovalMiddleware(scope=scope, hitl_policy=hitl_policy),
             worker_tool_scope=worker_scope,
             preflight=_preflight_for(definition, request),
@@ -939,6 +993,8 @@ class SpecialistFactory:
                 private=bool(request.extras.get("worker")),
                 evidence=_evidence_status(request, web_research_session),
             ),
+            loaded_tools=LoadedToolsMiddleware(scope=scope) if in_background else None,
+            recorded_generation=recorded_generation,
         )
 
         # The model is resolved inside RuntimeModelMiddleware per attempt; the
@@ -953,7 +1009,7 @@ class SpecialistFactory:
         return SpecialistBuild(
             agent=agent,
             tool_execution=tool_execution,
-            accountant=accountant,
+            budget=budget,
             web_research_session=web_research_session,
             grounding_parser=grounding_parser,
         )
@@ -1171,7 +1227,10 @@ def _budget_accountant(settings: Any, request: SpecialistRequest) -> ExecutionBu
         except Exception:
             logger.warning("Ignored an unreadable carried execution budget")
     return ExecutionBudgetAccountant(
-        limits=ExecutionBudgetLimits.from_settings(settings), state=state
+        limits=ExecutionBudgetLimits.from_settings(settings),
+        state=state,
+        allowance=request.extras.get("allowance"),
+        turn=current_turn_budget(),
     )
 
 
@@ -1240,21 +1299,17 @@ async def _with_deferred_tool_inventory(
 def _worker_tool_scope(request: SpecialistRequest) -> WorkerToolScopeMiddleware | None:
     """The scope guard for a worker invocation, or nothing when unrestricted.
 
-    An *empty* ``allowed_tool_ids`` means "this agent's own scope", not "no
-    tools". The restriction a dispatch applies is the agent identity it chose —
-    a chat worker already cannot reach canvas tools — and per-task narrowing is
-    server-derived, not yet computed. Reading empty as fail-closed would leave
-    every worker toolless while looking like a security property.
-
-    A non-empty set is a real narrowing and is enforced: the model is offered
-    only those tools, and any call outside them is refused before approval.
+    An inherited scope is this agent's own: the restriction a dispatch applies is
+    then the agent it chose, and a chat worker already cannot reach canvas tools.
+    Any other mode is enforced as it stands, down to no tools at all: the model is
+    offered nothing outside it, and a call outside it is refused before approval.
     """
-    if not request.extras.get("worker"):
+    scope = with_stated_scope(request.extras)
+    mode = scope.get("scope_mode", "inherit")
+    if not scope.get("worker") or mode == "inherit":
         return None
-    allowed = tuple(request.extras.get("allowed_tool_ids") or ())
-    if not allowed:
-        return None
-    return WorkerToolScopeMiddleware(allowed_tool_ids=allowed)
+    allowed = scope.get("allowed_tool_ids") if mode == "allowlist" else None
+    return WorkerToolScopeMiddleware(allowed_tool_ids=tuple(allowed or ()))
 
 
 def _failed_worker(task: WorkerTask, error_code: str) -> WorkerResult:
@@ -1267,6 +1322,14 @@ def _failed_worker(task: WorkerTask, error_code: str) -> WorkerResult:
         status="failed",
         content="",
         error_code=error_code,
+    )
+
+
+def _spent(result: WorkerResult, budget: SoftExecutionBudgetMiddleware | None) -> WorkerResult:
+    """``result`` with the calls the worker made. Without a budget it made none."""
+    state = budget.accountant.state if budget is not None else ExecutionBudgetState()
+    return result.model_copy(
+        update={"model_calls": state.model_calls, "tool_calls": state.tool_calls}
     )
 
 

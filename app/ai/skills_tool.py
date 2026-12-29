@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from app.core.config import settings
 from app.services.client_device_service import ClientDeviceService
 
-from .client_runtime_errors import client_runtime_error_from_response
+from .client_runtime_errors import client_runtime_error_from_response, not_sent
 from .client_runtime_tools import client_dispatch_timeouts, get_exposed_client_tool_name
 from .skill_resolver import (
     get_available_skill_summaries as get_resolved_skill_summaries,
@@ -177,6 +177,7 @@ def create_activate_skill_tool(
         "tool_origin": "client_skill",
         "qualified_tool_id": "client_skill::activate",
         "source_tool_name": "activate_skill",
+        "bound_session_id": bound_session_id,
     }
     return activate_skill
 
@@ -314,6 +315,7 @@ def create_read_skill_resource_tool(
         "tool_origin": "client_skill",
         "qualified_tool_id": "client_skill::read_resource",
         "source_tool_name": "read_skill_resource",
+        "bound_session_id": bound_session_id,
     }
     return read_skill_resource
 
@@ -351,11 +353,13 @@ def _bind_skill_call(
 
     session = get_bound_device_session(user_id=bound_user_id, device_id=bound_device_id)
     if session is None:
-        return "Error: client-side skills are not available because the device is disconnected."
+        return not_sent(
+            "Error: client-side skills are not available because the device is disconnected."
+        )
 
     expected_session_id = resolved_skill.bound_session_id or bound_session_id
     if expected_session_id and session.session_id != expected_session_id:
-        return (
+        return not_sent(
             "Error: the client device session changed after skills were bound. "
             "Retry from the active device session."
         )

@@ -3,7 +3,8 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import asc, desc, func, select
+from sqlalchemy import asc, desc, func, literal, select, update
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session, joinedload
 
 from app.factories.message_factory import MessageFactory
@@ -401,6 +402,14 @@ class MessageRepository(RepositorySessionMixin):
         self._publish_compaction_notification(message)
         return message
 
+    def insert_in_session(self, session: Session, message_data: dict[str, Any]) -> Message:
+        """Insert a message in the caller's transaction.
+
+        For work that must commit a message together with other rows. The caller
+        commits, and then publishes whatever follows from an assistant message.
+        """
+        return self._compaction_repository.insert_message(session, message_data)
+
     async def acreate(self, input_schema: MessageCreate) -> Message:
         """Async twin of :meth:`create`.
 
@@ -448,6 +457,24 @@ class MessageRepository(RepositorySessionMixin):
         ):
             return None
         return self.get_by_id(id)
+
+    async def aannotate(self, id: UUID, extra: dict[str, Any]) -> bool:
+        """Add metadata to a saved message without touching what it says."""
+
+        def work(session: Session) -> bool:
+            changed = session.execute(
+                update(Message)
+                .where(Message.id == id, Message.deleted_at.is_(None))
+                .values(
+                    message_metadata=func.coalesce(
+                        Message.message_metadata, literal({}, JSONB), type_=JSONB
+                    ).op("||")(literal(extra, JSONB))
+                )
+            )
+            session.commit()
+            return changed.rowcount == 1
+
+        return await self._arun(work)
 
     def delete(self, id: UUID) -> bool:
         """Soft-delete a message and invalidate covered memory atomically."""

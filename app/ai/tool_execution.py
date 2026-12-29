@@ -11,8 +11,10 @@ from typing import Any
 
 from anyio import ClosedResourceError
 from langgraph.errors import GraphBubbleUp
+from pydantic import BaseModel, ValidationError
 
 from ..core.config import settings
+from ..core.mcp_adapter_utils import FailedToolContent
 from ..core.rich_response import (
     GENERIC_IMAGE_ALT_TEXT,
     RichDisplayPolicy,
@@ -30,6 +32,7 @@ from .client_runtime_tools import (
 from .mcp_tool_catalog import TOOL_ORIGIN_SERVER_MCP
 from .source_figure_tools import COMPOSE_SOURCE_FIGURE_TOOL_NAME
 from .tool_error_policy import (
+    FailureEffect,
     ToolErrorKind,
     ToolErrorSummary,
     build_tool_error_payloads,
@@ -1014,7 +1017,7 @@ async def _refresh_tool_map_after_search(
         _bind_external_tool(tool_map, tool)
 
 
-async def _recover_missing_tool(
+async def recover_missing_tool(
     *,
     tool_name: str,
     tool_map: dict[str, Any],
@@ -1160,7 +1163,7 @@ async def _recover_with_approval_check(
     would override the human.
     """
     gated_before = _requires_approval(tool_call, tool_map, policy=policy)
-    tool = await _recover_missing_tool(
+    tool = await recover_missing_tool(
         tool_name=str(tool_call.get("name") or ""),
         tool_map=tool_map,
         agent=agent,
@@ -1545,8 +1548,13 @@ async def invoke_tool_with_policy(
     *,
     tool_name: str,
     tool_map: dict[str, Any] | None = None,
+    replay_safe: bool = True,
 ) -> tuple[Any | None, dict[str, Any] | None, str | None, dict[str, Any]]:
-    """Invoke retries and server-MCP reconnects under one resolved policy deadline."""
+    """Invoke retries and server-MCP reconnects under one resolved policy deadline.
+
+    ``replay_safe=False`` is a write: whatever the tool's policy claims, it is
+    sent again only after a failure that proves the first send never left.
+    """
     invocation_kind = _tool_invocation_kind(tool)
     try:
         policy = resolve_tool_execution_policy(
@@ -1568,6 +1576,7 @@ async def invoke_tool_with_policy(
             tool_name=tool_name,
             exception=exc,
             policy_retry_allowed=False,
+            effect=FailureEffect.REJECTED,
         )
         return (
             None,
@@ -1579,10 +1588,14 @@ async def invoke_tool_with_policy(
             },
         )
     policy_snapshot = _policy_snapshot(policy)
-    policy_retry_allowed = (policy.retry_safe or policy.idempotent) or (
-        policy.identity.tool_origin,
-        policy.identity.qualified_tool_id,
-    ) in _RETRY_COMPATIBILITY_ALLOWLIST
+    policy_retry_allowed = replay_safe and (
+        (policy.retry_safe or policy.idempotent)
+        or (policy.identity.tool_origin, policy.identity.qualified_tool_id)
+        in _RETRY_COMPATIBILITY_ALLOWLIST
+    )
+    # Until an attempt fails some other way than on a closed send stream,
+    # nothing has reached the tool.
+    reached_tool = False
     started_at = time.monotonic()
     attempts = 0
     attempt_history: list[dict[str, Any]] = []
@@ -1638,6 +1651,10 @@ async def invoke_tool_with_policy(
             # turn; a control decision is neither broken nor the model's to see.
             raise outcome.exception
 
+        reached_tool = reached_tool or not (
+            _is_closed_send_stream(outcome.exception, policy)
+            or _arguments_were_rejected(current_tool, tool_args, outcome.exception)
+        )
         summary = classify_tool_error(
             outcome.exception,
             tool_name=tool_name,
@@ -1655,8 +1672,7 @@ async def invoke_tool_with_policy(
             and remaining_after_attempt > 0
         )
         pre_send_session_retry_allowed = (
-            isinstance(outcome.exception, ClosedResourceError)
-            and policy.identity.tool_origin == "server_mcp"
+            _is_closed_send_stream(outcome.exception, policy)
             and not policy_retry_allowed
             and attempts == 1
             and attempts < pre_send_session_retry_limit
@@ -1717,6 +1733,7 @@ async def invoke_tool_with_policy(
             tool_name=tool_name,
             exception=outcome.exception,
             policy_retry_allowed=policy_retry_allowed,
+            effect=None if reached_tool else FailureEffect.REJECTED,
         )
         artifact_detail["attempt_history"] = attempt_history[-5:]
         artifact_detail["policy"] = policy_snapshot
@@ -1732,6 +1749,33 @@ async def invoke_tool_with_policy(
         )
 
     raise RuntimeError("Tool execution attempt loop ended without an outcome")
+
+
+def _is_closed_send_stream(exc: BaseException, policy: ToolExecutionPolicy) -> bool:
+    """A server-MCP request refused by its own transport before it was sent."""
+    return (
+        isinstance(exc, ClosedResourceError) and policy.identity.tool_origin == "server_mcp"
+    )
+
+
+def _arguments_were_rejected(tool: Any, tool_args: Any, exc: BaseException) -> bool:
+    """Whether the tool's own schema refuses these arguments, so its body never ran.
+
+    The exception alone cannot say: a body may raise ``ValidationError`` too,
+    after its effect.
+    """
+    schema = getattr(tool, "args_schema", None)
+    if not (
+        isinstance(exc, ValidationError)
+        and isinstance(schema, type)
+        and issubclass(schema, BaseModel)
+    ):
+        return False
+    try:
+        schema.model_validate(tool_args)
+    except ValidationError:
+        return True
+    return False
 
 
 def _tool_invocation_kind(tool: Any) -> str:
@@ -1975,6 +2019,11 @@ async def _resolve_call_tool(
     return tool, None
 
 
+def _declares_mutation(tool: Any) -> bool:
+    metadata = getattr(tool, "metadata", None)
+    return isinstance(metadata, dict) and bool(metadata.get("mutation"))
+
+
 def _client_scope_refusal(
     _tool: Any,
     tool_name: str,
@@ -2061,6 +2110,7 @@ class _ToolCallResults:
             tool_name=tool_name,
             exception=refusal.exception,
             policy_retry_allowed=False,
+            effect=FailureEffect.REJECTED,
         )
         self.append_error(
             tool_call_id=tool_call_id,
@@ -2163,6 +2213,9 @@ class _ToolCallResults:
             render=normalized_result.render,
         )
         artifact.update(execution_detail)
+        if structured_error is not None or isinstance(result, FailedToolContent):
+            # The tool returned this itself: it ran, and answered with a failure.
+            artifact[FailureEffect.REPORTED.value] = True
         _attach_rich_candidates_to_artifact(
             artifact,
             raw_result=result,
@@ -2198,17 +2251,18 @@ class _ToolCallResults:
                 "render": normalized_result.render,
             }
         )
-        self.artifacts.append(
-            build_tool_artifact(
-                tool_call_id=tool_call_id,
-                tool_name=tool_name,
-                tool_args=tool_args,
-                output_text=normalized_result.model_content,
-                error=str(exc),
-                max_output_chars=self.artifact_max_output_chars,
-                render=normalized_result.render,
-            )
+        artifact = build_tool_artifact(
+            tool_call_id=tool_call_id,
+            tool_name=tool_name,
+            tool_args=tool_args,
+            output_text=normalized_result.model_content,
+            error=str(exc),
+            max_output_chars=self.artifact_max_output_chars,
+            render=normalized_result.render,
         )
+        # Raised around the call, possibly after it: rendering its result, say.
+        artifact[FailureEffect.UNKNOWN.value] = True
+        self.artifacts.append(artifact)
 
 
 async def execute_tool_calls(
@@ -2223,6 +2277,7 @@ async def execute_tool_calls(
     user_id: str | None = None,
     tool_scope: str | None = None,
     hitl_policy: dict[str, Any] | None = None,
+    replay_safe: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]]]:
     """
     Execute a list of tool calls and return outputs, artifacts, and images.
@@ -2250,6 +2305,7 @@ async def execute_tool_calls(
             recovery binds after the approval gate ran. Defaults to the global
             policy, which is exact for server tools: per-user rules only
             address client tools, whose identity the gate reads from the name.
+        replay_safe: False for a write, which the runner must not retry.
 
     Returns:
         Tuple of (outputs, artifacts, images).
@@ -2304,6 +2360,8 @@ async def execute_tool_calls(
                 tool_args,
                 tool_name=tool_name,
                 tool_map=tool_map,
+                # A tool found only now may be a write its caller took for a read.
+                replay_safe=replay_safe and not _declares_mutation(tool),
             )
             if error_detail is not None:
                 results.append_error(

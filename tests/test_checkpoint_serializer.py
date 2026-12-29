@@ -122,6 +122,8 @@ async def test_failed_checkpoint_setup_closes_the_pool_it_opened(monkeypatch):
     pools: list[object] = []
 
     class FakePool:
+        check_connection = None
+
         def __init__(self, *args, **kwargs):
             self.closed = False
             pools.append(self)
@@ -299,6 +301,38 @@ def _routed_checkpoint_state() -> dict[str, object]:
             details={"attempts": 2},
         ),
     }
+
+
+def test_a_worker_task_from_before_shares_existed_keeps_its_meaning():
+    """Written by the release before this one, and read by a worker of this one."""
+    from app.ai.workflow.contracts import WorkerResult, WorkerTask
+
+    serializer = checkpoint_module._build_checkpoint_serializer()
+    common = {"dispatch_id": "d1", "task_id": "t1", "position": 0, "agent_id": "rag_agent"}
+    new_fields = {"scope_mode", "max_model_calls", "max_tool_calls", "model_calls", "tool_calls"}
+
+    def as_written_before(value):
+        """The stored form carries only the fields its release knew."""
+        for name in new_fields & set(vars(value)):
+            del value.__dict__[name]
+        value.__pydantic_fields_set__.difference_update(new_fields)
+        return value
+
+    def restored(value):
+        stored = serializer.dumps_typed({"value": value})
+        assert not any(name.encode() in stored[1] for name in new_fields)
+        return serializer.loads_typed(stored)["value"]
+
+    limited = restored(
+        as_written_before(WorkerTask(**common, objective="look", allowed_tool_ids=("search",)))
+    )
+    unlimited = restored(as_written_before(WorkerTask(**common, objective="look")))
+    result = restored(as_written_before(WorkerResult(**common, status="completed")))
+
+    assert (limited.scope_mode, limited.allowed_tool_ids) == ("allowlist", ("search",))
+    assert (unlimited.scope_mode, unlimited.allowed_tool_ids) == ("inherit", ())
+    assert (unlimited.max_model_calls, unlimited.max_tool_calls) == (None, None)
+    assert (result.model_calls, result.tool_calls) == (None, None)
 
 
 def test_checkpoint_serializer_round_trips_v2_contract_types():

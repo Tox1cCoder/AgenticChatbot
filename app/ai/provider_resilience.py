@@ -26,6 +26,7 @@ from langchain_core.callbacks import BaseCallbackHandler, BaseCallbackManager
 from langchain_core.runnables.config import var_child_runnable_config
 
 from app.ai.context_overflow import is_context_overflow_error
+from app.ai.request_budget import ContextBudgetExceededError
 from app.core.exceptions.http import CustomHTTPException
 
 T = TypeVar("T")
@@ -211,6 +212,19 @@ def is_retryable(exc: BaseException) -> bool:
     if classified is not None:
         return classified
     return any(isinstance(linked, _TRANSIENT_TRANSPORT_TYPES) for linked in _exception_chain(exc))
+
+
+def provider_refused(exc: BaseException) -> bool:
+    """Whether the provider declined the request, or never received it.
+
+    A timeout, a lost connection and a gateway's error all leave that open: the
+    request may have been carried out with nobody left to hear about it.
+    """
+    status, _ = _http_metadata(exc)
+    if status is None:
+        never_sent = (ContextBudgetExceededError, httpx.ConnectError, httpx.ConnectTimeout)
+        return any(isinstance(linked, never_sent) for linked in _exception_chain(exc))
+    return status == 503 or (400 <= status < 500 and status != 408)
 
 
 def _backoff_seconds(retry_index: int) -> float:

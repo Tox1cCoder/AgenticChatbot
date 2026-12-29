@@ -438,6 +438,15 @@ def test_the_container_wires_the_generation_control_service():
     assert "generation_control_service=generation_control_service" in message_service_block
 
 
+def test_the_container_lets_foreground_turns_see_background_work():
+    """Without it a foreground send saves its message, then loses the turn."""
+    from app.core.container import Container
+    from app.repositories.background_generation import BackgroundGenerationRepository
+
+    wired = Container.message_service.kwargs["background_generation_repository"]
+    assert wired.cls is BackgroundGenerationRepository
+
+
 # ----------------------------------------------------------------------
 # the production backend against a real session factory
 # ----------------------------------------------------------------------

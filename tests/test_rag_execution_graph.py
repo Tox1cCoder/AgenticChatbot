@@ -18,12 +18,13 @@ from types import SimpleNamespace
 from typing import NotRequired, TypedDict
 
 import pytest
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphBubbleUp
 from langgraph.graph import START, StateGraph
 
 from app.ai.checkpoint import _build_checkpoint_serializer
+from app.ai.workflow.execution_budget import OUT_OF_CALLS_TEXT, WorkerAllowance
 from app.ai.workflow.rag_execution import (
     EvidenceIdAllocator,
     ProductionRagRuntime,
@@ -35,7 +36,9 @@ from app.ai.workflow.rag_execution import (
     RagToolOutcome,
     merge_turn_evidence,
 )
+from app.core.turn_budget import charge_model_attempt, spending
 from app.services.rag_grounding import GroundedAnswer, GroundedAnswerGate, GroundedClaim
+from tests.turn_budget_support import Account
 
 
 def _gate(min_coverage: float = 0.5) -> GroundedAnswerGate:
@@ -879,6 +882,101 @@ async def test_an_empty_scope_means_the_agents_own_scope_not_no_tools():
     assert [call["id"] for call in runtime.tool_calls_executed] == ["call-1", "call-2"]
 
 
+async def test_a_rag_worker_without_tools_answers_at_once_and_runs_none():
+    runtime = ScriptedRagRuntime(turns=_out_of_scope_then_answer())
+
+    await _graph(runtime).ainvoke(_request(mode="worker", scope_mode="none"))
+
+    assert runtime.tool_calls_executed == []
+    assert all(runtime.force_final_flags)
+
+
+async def test_a_rag_worker_ends_within_its_share():
+    runtime = ScriptedRagRuntime(turns=[RagModelTurn(tool_calls=(_search_call(),))])
+    share = WorkerAllowance(model_calls=2, tool_calls=5)
+
+    result = await _graph(runtime).ainvoke(_request(mode="worker", allowance=share))
+
+    assert runtime.force_final_flags == [False, True]
+    assert result.execution_budget["model_calls"] == 2
+
+
+async def test_a_rag_worker_runs_no_more_tools_than_its_share():
+    round_of_two = RagModelTurn(tool_calls=(_search_call("a"), _search_call("b")))
+    runtime = ScriptedRagRuntime(turns=[round_of_two, RagModelTurn(text="done")])
+    share = WorkerAllowance(model_calls=9, tool_calls=1)
+
+    result = await _graph(runtime).ainvoke(_request(mode="worker", allowance=share))
+
+    assert [call["id"] for call in runtime.tool_calls_executed] == ["a"]
+    assert result.execution_budget["tool_calls"] == 1
+    assert runtime.force_final_flags == [False, True]
+
+
+def _charging(runtime, *, attempts):
+    """The runtime, making this many provider attempts at each step."""
+    answer = runtime.model_turn
+
+    async def model_turn(*args, **kwargs):
+        for _ in range(attempts.pop(0)):
+            await charge_model_attempt()
+        return await answer(*args, **kwargs)
+
+    runtime.model_turn = model_turn
+    return runtime
+
+
+async def test_a_rag_turn_answers_with_the_last_call_of_the_turn():
+    account = Account(model_calls=2)
+    turn = RagModelTurn(text="An answer.", answer=_answer(text="An answer."))
+    runtime = ScriptedRagRuntime(turns=[turn])
+    with spending(account.budget):
+        result = await _graph(_charging(runtime, attempts=[3, 1])).ainvoke(_request())
+    assert result.content == "An answer."
+    assert runtime.force_final_flags == [True]
+    assert account.usage.model_calls == 2
+
+
+async def test_a_rag_turn_with_no_call_left_says_so():
+    account = Account(model_calls=2)
+    runtime = ScriptedRagRuntime(turns=[RagModelTurn(text="An answer.")])
+    with spending(account.budget):
+        result = await _graph(_charging(runtime, attempts=[3, 2])).ainvoke(_request())
+    assert result.content == OUT_OF_CALLS_TEXT
+    assert runtime.model_calls == 0
+
+
+async def test_a_rag_worker_does_not_take_the_call_kept_for_its_parent():
+    account = Account(model_calls=2)
+    runtime = ScriptedRagRuntime(turns=[RagModelTurn(text="An answer.")])
+    request = _request(mode="worker", allowance=WorkerAllowance(model_calls=1, tool_calls=1))
+    with spending(account.budget):
+        result = await _graph(_charging(runtime, attempts=[2])).ainvoke(request)
+    assert result.content == OUT_OF_CALLS_TEXT
+    assert account.usage.model_calls == 1
+
+
+async def test_the_tools_of_a_rag_run_are_charged_to_the_turn():
+    account = Account(model_calls=9, tool_calls=1)
+    round_of_two = RagModelTurn(tool_calls=(_search_call("a"), _search_call("b")))
+    runtime = ScriptedRagRuntime(turns=[round_of_two, RagModelTurn(text="done")])
+    with spending(account.budget):
+        await _graph(runtime).ainvoke(_request())
+    assert [call["id"] for call in runtime.tool_calls_executed] == ["a"]
+    assert account.usage.tool_calls == 1
+
+
+async def test_a_rag_run_that_fails_leaves_what_it_used_behind():
+    runtime = ScriptedRagRuntime(
+        turns=[RagModelTurn(tool_calls=(_search_call(),))], tool_error=RuntimeError("down")
+    )
+    request = _request()
+    scope = RagInvocationScope(request=request)
+    with pytest.raises(RuntimeError):
+        await _graph(runtime).ainvoke(request, scope=scope)
+    assert (scope.budget.model_calls, scope.budget.tool_calls) == (1, 1)
+
+
 async def test_the_rag_model_is_only_offered_tools_inside_the_scope():
     """The second layer: the model is told the scope, not only refused past it."""
     captured = {}
@@ -936,3 +1034,157 @@ async def test_the_rag_state_can_be_persisted_by_the_parents_checkpointer():
     final = await compiled.ainvoke({}, config={"configurable": {"thread_id": "rag-ckpt"}})
 
     assert final["evidence_ids"] == ("E1",)
+
+
+class _Died(BaseException):
+    """The process running the turn is gone."""
+
+
+def _dies_once(target, name: str, *, after: int = 0):
+    """Let ``target.name`` work ``after`` times, then die once, then work again."""
+    original, calls = getattr(target, name), []
+
+    async def method(*args, **kwargs):
+        calls.append(name)
+        if len(calls) == after + 1:
+            raise _Died
+        return await original(*args, **kwargs)
+
+    setattr(target, name, method)
+
+
+@pytest.mark.parametrize("step", ["second model call", "tools", "validation", "after the end"])
+async def test_a_rag_run_goes_on_where_a_dead_process_left_it(step):
+    runtime = ScriptedRagRuntime(
+        turns=_retrieve_then_answer("E1"), evidence=_evidence_payload("E1")
+    )
+    gate = _gate()
+    if step == "second model call":
+        _dies_once(runtime, "model_turn", after=1)
+    elif step == "tools":
+        _dies_once(runtime, "execute_tools")
+    elif step == "validation":
+        _dies_once(gate, "finalize_answer")
+    saver, died = InMemorySaver(serde=_build_checkpoint_serializer()), []
+
+    async def rag_agent(state: _ParentState) -> dict:
+        request = _request(history=[HumanMessage(content="Earlier question")])
+        result = await _graph(runtime, gate).ainvoke(request)
+        if step == "after the end" and not died:
+            died.append(True)
+            raise _Died
+        return {"evidence_ids": result.evidence_ids}
+
+    parent = StateGraph(_ParentState)
+    parent.add_node("rag_agent", rag_agent)
+    parent.add_edge(START, "rag_agent")
+    compiled = parent.compile(checkpointer=saver)
+    config = {"configurable": {"thread_id": "rag-recovery"}}
+    with pytest.raises(_Died):
+        await compiled.ainvoke({}, config=config, durability="sync")
+
+    final = await compiled.ainvoke(None, config=config, durability="sync")
+
+    assert final["evidence_ids"] == ("E1",)
+    assert len(runtime.tool_calls_executed) == 1, "a finished retrieval ran again"
+    assert runtime.model_calls == 2
+
+
+def test_evidence_ids_are_not_reused_after_a_takeover():
+    allocator = EvidenceIdAllocator()
+
+    allocator.resume_after([_evidence_payload("E1", "E2"), {}])
+
+    assert allocator.allocate() == "E3"
+
+
+def _writing_request() -> RagExecutionRequest:
+    from uuid import uuid4
+
+    return _request(
+        user_id=str(uuid4()),
+        conversation_id=str(uuid4()),
+        device_id=None,
+        thread_id="thread-1",
+        logical_turn_id="turn-1",
+        hitl_policy={"master_enabled": False},
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_write_in_a_rag_turn_is_recorded_and_its_uncertainty_reported():
+    """RAG runs its own graph, so it does not get the specialists' path for free."""
+    from app.ai.workflow.rag_execution import ProductionRagRuntime
+    from app.services.tool_execution_receipt_service import ToolExecutionReceiptService
+    from tests.receipt_doubles import InMemoryReceipts
+
+    sent = []
+
+    class Mail:
+        name = "send_mail"
+        metadata = {"tool_origin": "server_mcp", "server_name": "mail", "mutation": True}
+
+        async def ainvoke(self, args):
+            sent.append(args)
+            raise ConnectionError("closed")
+
+    receipts = InMemoryReceipts()
+    agent = SimpleNamespace(tools=[Mail()], agent_config_key="rag")
+    runtime = ProductionRagRuntime(
+        rag_agent=agent,
+        agent_lookup=lambda _request: agent,
+        settings=None,
+        receipt_service=ToolExecutionReceiptService(repository=receipts),
+    )
+    request = _writing_request()
+    call = {"name": "send_mail", "args": {"to": "team"}, "id": "call-1"}
+
+    first = await runtime.execute_tools(request, tool_calls=[call], iteration=1)
+    again = await runtime.execute_tools(
+        request, tool_calls=[{**call, "id": "call-2"}], iteration=2
+    )
+
+    assert sent == [{"to": "team"}]
+    assert receipts.statuses == ["outcome_unknown"]
+    assert first.mutation_outcome_unknown
+    assert again.mutation_outcome_unknown
+
+
+@pytest.mark.asyncio
+async def test_a_background_rag_turn_reads_the_answer_a_dead_worker_recorded():
+    from uuid import uuid4
+
+    from app.ai.workflow.rag_execution import ProductionRagRuntime
+    from app.core.background_context import acting_under
+    from app.schemas.generation import BackgroundLease
+    from app.services.tool_execution_receipt_service import ToolExecutionReceiptService
+    from tests.receipt_doubles import InMemoryReceipts
+
+    sent = []
+
+    class Note:
+        name = "add_note"
+        metadata = {"tool_origin": "server_mcp", "server_name": "notes"}
+
+        async def ainvoke(self, args):
+            sent.append(args)
+            return "Added."
+
+    receipts, request = InMemoryReceipts(), _writing_request()
+    call = {"name": "add_note", "args": {"text": "hi"}, "id": "call-1"}
+    outcomes = []
+    for _process in range(2):
+        agent = SimpleNamespace(tools=[Note()], agent_config_key="rag")
+        runtime = ProductionRagRuntime(
+            rag_agent=agent,
+            agent_lookup=lambda _request, agent=agent: agent,
+            settings=None,
+            receipt_service=ToolExecutionReceiptService(repository=receipts),
+        )
+        with acting_under(BackgroundLease(generation_id=uuid4(), token=uuid4(), epoch=0)):
+            outcomes.append(await runtime.execute_tools(request, tool_calls=[call], iteration=1))
+
+    assert sent == [{"text": "hi"}]
+    first, second = outcomes
+    assert first.tool_messages[0].content == second.tool_messages[0].content == "Added."
+    assert [card["tool"] for card in second.artifacts] == ["add_note"]

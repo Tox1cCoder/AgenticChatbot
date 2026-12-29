@@ -67,7 +67,10 @@ class InProcessTurnLockBackend:
     async def acquire(self, key: str, *, timeout_seconds: float) -> bool:
         lock = self._locks.setdefault(key, asyncio.Lock())
         try:
-            await asyncio.wait_for(lock.acquire(), timeout=timeout_seconds)
+            # Not ``wait_for``: before Python 3.12 it returns the lock and
+            # swallows a cancellation that arrives as the lock is acquired.
+            async with asyncio.timeout(timeout_seconds):
+                await lock.acquire()
         except TimeoutError:
             return False
         return True

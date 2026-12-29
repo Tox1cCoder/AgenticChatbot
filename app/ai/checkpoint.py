@@ -8,6 +8,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from psycopg_pool import AsyncConnectionPool
 
+from app.ai.lease_guarded_saver import LeaseGuardedSaver
 from app.ai.schemas import AgentMessage, AgentResponse, AgentType, MessageRole
 from app.ai.workflow.contracts import (
     AgentTransition,
@@ -107,6 +108,9 @@ class CheckpointManager:
                 min_size=min_size,
                 max_size=max_size,
                 open=False,
+                # A connection that PostgreSQL closed while it was idle is replaced
+                # here, instead of failing the turn that is given it.
+                check=AsyncConnectionPool.check_connection,
             )
             await self._pool.open()
 
@@ -137,6 +141,16 @@ class CheckpointManager:
             return None
 
         return self.checkpointer
+
+    def guard_writes(self) -> None:
+        """Let only the owner of a background job write from this process.
+
+        For a worker that runs nothing but background jobs, before anything has
+        asked for the checkpointer.
+        """
+        if self._pool is None or self.checkpointer is None:
+            raise RuntimeError("Set up the checkpoint manager before guarding its writes")
+        self.checkpointer = LeaseGuardedSaver(self._pool, serde=self.checkpointer.serde)
 
     async def delete_thread(self, thread_id: str) -> bool:
         """Delete all persisted checkpoint rows for a LangGraph thread."""

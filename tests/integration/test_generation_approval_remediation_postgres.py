@@ -27,6 +27,7 @@ from app.services.conversation_turn_coordinator import (
 )
 from app.services.event_streaming.events import make_event
 from app.services.generation_registry import get_generation_registry
+from tests.database_isolation import run_on_psycopg_loop
 from tests.integration.test_generation_turn_release_postgres import (
     _approval_pause,
     _async_url,
@@ -232,9 +233,7 @@ def _hold_worker_lock(url, conversation_id, ready, release):
         finally:
             await engine.dispose()
 
-    # psycopg's async mode needs a SelectorEventLoop, which Windows does not
-    # default to.
-    asyncio.run(hold(), loop_factory=asyncio.SelectorEventLoop)
+    run_on_psycopg_loop(hold())
 
 
 async def test_other_process_busy_lock_leaves_approval_pending(turns):

@@ -531,6 +531,14 @@ class Settings(BaseSettings):
             "cannot starve the sync repositories."
         ),
     )
+    background_chat_enabled: bool = Field(
+        default=False,
+        description=(
+            "Accept new background chat submissions. Off refuses new keys only: "
+            "jobs already accepted keep running and stay readable and controllable. "
+            "Turn on once a chat worker and Celery Beat are running."
+        ),
+    )
     image_generator_tool_model: str = Field(
         default="gemini-3-flash-preview",
         description="Gemini model identifier used for image-agent tool calling",
@@ -1140,6 +1148,14 @@ class Settings(BaseSettings):
     celery_index_concurrency: int = Field(
         default=8,
         description="Number of concurrent workers for the index queue.",
+    )
+    celery_chat_concurrency: int = Field(
+        default=2,
+        ge=1,
+        description=(
+            "Background chat turns one chat worker runs at once, each in a process "
+            "of its own. Windows runs one regardless."
+        ),
     )
 
     # RAG Retrieval Configuration

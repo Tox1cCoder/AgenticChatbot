@@ -9,6 +9,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+CHAT_TASKS_PER_CHILD = 200
+
 
 def _check_mineru_service(settings) -> None:
     """Log a prominent warning if mineru_api_url is configured but unreachable."""
@@ -64,6 +66,7 @@ def _build_worker_cmd(
     soft_time_limit: int,
     label: str,
     settings,
+    max_tasks_per_child: int | None = None,
 ) -> list[str]:
     """Return the argv list for a single Celery worker process."""
     return [
@@ -78,7 +81,8 @@ def _build_worker_cmd(
         f"--pool={pool}",
         f"--concurrency={concurrency}",
         f"--hostname=worker-{label}@%h",
-        f"--max-tasks-per-child={settings.celery_worker_max_tasks_per_child}",
+        "--max-tasks-per-child="
+        f"{max_tasks_per_child or settings.celery_worker_max_tasks_per_child}",
         f"--time-limit={time_limit}",
         f"--soft-time-limit={soft_time_limit}",
     ]
@@ -92,8 +96,13 @@ def _spawn_worker(
     soft_time_limit: int,
     label: str,
     settings,
+    max_tasks_per_child: int | None = None,
+    env: dict[str, str] | None = None,
 ) -> subprocess.Popen:
-    """Start a Celery worker subprocess for *queues* and return its Popen handle."""
+    """Start a Celery worker subprocess for *queues* and return its Popen handle.
+
+    ``env`` adds to the inherited environment rather than replacing it.
+    """
     cmd = _build_worker_cmd(
         queues=queues,
         concurrency=concurrency,
@@ -102,22 +111,52 @@ def _spawn_worker(
         soft_time_limit=soft_time_limit,
         label=label,
         settings=settings,
+        max_tasks_per_child=max_tasks_per_child,
     )
     print(f"Starting {label} worker: queues={queues} pool={pool} concurrency={concurrency}")
     print(f"Command [{label}]:", " ".join(cmd))
-    return subprocess.Popen(cmd)
+    return subprocess.Popen(cmd, env={**os.environ, **env} if env else None)
+
+
+def _spawn_chat_worker(system: str, settings) -> subprocess.Popen:
+    """Start the background chat worker.
+
+    Its pool is not configurable. A job owns its process's event loop and has to
+    be killable on its own, and threads offer neither; Windows has no prefork, so
+    it runs one job at a time.
+    """
+    from app.repositories.background_lease import MAX_ACTIVE_SECONDS
+
+    windows = system == "Windows"
+    return _spawn_worker(
+        queues="chat",
+        concurrency=1 if windows else settings.celery_chat_concurrency,
+        pool="solo" if windows else "prefork",
+        time_limit=MAX_ACTIVE_SECONDS + 120,
+        soft_time_limit=MAX_ACTIVE_SECONDS + 60,
+        label="chat",
+        settings=settings,
+        # Opening a process loads every agent, and duplicate deliveries count as
+        # tasks, so recycling after a handful would mostly be start-up.
+        max_tasks_per_child=CHAT_TASKS_PER_CHILD,
+        # A running job does not need the broker, and its redelivered message
+        # finds the lease taken. Cancelling it would throw the turn away.
+        env={"CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS": "false"},
+    )
 
 
 def start_worker():
-    """Start parse, index, and summary Celery workers using config-driven flags.
+    """Start parse, index, summary, and chat Celery workers using config-driven flags.
 
-    Spawns three parallel worker processes:
+    Spawns four parallel worker processes:
     - parse worker  : consumes the ``parse`` queue, concurrency from celery_parse_concurrency
     - index worker  : consumes the ``index`` queue, concurrency from celery_index_concurrency
     - summary worker: consumes the ``summary`` queue with durable PostgreSQL leases
+    - chat worker   : consumes the ``chat`` queue, concurrency from celery_chat_concurrency
 
     Dev-mode tip: for a minimal single-process setup start Celery manually with
-    ``celery -A app.workers.celery_app worker -Q parse,index,summary`` to handle all queues.
+    ``celery -A app.workers.celery_app worker -Q parse,index,summary,chat -P solo``
+    to handle all queues.
     """
     project_root = Path(__file__).parent.parent.parent
     os.chdir(project_root)
@@ -170,9 +209,12 @@ def start_worker():
         settings=settings,
     )
 
-    workers = [p_parse, p_index, p_summary]
+    p_chat = _spawn_chat_worker(system, settings)
+
+    workers = [p_parse, p_index, p_summary, p_chat]
     print(
-        f"Workers started (PIDs: parse={p_parse.pid}, index={p_index.pid}, summary={p_summary.pid})"
+        f"Workers started (PIDs: parse={p_parse.pid}, index={p_index.pid}, "
+        f"summary={p_summary.pid}, chat={p_chat.pid})"
     )
 
     try:

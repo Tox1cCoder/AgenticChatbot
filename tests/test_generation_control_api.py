@@ -34,12 +34,19 @@ from app.core.container import Container, setup_auto_injection
 from app.models.generation import GenerationStatus
 from app.schemas.generation import GenerationSnapshot
 from app.services.event_streaming.events import make_event
+from app.services.generation_control_service import GenerationNotFound, StaleCommand
 from app.utils.exception_handler import register_exception_handlers
 
 CONVERSATION_ID = UUID("11111111-1111-1111-1111-111111111111")
 GENERATION_ID = UUID("33333333-3333-3333-3333-333333333333")
 CONTINUATION_ID = UUID("44444444-4444-4444-4444-444444444444")
 ASSISTANT_MESSAGE_ID = UUID("55555555-5555-5555-5555-555555555555")
+STOP = {
+    "conversationId": str(CONVERSATION_ID),
+    "generationId": str(GENERATION_ID),
+    "idempotencyKey": "stop-key-0001",
+    "expectedVersion": 2,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -286,6 +293,43 @@ def test_a_settled_stop_is_200():
 
     assert response.status_code == 200
     assert response.json()["data"]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize(
+    ("status", "http_status", "reported"),
+    [
+        (GenerationStatus.STOP_REQUESTED, 202, "stop_requested"),
+        # Nothing is left to confirm it: polling for a stop would never end.
+        (GenerationStatus.FAILED, 200, "not_inflight"),
+    ],
+)
+def test_only_a_turn_still_running_is_worth_polling(status, http_status, reported):
+    owner = uuid4()
+    service = _Service(snapshot=_snapshot(status=status), owner=owner)
+
+    with Container.message_service.override(providers.Object(service)):
+        response = _client(service, owner).post("/messages/stop", json=STOP)
+
+    assert response.status_code == http_status
+    assert response.json()["data"]["status"] == reported
+
+
+@pytest.mark.parametrize(
+    ("refusal", "http_status"),
+    [(GenerationNotFound("gone"), 404), (StaleCommand("moved on"), 409)],
+)
+def test_a_refused_stop_is_not_a_server_error(refusal, http_status):
+    owner = uuid4()
+    service = _Service(snapshot=_snapshot(status=GenerationStatus.RUNNING), owner=owner)
+
+    async def refuse(**_kwargs):
+        raise refusal
+
+    service.stop_generation = refuse
+    with Container.message_service.override(providers.Object(service)):
+        response = _client(service, owner).post("/messages/stop", json=STOP)
+
+    assert response.status_code == http_status
 
 
 def test_the_stop_response_carries_the_durable_snapshot():

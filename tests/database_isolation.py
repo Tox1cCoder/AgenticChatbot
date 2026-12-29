@@ -19,9 +19,13 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from collections.abc import Coroutine
+from typing import Any, TypeVar
 
 import pytest
 from sqlalchemy.engine import make_url
+
+T = TypeVar("T")
 
 TEST_DATABASE_ENV = "TEST_DATABASE_URL"
 SKIP_REASON = "needs TEST_DATABASE_URL (a dedicated database, never the app database)"
@@ -126,6 +130,15 @@ def async_test_database_available() -> bool:
         except Exception:  # noqa: BLE001 - any failure means "not reachable"
             return False
 
-    if sys.platform == "win32":
-        return asyncio.run(probe(), loop_factory=asyncio.SelectorEventLoop)
-    return asyncio.run(probe())
+    return run_on_psycopg_loop(probe())
+
+
+def run_on_psycopg_loop(coro: Coroutine[Any, Any, T]) -> T:
+    """``asyncio.run`` on a loop async psycopg accepts.
+
+    Windows defaults to a Proactor loop, which psycopg refuses. ``Runner``
+    takes a loop factory on Python 3.11, where ``asyncio.run`` does not yet.
+    """
+    factory = asyncio.SelectorEventLoop if sys.platform == "win32" else None
+    with asyncio.Runner(loop_factory=factory) as runner:
+        return runner.run(coro)

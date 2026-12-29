@@ -45,6 +45,7 @@ from .agents.planning_agent import PlanningAgent
 from .agents.rag_agent import RAGAgent
 from .agents.search_agent import SearchAgent, build_search_specialist_definition
 from .canvas_state import CANVAS_EDIT_DENIED_TOOL_NAMES, CanvasArtifactSnapshot
+from .durable_execution import TurnState, advance_turn
 from .history import ConversationHistoryProvider
 from .hitl_config import (
     build_interrupt_response,
@@ -325,10 +326,13 @@ class MultiAgentWorkflow(
         self._model_usage_recorder = model_usage_recorder
         self._web_research_service = web_research_service
 
-        # Durable mutation receipts. Absent (no repository wired), mutations run
-        # exactly as before: the crash gap stays open and is not concealed.
+        # Durable mutation receipts. Without a repository no write is sent.
         self._receipt_service = (
-            ToolExecutionReceiptService(repository=tool_execution_receipt_repository)
+            ToolExecutionReceiptService(
+                repository=tool_execution_receipt_repository,
+                # A queued write waits as long as the one ahead of it may run.
+                admission_wait_seconds=settings.tool_execution_max_interactive_timeout_seconds,
+            )
             if tool_execution_receipt_repository is not None
             else None
         )
@@ -342,6 +346,7 @@ class MultiAgentWorkflow(
                 rag_agent=self.rag_agent,
                 agent_lookup=self._agent_for_rag_request,
                 settings=settings,
+                receipt_service=self._receipt_service,
             ),
             grounded_answer_gate=self._grounded_answer_gate(),
             settings=settings,
@@ -783,6 +788,17 @@ class MultiAgentWorkflow(
             if status in ("pending", "in_progress"):
                 return i
         return None
+
+    @property
+    def write_in_flight(self) -> bool:
+        """Whether abandoning this process now would leave a write undecided."""
+        return self._receipt_service is not None and self._receipt_service.busy
+
+    async def turn_has_unresolved_write(self, **turn: Any) -> bool:
+        """Whether an earlier run of this turn sent a write it never heard back from."""
+        return self._receipt_service is not None and (
+            await self._receipt_service.turn_has_unresolved_mutation(**turn)
+        )
 
     async def initialize(self) -> None:
         if self._initialized:
@@ -1589,6 +1605,7 @@ class MultiAgentWorkflow(
             usage_recorder=self._model_usage_recorder,
             settings=settings,
             receipt_service=receipt_service,
+            image_store=lambda: getattr(self, "chat_image_service", None),
             web_research_service=self._web_research_service,
             custom_definition_resolver=self._custom_specialist_definition,
         )
@@ -1769,6 +1786,7 @@ class MultiAgentWorkflow(
                 mode="public",
                 execution_budget=request.extras.get("execution_budget"),
                 logical_turn_id=state_view.logical_turn_id(),
+                thread_id=request.extras.get("thread_id"),
             )
         )
 
@@ -1791,6 +1809,9 @@ class MultiAgentWorkflow(
                     {"execution_budget": dict(result.execution_budget)}
                     if result.execution_budget
                     else {}
+                ),
+                **(
+                    {"mutation_outcome_unknown": True} if result.mutation_outcome_unknown else {}
                 ),
                 **({"images": list(images)} if images else {}),
             },
@@ -2075,14 +2096,26 @@ class MultiAgentWorkflow(
                 else None
             )
             agent_response = self._finalized_response(final_state)
+        return self._with_planning_metadata(agent_response, final_state)
 
-        final_agent_id = (
-            final_state.get("active_agent_id") if isinstance(final_state, dict) else None
-        )
-        if agent_response and final_agent_id == "planning_agent":
-            agent_response = self._attach_planning_state_metadata(agent_response, final_state)
+    def _with_planning_metadata(
+        self, response: AgentResponse | None, final_state: dict[str, Any] | None
+    ) -> AgentResponse | None:
+        if (
+            response is not None
+            and isinstance(final_state, dict)
+            and final_state.get("active_agent_id") == "planning_agent"
+        ):
+            return self._attach_planning_state_metadata(response, final_state)
+        return response
 
-        return agent_response
+    def _final_response(self, final_state: dict[str, Any]) -> AgentResponse | None:
+        """The answer a finished turn's state holds, ready for the service layer."""
+        return self._with_planning_metadata(self._finalized_response(final_state), final_state)
+
+    async def advance_turn(self, **turn: Any) -> TurnState:
+        """Continue a turn from its checkpoint; see :mod:`app.ai.durable_execution`."""
+        return await advance_turn(self, **turn)
 
     async def resume_with_decisions_stream(
         self,
@@ -2385,8 +2418,7 @@ class MultiAgentWorkflow(
 
         if not ctx.internal_content_only:
             apply_accumulated_thinking(response, ctx.accumulated_thinking)
-        if isinstance(final_state, dict) and final_state.get("active_agent_id") == "planning_agent":
-            response = self._attach_planning_state_metadata(response, final_state)
+        response = self._with_planning_metadata(response, final_state)
 
         yield make_event("complete", sequence=0, data={"response": response})
 

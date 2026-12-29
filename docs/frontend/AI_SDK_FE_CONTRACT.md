@@ -32,6 +32,14 @@ below is informational and must not override that contract.
 
 All endpoints require the normal `Authorization: Bearer <jwt>` header.
 
+To run a message without holding a stream open, so that the user can close the page
+and come back to the answer, use the JSON routes in
+[background-generations.md](../api/background-generations.md). They are opt-in and
+change nothing in this contract. While a background job runs, `POST /api/chat`
+answers with the usual turn conflict; its approvals, Continue and Stop go to the
+routes in that guide, and `/ai/resume-interrupt` and `/ai/continue` refuse them with
+`background_control_required`.
+
 For usage capability discovery, dashboards, conversation totals, refresh behavior, and
 the complete context-gauge UI contract, use
 [`TOKEN_USAGE_AI_SDK_FE_CONTRACT.md`](TOKEN_USAGE_AI_SDK_FE_CONTRACT.md).

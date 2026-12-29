@@ -24,6 +24,7 @@ from mcp.types import CONNECTION_CLOSED
 from app.core.mcp_adapter_utils import (
     build_mcp_server_entry,
     clean_mcp_tool_name,
+    keep_failure_status,
     sanitize_mcp_schema,
 )
 from client_backend.core.logging import get_logger
@@ -57,6 +58,8 @@ class MCPTool:
     input_schema: dict[str, Any]
     # Mutations are gated for human approval by the server.
     mutation: bool = False
+    # Known to change nothing, so the server may repeat a call it lost track of.
+    read_only: bool = False
 
     @property
     def qualified_id(self) -> str:
@@ -177,7 +180,7 @@ class _ServerSession:
     async def _hold_open(self, ready: asyncio.Future[list[BaseTool]]) -> None:
         try:
             async with self._client.session(self._server_name) as session:
-                ready.set_result(list(await load_mcp_tools(session)))
+                ready.set_result([keep_failure_status(t) for t in await load_mcp_tools(session)])
                 self._opened = True
                 await self._stop_requested.wait()
         except BaseException as exc:
@@ -430,6 +433,11 @@ class LocalMCPManager:
                     server_name=server_name,
                     input_schema=sanitize_mcp_schema(getattr(tool, "args_schema", None)),
                     mutation=desktop_commander and is_mutating_tool(name),
+                    read_only=(
+                        not is_mutating_tool(name)
+                        if desktop_commander
+                        else (getattr(tool, "metadata", None) or {}).get("readOnlyHint") is True
+                    ),
                 )
             )
         return records
@@ -466,6 +474,7 @@ class LocalMCPManager:
                 "qualified_id": tool.qualified_id,
                 "input_schema": tool.input_schema,
                 "mutation": tool.mutation,
+                "read_only": tool.read_only,
             }
             for tool in self.get_all_tools()
         ]

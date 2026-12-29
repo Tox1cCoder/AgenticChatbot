@@ -33,6 +33,7 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from app.core.config import settings
+from app.core.turn_budget import charge_model_attempt
 from app.observability.model_usage import ModelUsageMetrics, model_usage_metrics
 from app.repositories.model_usage import RecordEventCommand
 from app.usage.context import current_usage_context
@@ -129,7 +130,13 @@ class ModelUsageRecorder:
         estimate: EstimateCallback | None = None,
         usage_transform: UsageTransform | None = None,
     ) -> Any:
-        """Execute ``call`` once, record its outcome off the event loop, return it."""
+        """Execute ``call`` once, record its outcome off the event loop, return it.
+
+        Every attempt at a provider passes here, whoever retries or falls back, so
+        this is where a background turn pays for one. A turn with nothing left
+        raises before the call, and nothing is recorded: nothing was sent.
+        """
+        await charge_model_attempt()
         if not settings.model_usage_tracking_enabled:
             return await call()
         context = self._context_provider()

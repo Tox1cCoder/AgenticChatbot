@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import contextlib
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -97,6 +97,29 @@ class MessageCreate(BaseModel):
     @classmethod
     def _normalize_model_request(cls, value: Any) -> dict[str, Any] | None:
         return normalize_message_model_request(value)
+
+
+class BackgroundSubmit(MessageCreate):
+    """One send to be answered in the background.
+
+    The same message an interactive send carries, plus the key that names the
+    intent. A client generates the key once per send and repeats it on every
+    retry; the server answers every repeat with the job the first one created.
+    """
+
+    role: Literal[MessageRole.user] = Field(
+        default=MessageRole.user, description="Always a user message"
+    )
+    idempotency_key: str = Field(
+        ..., min_length=8, max_length=160, description="Identifies this send across retries"
+    )
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def _key_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("idempotencyKey must not be blank")
+        return value
 
 
 class MessageUpdate(BaseModel):
@@ -330,6 +353,65 @@ class ContinueGenerationRequest(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
 
+class _BackgroundCommandRequest(BaseModel):
+    """What every command to a background job carries. The job itself is in the path."""
+
+    conversation_id: UUID = Field(..., description="Conversation ID")
+    idempotency_key: str = Field(
+        ...,
+        min_length=8,
+        max_length=160,
+        description="Generated once per command; a repeat returns the recorded result",
+    )
+    expected_version: int = Field(
+        ..., ge=1, description="Lifecycle version this command was issued against"
+    )
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+class BackgroundResumeRequest(_BackgroundCommandRequest):
+    """Answer what a parked background job waits for.
+
+    For an approval, one decision for each pending tool call. For a device that was
+    reconnected, no decisions: being back approves nothing.
+    """
+
+    interrupt_id: str = Field(
+        ..., min_length=1, max_length=255, description="`pendingAction.interruptId`"
+    )
+    decisions: list[InterruptDecision] = Field(default_factory=list)
+
+    @field_validator("decisions", mode="before")
+    @classmethod
+    def _normalize_decisions_keys(cls, value):
+        if not isinstance(value, list):
+            return value
+        return [
+            convert_dict_keys_to_snake_case(item) if isinstance(item, dict) else item
+            for item in value
+        ]
+
+
+class BackgroundContinueRequest(_BackgroundCommandRequest):
+    """Go on with an answer that ran out of budget."""
+
+    continuation_id: UUID = Field(..., description="Single-use ID from the job's status")
+
+
+class PendingActionResponse(BaseModel):
+    """What a parked generation needs from its owner. References, never arguments."""
+
+    kind: str
+    interrupt_id: str | None = None
+    interrupt_ids: list[str] = Field(default_factory=list)
+    tool_names: list[str] = Field(default_factory=list)
+    device_id: UUID | None = None
+    expires_at: datetime | None = None
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
 class GenerationSnapshotResponse(BaseModel):
     """The lifecycle state every transport publishes.
 
@@ -349,5 +431,32 @@ class GenerationSnapshotResponse(BaseModel):
     continuation_block_reason: str | None = None
     assistant_message_id: UUID | None = None
     terminal_reason: str | None = None
+    execution_mode: str = "interactive"
+    phase: str | None = None
+    updated_at: datetime | None = None
+    pending_action: PendingActionResponse | None = None
+
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+
+class BackgroundJobResponse(GenerationSnapshotResponse):
+    """A background job, and where to read its state from now on."""
+
+    status_url: str
+
+
+class BackgroundCapabilities(BaseModel):
+    """Whether a client should offer to run a message in the background."""
+
+    enabled: bool
+
+
+class BackgroundJobPage(BaseModel):
+    """Recent background jobs, newest first."""
+
+    items: list[BackgroundJobResponse]
+    next_before: UUID | None = Field(
+        default=None, description="Pass as `before` for the next page; null on the last one"
+    )
 
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)

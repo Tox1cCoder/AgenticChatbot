@@ -2,10 +2,13 @@
 
 import logging
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import exists, select, update
+from sqlalchemy.orm import Session
 
+from app.models.generation import Generation
 from app.models.hitl_interrupt import HITLInterrupt, HITLInterruptStatus
 
 logger = logging.getLogger(__name__)
@@ -57,6 +60,53 @@ class HITLInterruptRepository:
             db.commit()
             db.refresh(record)
             return record
+
+    @staticmethod
+    def open_in_session(session: Session, interrupt_id: str, **fields: Any) -> HITLInterrupt:
+        """Ask for a decision in the caller's transaction, which the caller commits.
+
+        LangGraph derives an interrupt id from the task that raised it, so a task
+        that pauses twice asks under the same id. The second question replaces
+        the first one, which has been answered.
+        """
+        record = session.get(HITLInterrupt, interrupt_id, with_for_update=True)
+        if record is None:
+            record = HITLInterrupt(id=interrupt_id)
+            session.add(record)
+        elif (record.user_id, record.conversation_id) != (
+            fields["user_id"],
+            fields["conversation_id"],
+        ):
+            raise ValueError("interrupt_belongs_to_another_conversation")
+        for name, value in fields.items():
+            setattr(record, name, value)
+        record.status = HITLInterruptStatus.PENDING
+        record.resolved_at = None
+        record.resolved_by_user_id = None
+        record.resolution_source = None
+        return record
+
+    @staticmethod
+    def close_in_session(
+        session: Session,
+        thread_id: str,
+        status: HITLInterruptStatus,
+        outcome: HITLInterruptStatus,
+        *,
+        resolution_source: str,
+    ) -> None:
+        """Move a turn's requests on in the caller's transaction, which the caller commits."""
+        now = datetime.now(UTC)
+        session.execute(
+            update(HITLInterrupt)
+            .where(HITLInterrupt.thread_id == thread_id, HITLInterrupt.status == status)
+            .values(
+                status=outcome,
+                resolution_source=resolution_source,
+                resolved_at=now,
+                updated_at=now,
+            )
+        )
 
     def try_transition_to_resolving(
         self,
@@ -222,6 +272,10 @@ class HITLInterruptRepository:
         Called when a sidecar reconnects with a new session to prevent stale
         interrupts from being resumed against the wrong session.
 
+        Requests of background turns are left alone. Their worker compares the
+        connection itself before it runs anything, and asks again if it changed;
+        expiring the request would end a job the user is about to answer.
+
         Returns the number of records expired.
         """
         now = datetime.now(UTC)
@@ -233,6 +287,10 @@ class HITLInterruptRepository:
                     HITLInterrupt.status == HITLInterruptStatus.PENDING,
                     HITLInterrupt.session_id != current_session_id,
                     HITLInterrupt.session_id.is_not(None),
+                    ~exists().where(
+                        Generation.checkpoint_thread_id == HITLInterrupt.thread_id,
+                        Generation.submission_key.is_not(None),
+                    ),
                 )
                 .values(
                     status=HITLInterruptStatus.EXPIRED,

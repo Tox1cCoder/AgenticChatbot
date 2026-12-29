@@ -20,6 +20,7 @@ from app.core.config import settings
 from app.database.session import get_db
 from app.models.user import User
 from app.schemas.runtime_protocol import (
+    RUNTIME_ERROR_DEVICE_DISCONNECTED,
     RUNTIME_MESSAGE_ERROR,
     RUNTIME_MESSAGE_HEARTBEAT,
     RUNTIME_MESSAGE_TOOL_RESULT,
@@ -225,9 +226,11 @@ class DeviceRuntimeGateway:
                         request_id=request.request_id,
                         success=False,
                         error=str(exc),
+                        # Named as a lost device rather than by exception:
+                        # part of the frame may have reached it.
                         error_context=RuntimeErrorContext(
                             message=str(exc),
-                            code=exc.__class__.__name__,
+                            code=RUNTIME_ERROR_DEVICE_DISCONNECTED,
                             detail={
                                 "device_id": str(self.device_id),
                                 "tool_name": request.tool_name,

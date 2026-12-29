@@ -33,6 +33,7 @@ from typing import Any
 
 from app.core.producer_identity import current_producer_token
 from app.models.generation import (
+    APPROVAL_PAUSE_REASON,
     TERMINAL_STATUSES,
     GenerationCommandAction,
     GenerationStatus,
@@ -62,13 +63,12 @@ __all__ = [
     "StaleCommand",
 ]
 
-#: The block reason an approval pause is recorded with. The turn holds no
-#: worker while a human decides, so it must leave the active statuses or the
-#: conversation refuses every other message; ``continuable`` is the one paused
-#: status outside them. The block reason is what keeps it from being mistaken
-#: for a budget pause: Continue is refused, and only the approval resume
-#: (:meth:`GenerationControlService.mark_resumed_after_approval`) moves it on.
-APPROVAL_PAUSE_REASON = "tool_approval_required"
+# An approval pause is recorded with ``APPROVAL_PAUSE_REASON``. The turn holds no
+# worker while a human decides, so it must leave the active statuses or the
+# conversation refuses every other message; ``continuable`` is the one paused
+# status outside them. The block reason is what keeps it from being mistaken
+# for a budget pause: Continue is refused, and only the approval resume
+# (:meth:`GenerationControlService.mark_resumed_after_approval`) moves it on.
 
 #: Statuses a worker may report a stop from. Broad on purpose: a stop can land
 #: while the turn is still starting, and refusing it there would leave the row
@@ -162,7 +162,9 @@ class GenerationControlService:
         bus: Any,
         stop_wait_seconds: float = 5.0,
         hitl_interrupt_repository: Any = None,
+        background_repository: Any = None,
     ) -> None:
+        self._background_repository = background_repository
         self._hitl_interrupt_repository = hitl_interrupt_repository
         self._repository = repository
         self._bus = bus
@@ -345,6 +347,8 @@ class GenerationControlService:
         snapshot = await self._require_owned(
             command.generation_id, command.user_id, command.conversation_id
         )
+        if snapshot.execution_mode == "background":
+            return await self._stop_background(command)
         claim = await self._repository.aclaim_command(
             generation_id=command.generation_id,
             idempotency_key=command.idempotency_key,
@@ -561,6 +565,29 @@ class GenerationControlService:
         # that misses the signal still finds stop_requested on its next check.
         await self._bus.publish_stop(result.generation_id, result.version)
         return result
+
+    async def _stop_background(self, command: StopGenerationCommand) -> GenerationSnapshot:
+        """Stop a background job, whose claim, change and result are one transaction."""
+        from app.repositories.background_commands import CommandKeyReused, ControlCommand
+
+        try:
+            outcome = await self._background_repository.astop(
+                ControlCommand(
+                    generation_id=command.generation_id,
+                    user_id=command.user_id,
+                    conversation_id=command.conversation_id,
+                    key=command.idempotency_key,
+                    expected_version=command.expected_version,
+                )
+            )
+        except CommandKeyReused as exc:
+            raise IllegalTransition(
+                "this idempotency key was already used for a different command"
+            ) from exc
+        snapshot = outcome.snapshot
+        if snapshot.status is GenerationStatus.STOP_REQUESTED:
+            await self._bus.publish_stop(snapshot.generation_id, snapshot.version)
+        return snapshot
 
     async def _require_owned(
         self, generation_id: uuid.UUID, user_id: uuid.UUID, conversation_id: uuid.UUID

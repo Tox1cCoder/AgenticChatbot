@@ -5,10 +5,12 @@ from uuid import UUID
 from sqlalchemy import asc, case, desc, exists, func, or_, select
 from sqlalchemy.orm import Session
 
+from app.core.exceptions import ConversationTurnConflictError
 from app.models.conversation import Conversation
 from app.models.enums import PlanLifecycle
 from app.models.message import Message
 from app.repositories.command_strategy import DefaultCommandStrategy
+from app.repositories.generation import has_active_background_job
 from app.repositories.query_strategy import DefaultQueryStrategy
 from app.repositories.session_transport import RepositorySessionMixin
 from app.repositories.utils.pagination import Paginator
@@ -391,8 +393,20 @@ class ConversationRepository(RepositorySessionMixin):
             return db_obj
 
     def delete(self, id: UUID) -> bool:
-        """Delete conversation by ID"""
+        """Delete conversation by ID, unless background work is running in it.
+
+        A foreground turn ends with its connection; a background one would run
+        on, spending and writing for a conversation nobody can open. The lock is
+        the one acceptance takes, so a send cannot be accepted in between.
+        """
         with self.session_factory() as session:
+            session.execute(
+                select(Conversation.id)
+                .where(Conversation.id == id)
+                .with_for_update(key_share=True)
+            )
+            if has_active_background_job(session, id):
+                raise ConversationTurnConflictError
             return self._crud_strategy.delete(session, id)
 
     def exists(self, id: UUID) -> bool:

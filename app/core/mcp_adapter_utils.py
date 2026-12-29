@@ -9,6 +9,22 @@ from typing import Any
 from pydantic import BaseModel as PydanticBaseModel
 
 
+class FailedToolContent(list[Any]):
+    """The content of an MCP result that its server flagged ``isError``.
+
+    The adapter turns such a result into plain content blocks, which read like any
+    other answer. The type is what still says that the tool failed.
+    """
+
+
+def keep_failure_status(tool: Any) -> Any:
+    """Make ``tool`` answer a failed MCP call with :class:`FailedToolContent`."""
+    describe = getattr(tool, "handle_tool_error", None)
+    if callable(describe):
+        tool.handle_tool_error = lambda error: FailedToolContent(describe(error))
+    return tool
+
+
 def default_mcp_input_schema() -> dict[str, Any]:
     """Return the normalized empty input schema used for tools without arguments."""
 
@@ -242,4 +258,4 @@ def clone_mcp_tool(tool: Any, *, server_name: str | None = None) -> Any:
         metadata["source_tool_name"] = cloned_tool.name
         metadata["qualified_tool_id"] = f"{server_name}::{cloned_tool.name}"
         cloned_tool.metadata = metadata
-    return cloned_tool
+    return keep_failure_status(cloned_tool)

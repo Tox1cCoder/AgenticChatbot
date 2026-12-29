@@ -11,7 +11,7 @@ from .conftest import FakePopen
 def _captured_cmds(
     monkeypatch, *, system: str, env: dict[str, str] | None = None
 ) -> list[list[str]]:
-    """Return [parse_cmd, index_cmd, summary_cmd] spawned by start_worker()."""
+    """Return [parse_cmd, index_cmd, summary_cmd, chat_cmd] spawned by start_worker()."""
     spawned: list[list[str]] = []
 
     monkeypatch.setattr("app.workers.start_worker.os.chdir", lambda _path: None)
@@ -49,8 +49,8 @@ def _captured_cmds(
 
 def test_windows_auto_pool_resolves_to_threads(monkeypatch):
     cmds = _captured_cmds(monkeypatch, system="Windows", env={"CELERY_WORKER_POOL": "auto"})
-    assert len(cmds) == 3, "Expected parse, index, and summary worker processes"
-    for cmd in cmds:
+    assert len(cmds) == 4, "Expected parse, index, summary, and chat worker processes"
+    for cmd in cmds[:3]:
         joined = " ".join(cmd)
         assert "--pool=threads" in joined
         assert "--pool=solo" not in joined
@@ -58,7 +58,7 @@ def test_windows_auto_pool_resolves_to_threads(monkeypatch):
 
 def test_linux_auto_pool_resolves_to_prefork(monkeypatch):
     cmds = _captured_cmds(monkeypatch, system="Linux", env={"CELERY_WORKER_POOL": "auto"})
-    assert len(cmds) == 3
+    assert len(cmds) == 4
     for cmd in cmds:
         joined = " ".join(cmd)
         assert "--pool=prefork" in joined
@@ -74,7 +74,7 @@ def test_concurrency_is_configurable(monkeypatch):
             "CELERY_INDEX_CONCURRENCY": "2",
         },
     )
-    assert len(cmds) == 3
+    assert len(cmds) == 4
     # parse worker
     parse_joined = " ".join(cmds[0])
     assert "--concurrency=4" in parse_joined
@@ -91,7 +91,7 @@ def test_concurrency_is_configurable(monkeypatch):
 
 def test_explicit_solo_remains_available(monkeypatch):
     cmds = _captured_cmds(monkeypatch, system="Windows", env={"CELERY_WORKER_POOL": "solo"})
-    assert len(cmds) == 3
+    assert len(cmds) == 4
     for cmd in cmds:
         joined = " ".join(cmd)
         assert "--pool=solo" in joined
@@ -110,8 +110,8 @@ def test_time_limits_passed_through(monkeypatch):
             "CELERY_INDEX_TIME_LIMIT": "120",
         },
     )
-    assert len(cmds) == 3
-    for cmd in cmds:
+    assert len(cmds) == 4
+    for cmd in cmds[:3]:
         joined = " ".join(cmd)
         assert "--max-tasks-per-child=5" in joined
     # parse worker time limit should be mineru_timeout + 60
@@ -123,10 +123,66 @@ def test_time_limits_passed_through(monkeypatch):
     assert "--time-limit=120" in index_joined
 
 
+def test_the_chat_worker_isolates_each_job_whatever_pool_is_configured(monkeypatch):
+    env = {"CELERY_WORKER_POOL": "threads", "CELERY_CHAT_CONCURRENCY": "3"}
+    linux = " ".join(_captured_cmds(monkeypatch, system="Linux", env=env)[3])
+    windows = " ".join(_captured_cmds(monkeypatch, system="Windows", env=env)[3])
+
+    assert "--queues=chat" in linux and "--hostname=worker-chat@%h" in linux
+    assert "--pool=prefork" in linux and "--concurrency=3" in linux
+    assert "--pool=solo" in windows and "--concurrency=1" in windows
+
+
+def test_the_chat_worker_outlives_a_turn_and_a_broker_outage(monkeypatch):
+    from app.repositories.background_lease import MAX_ACTIVE_SECONDS
+    from app.workers import start_worker
+
+    chat = _captured_cmds(monkeypatch, system="Linux")[3]
+    limits = {arg.split("=")[0]: arg.split("=")[1] for arg in chat if "limit=" in arg}
+    assert MAX_ACTIVE_SECONDS < int(limits["--soft-time-limit"]) < int(limits["--time-limit"])
+
+    spawned = []
+    monkeypatch.setattr(
+        start_worker.subprocess, "Popen", lambda cmd, env=None: spawned.append(env)
+    )
+    start_worker._spawn_chat_worker("Linux", start_worker_settings())
+    (env,) = spawned
+    assert env["CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS"] == "false"
+    assert len(env) > 1, "the worker still needs the inherited environment"
+
+
+def start_worker_settings():
+    from app.core.config import get_settings
+
+    return get_settings()
+
+
+def test_compose_runs_the_chat_worker_with_the_same_guarantees():
+    from pathlib import Path
+
+    import yaml
+
+    from app.repositories.background_lease import MAX_ACTIVE_SECONDS
+
+    compose = yaml.safe_load(Path("compose.yaml").read_text(encoding="utf-8"))
+    worker, summary = compose["services"]["worker-chat"], compose["services"]["worker-summary"]
+    command = worker["command"][-1]
+    assert "--queues=chat " in command and "--pool=prefork" in command
+    assert int(command.split("--soft-time-limit=")[1].split()[0]) > MAX_ACTIVE_SECONDS
+    assert worker["environment"]["CELERY_HEALTH_NODE"] in command
+    assert (
+        worker["environment"]["CELERY_WORKER_CANCEL_LONG_RUNNING_TASKS_ON_CONNECTION_LOSS"]
+        == "false"
+    )
+    # Uploads accepted by the API are read by whichever host runs the job.
+    assert worker["volumes"] == summary["volumes"] == compose["services"]["api"]["volumes"]
+    assert "uploads:/app/app/storage" in worker["volumes"]
+
+
 def test_hostname_disambiguation(monkeypatch):
     """Each worker must have a distinct hostname for Celery monitoring."""
     cmds = _captured_cmds(monkeypatch, system="Linux", env={"CELERY_WORKER_POOL": "prefork"})
-    assert len(cmds) == 3
+    assert len(cmds) == 4
     parse_joined = " ".join(cmds[0])
     index_joined = " ".join(cmds[1])
     assert "--hostname=worker-parse@%h" in parse_joined
@@ -193,7 +249,7 @@ def test_mineru_probe_only_opens_http_urls(monkeypatch):
 
 def test_every_beat_task_lands_on_a_queue_start_worker_consumes(monkeypatch):
     """An unrouted task goes to Celery's default "celery" queue, which none of
-    the three spawned workers consume: its beat entry fires and it never runs."""
+    the four spawned workers consume: its beat entry fires and it never runs."""
     import app.workers.cleanup_tasks  # noqa: F401 - registers its beat entries
     import app.workers.document_processor  # noqa: F401
     from app.workers.celery_app import celery_app

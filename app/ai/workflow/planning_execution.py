@@ -25,7 +25,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, NotRequired
+from typing import TYPE_CHECKING, Any, NotRequired
 
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
@@ -52,15 +52,26 @@ from app.ai.workflow.contracts import (
     WorkerTask,
 )
 from app.ai.workflow.execution_budget import (
+    OUT_OF_CALLS_TEXT,
     ExecutionBudgetAccountant,
     ExecutionBudgetLimits,
     ExecutionBudgetState,
+    WorkerAllowance,
+    split_allowance,
 )
 from app.ai.workflow.inventory import RoutingInventory
 from app.ai.workflow.middleware import _stream_writer
 from app.ai.workflow.specialists import HARD_LIMIT_PARTIAL_TEXT, UnavailableSpecialist
 from app.core.rich_response import strip_inline_rich_markers
+from app.core.turn_budget import (
+    TurnBudgetSpent,
+    current_turn_budget,
+    writing_the_answer,
+)
 from app.observability.routing import get_routing_metrics_recorder
+
+if TYPE_CHECKING:
+    from app.ai.workflow.rag_execution import RagInvocationScope
 
 logger = logging.getLogger(__name__)
 
@@ -279,6 +290,7 @@ def validate_dispatch_call(
     inventory: RoutingInventory,
     limits: PlanningLimits,
     resolve_allowed_tools: Callable[[str, Mapping[str, Any]], tuple[str, ...]],
+    available: WorkerAllowance | None,
 ) -> PlanningDispatch:
     """Validate the entire proposal before returning server-owned tasks.
 
@@ -286,6 +298,10 @@ def validate_dispatch_call(
     failure. Every ``Send`` the caller later builds comes from the returned
     dispatch, so there is no window in which some tasks are scheduled and
     others are still being checked.
+
+    ``available`` is what the parent can spare. It is divided here, so a wave that
+    cannot give each worker one model call is rejected before anything runs. ``None``
+    leaves every worker the limits of its own runtime.
     """
     tool_call_id = str(tool_call.get("id") or "")
     if not tool_call_id:
@@ -329,6 +345,15 @@ def validate_dispatch_call(
         if len(task.objective) > limits.objective_max_chars:
             raise InvalidPlanningDispatch("objective_too_long", tool_call_id)
 
+    workers = len(proposal.tasks)
+    model_shares: Sequence[int | None] = (None,) * workers
+    tool_shares: Sequence[int | None] = (None,) * workers
+    if available is not None:
+        if available.model_calls < workers:
+            raise InvalidPlanningDispatch("insufficient_model_budget", tool_call_id)
+        model_shares = split_allowance(available.model_calls, workers)
+        tool_shares = split_allowance(available.tool_calls, workers)
+
     parent_context = _build_parent_context(state, limits, tool_call_id)
     dispatch_id = _dispatch_identity(tool_call_id, wave)
     model_request = state.get("model_request")
@@ -341,7 +366,9 @@ def validate_dispatch_call(
             objective=proposed.objective,
             agent_id=proposed.agent_id,
             parent_context=parent_context,
-            allowed_tool_ids=tuple(resolve_allowed_tools(proposed.agent_id, state)),
+            **_worker_scope(resolve_allowed_tools(proposed.agent_id, state), tool_shares[position]),
+            max_model_calls=model_shares[position],
+            max_tool_calls=tool_shares[position],
             model_request=model_request if isinstance(model_request, dict) else None,
             related_todo_ids=proposed.related_todo_ids,
         )
@@ -354,6 +381,32 @@ def validate_dispatch_call(
         wave=wave,
         tasks=tasks,
     )
+
+
+def _worker_scope(allowed: Sequence[str], tool_calls: int | None) -> dict[str, Any]:
+    """Which tools a task gets. A task that may not call any is not offered any."""
+    if tool_calls == 0:
+        return {"scope_mode": "none"}
+    if allowed:
+        return {"scope_mode": "allowlist", "allowed_tool_ids": tuple(allowed)}
+    return {"scope_mode": "inherit"}
+
+
+def _wave_usage(dispatch: PlanningDispatch, results: Sequence[WorkerResult]) -> WorkerAllowance:
+    """What a wave used of its shares. A worker that did not say used all of its own."""
+    reported = {result.task_id: result for result in results}
+    model_calls = tool_calls = 0
+    for task in dispatch.tasks:
+        if task.max_model_calls is None:
+            continue
+        result = reported.get(task.task_id)
+        if result is not None and result.model_calls is not None:
+            model_calls += result.model_calls
+            tool_calls += result.tool_calls or 0
+        else:
+            model_calls += task.max_model_calls
+            tool_calls += task.max_tool_calls or 0
+    return WorkerAllowance(model_calls=model_calls, tool_calls=tool_calls)
 
 
 def collect_worker_results(
@@ -420,11 +473,13 @@ class PlanningWorkerRuntime:
         )
 
         if task.agent_id == PLANNING_AGENT_ID:
-            return self._finish(writer, failed_worker(task, "recursive_planning"), agent_name)
+            return self._finish(writer, _never_ran(task, "recursive_planning"), agent_name)
 
+        rag_scope: RagInvocationScope | None = None
         try:
             if task.agent_id == RAG_AGENT_ID:
-                result = await self._run_rag_worker(task, state)
+                rag_scope = self._rag_scope(task, state)
+                result = await self._run_rag_worker(task, rag_scope)
             else:
                 result = await self._run_specialist_worker(task, state)
         except GraphBubbleUp:
@@ -444,14 +499,14 @@ class PlanningWorkerRuntime:
             )
             raise
         except (ModelCallLimitExceededError, ToolCallLimitExceededError):
-            return self._finish(writer, failed_worker(task, "agent_execution_limit"), agent_name)
+            result = _failed_run(task, "agent_execution_limit", rag_scope)
         except TimeoutError:
-            return self._finish(writer, failed_worker(task, "worker_timeout"), agent_name)
+            result = _failed_run(task, "worker_timeout", rag_scope)
         except UnavailableSpecialist:
-            return self._finish(writer, failed_worker(task, "agent_unavailable"), agent_name)
+            result = _never_ran(task, "agent_unavailable")
         except Exception as exc:  # noqa: BLE001 - normalized into a typed result
             logger.warning("Planning worker %s failed: %s", task.task_id, exc)
-            return self._finish(writer, failed_worker(task, "tool_execution_failed"), agent_name)
+            result = _failed_run(task, "tool_execution_failed", rag_scope)
 
         return self._finish(writer, result, agent_name)
 
@@ -492,21 +547,23 @@ class PlanningWorkerRuntime:
         request = build_worker_request(task, dict(state))
         return await self.specialist_factory.invoke_worker(request, task=task)
 
-    async def _run_rag_worker(self, task: WorkerTask, state: Mapping[str, Any]) -> WorkerResult:
-        """RAG workers use the same compiled graph and gate as top-level RAG."""
-        from app.ai.workflow.rag_execution import RagExecutionRequest
+    @staticmethod
+    def _rag_scope(task: WorkerTask, state: Mapping[str, Any]) -> RagInvocationScope:
+        from app.ai.workflow.rag_execution import RagExecutionRequest, RagInvocationScope
         from app.ai.workflow.specialists import build_worker_request
 
         request = build_worker_request(task, dict(state))
-        result = await self.rag_execution_graph.ainvoke(
-            RagExecutionRequest(
+        return RagInvocationScope(
+            request=RagExecutionRequest(
                 objective=task.objective,
                 conversation_id=request.conversation_id,
                 user_id=request.user_id,
                 device_id=request.device_id,
                 persona=request.persona,
                 model_request=request.model_request,
+                scope_mode=task.scope_mode,
                 allowed_tool_ids=task.allowed_tool_ids,
+                allowance=request.extras.get("allowance"),
                 hitl_policy=request.hitl_policy or {},
                 attachments=list(request.attachments),
                 mode="worker",
@@ -516,18 +573,28 @@ class PlanningWorkerRuntime:
                 # A delegated worker shares the turn's accounting: two workers
                 # searching the same thing is the duplication this bounds.
                 logical_turn_id=GraphStateView(dict(state)).logical_turn_id(),
+                thread_id=request.extras.get("thread_id"),
             )
         )
+
+    async def _run_rag_worker(self, task: WorkerTask, scope: RagInvocationScope) -> WorkerResult:
+        """RAG workers use the same compiled graph and gate as top-level RAG."""
+        result = await self.rag_execution_graph.ainvoke(scope.request, scope=scope)
+        spent = getattr(result, "execution_budget", None) or {}
+        content = str(getattr(result, "content", ""))
         return WorkerResult(
             dispatch_id=task.dispatch_id,
             task_id=task.task_id,
             position=task.position,
             agent_id=task.agent_id,
-            status="completed",
-            content=str(getattr(result, "content", "")),
+            status="partial" if content == OUT_OF_CALLS_TEXT else "completed",
+            content=content,
             evidence=tuple(getattr(result, "evidence", ()) or ()),
             artifacts=tuple(getattr(result, "artifacts", ()) or ()),
             images=tuple(getattr(result, "images", ()) or ()),
+            mutation_outcome_unknown=bool(getattr(result, "mutation_outcome_unknown", False)),
+            model_calls=spent.get("model_calls"),
+            tool_calls=spent.get("tool_calls"),
         )
 
 
@@ -546,6 +613,23 @@ def _worker_display_name(agent_id: str, state: Mapping[str, Any]) -> str | None:
         return None
     name = entry.get("name")
     return str(name) if name else None
+
+
+def _never_ran(task: WorkerTask, error_code: str) -> WorkerResult:
+    return failed_worker(task, error_code).model_copy(update={"model_calls": 0, "tool_calls": 0})
+
+
+def _failed_run(
+    task: WorkerTask, error_code: str, scope: RagInvocationScope | None
+) -> WorkerResult:
+    """A failure, with what was used before it when that is known."""
+    result = failed_worker(task, error_code)
+    if scope is None or scope.budget is None:
+        return result
+    spent = scope.budget
+    return result.model_copy(
+        update={"model_calls": spent.model_calls, "tool_calls": spent.tool_calls}
+    )
 
 
 def failed_worker(task: WorkerTask, error_code: str) -> WorkerResult:
@@ -825,7 +909,6 @@ class PlanningNodeFactory:
         before, only the recursion limit did, and the turn died as an error.
         """
         accountant = self._accountant(state)
-        accountant.note_model_call(planning=True)
         if _out_of_steps(state) and accountant.state.exhausted_by != "hard_limit":
             accountant.note_hard_limit()
         # A worker's undecidable side effect ends gathering for the turn, not
@@ -833,15 +916,12 @@ class PlanningNodeFactory:
         # receipt could recognise it repeating that effect. Read from the
         # checkpointed results, so a resumed turn takes the same branch.
         unconfirmed = any_mutation_outcome_unknown(state.get("worker_results") or ())
-        forced = accountant.state.forced_synthesis or unconfirmed
         # The reason travels with the forced call so the model is told the
         # truth: an unconfirmed change is not a spent budget, and the answer
         # has to name it rather than apologise for running out.
         reason = MUTATION_OUTCOME_UNKNOWN_REASON if unconfirmed else None
 
-        response = await self._call_model(
-            _forced_synthesis_state(state, reason=reason) if forced else state
-        )
+        response, forced = await self._model_turn(state, accountant, reason)
         content = str(getattr(getattr(response, "message", None), "content", "") or "")
         tool_calls = [
             dict(call)
@@ -850,9 +930,11 @@ class PlanningNodeFactory:
         budget = accountant.state.model_dump(mode="json")
 
         command = (
-            _reserved_answer(content, tool_calls, budget, reason=reason)
+            _reserved_answer(
+                content, tool_calls, budget, reason=reason, out_of_calls=response is None
+            )
             if forced
-            else await self._decide(state, content, tool_calls, response)
+            else await self._decide(state, content, tool_calls, response, accountant)
         )
         return Command(
             graph=command.graph,
@@ -863,6 +945,27 @@ class PlanningNodeFactory:
             },
             goto=command.goto,
         )
+
+    async def _model_turn(
+        self, state: Mapping[str, Any], accountant: ExecutionBudgetAccountant, reason: str | None
+    ) -> tuple[Any, bool]:
+        """The model's response, and whether it was asked for the answer.
+
+        ``None`` when no call was left to ask with. A retry can find that the turn
+        has only its last call left. That one is for the answer, so the same step
+        is then taken again as the answer. When that is refused as well there is
+        nothing left, and the next look says so.
+        """
+        while accountant.note_model_call(planning=True).allowed:
+            forced = accountant.state.forced_synthesis or reason is not None
+            try:
+                with writing_the_answer(forced):
+                    return await self._call_model(
+                        _forced_synthesis_state(state, reason=reason) if forced else state
+                    ), forced
+            except TurnBudgetSpent:
+                accountant.force_answer("model_calls")
+        return None, True
 
     def _accountant(self, state: Mapping[str, Any]) -> ExecutionBudgetAccountant:
         """This epoch's accountant, resumed from what earlier Planning nodes spent.
@@ -877,7 +980,9 @@ class PlanningNodeFactory:
                 budget_state = ExecutionBudgetState.model_validate(dict(carried))
             except ValidationError:
                 logger.warning("Ignored an unreadable carried execution budget in Planning")
-        accountant = ExecutionBudgetAccountant(limits=self._budget_limits, state=budget_state)
+        accountant = ExecutionBudgetAccountant(
+            limits=self._budget_limits, state=budget_state, turn=current_turn_budget()
+        )
         if not isinstance(carried, Mapping) or "turn_planning_model_calls" not in carried:
             # Older checkpoints stored only the public Planning count. Carry
             # it into the accountant once; never infer it from specialist totals.
@@ -892,6 +997,7 @@ class PlanningNodeFactory:
         content: str,
         tool_calls: list[dict[str, Any]],
         response: Any,
+        accountant: ExecutionBudgetAccountant,
     ) -> Command:
         """Route one unforced model turn by what it asked for."""
         if not tool_calls:
@@ -920,7 +1026,9 @@ class PlanningNodeFactory:
         names = {str(call.get("name") or "") for call in tool_calls}
 
         if DISPATCH_CONTROL_TOOL_NAME in names:
-            return await self._route_dispatch(state, ai_message, tool_calls)
+            return await self._route_dispatch(
+                state, ai_message, tool_calls, accountant.delegable()
+            )
 
         if HANDOFF_TOOL_NAME in names and len(tool_calls) == 1:
             return self._route_handoff(state, ai_message, tool_calls[0])
@@ -949,6 +1057,7 @@ class PlanningNodeFactory:
         state: Mapping[str, Any],
         ai_message: AIMessage,
         tool_calls: Sequence[dict[str, Any]],
+        available: WorkerAllowance | None,
     ) -> Command:
         """Validate the proposal in full, then either fan out or report back.
 
@@ -974,6 +1083,7 @@ class PlanningNodeFactory:
                 inventory=self._inventory_for(state),
                 limits=self.limits,
                 resolve_allowed_tools=self._resolve_allowed_tools,
+                available=available,
             )
         except InvalidPlanningDispatch as invalid:
             return Command(
@@ -1148,6 +1258,8 @@ class PlanningNodeFactory:
             return Command(goto="planning_model")
 
         ordered = collect_worker_results(dispatch, state.get("worker_results") or [])
+        accountant = self._accountant(state)
+        accountant.charge_workers(_wave_usage(dispatch, ordered))
         _emit(
             _stream_writer(),
             {
@@ -1174,6 +1286,7 @@ class PlanningNodeFactory:
                 # already collected, and so the wave counters are the only
                 # thing deciding whether another dispatch is allowed.
                 "planning_dispatch": None,
+                "execution_budget": accountant.state.model_dump(mode="json"),
                 "planning_control_call_id": None,
                 "planning_dispatch_waves": dispatch.wave,
                 "planning_dispatched_task_count": int(
@@ -1339,6 +1452,7 @@ def _reserved_answer(
     budget: dict[str, Any],
     *,
     reason: str | None = None,
+    out_of_calls: bool = False,
 ) -> Command:
     """Package the reserved answer call, whatever the model returned.
 
@@ -1352,11 +1466,10 @@ def _reserved_answer(
             "Planning's reserved answer call returned %d tool call(s); dropping them",
             len(tool_calls),
         )
-    fallback = (
-        MUTATION_UNCONFIRMED_TEXT
-        if reason == MUTATION_OUTCOME_UNKNOWN_REASON
-        else HARD_LIMIT_PARTIAL_TEXT
-    )
+    if reason == MUTATION_OUTCOME_UNKNOWN_REASON:
+        fallback = MUTATION_UNCONFIRMED_TEXT
+    else:
+        fallback = OUT_OF_CALLS_TEXT if out_of_calls else HARD_LIMIT_PARTIAL_TEXT
     text = content if content.strip() else fallback
     return Command(
         update={

@@ -25,6 +25,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 from app.ai.workflow.contracts import WorkerResult, WorkerTask
+from app.ai.workflow.execution_budget import OUT_OF_CALLS_TEXT, ExecutionBudgetLimits
 from app.ai.workflow.inventory import AgentDescriptor, RoutingInventory
 from app.ai.workflow.planning_execution import (
     PlanningLimits,
@@ -32,6 +33,8 @@ from app.ai.workflow.planning_execution import (
     TodoActionOutcome,
 )
 from app.ai.workflow.state import WorkflowState
+from app.core.turn_budget import charge_model_attempt, spending
+from tests.turn_budget_support import Account
 
 PLANNING_NODE_NAMES = (
     "planning_model",
@@ -148,6 +151,8 @@ class RecordingWorkerRuntime:
             agent_id=task.agent_id,
             status="completed",
             content=f"result for {task.task_id}",
+            model_calls=1,
+            tool_calls=0,
         )
 
 
@@ -275,6 +280,184 @@ async def test_a_restarted_workflow_resumes_on_the_same_thread():
 
     await build().ainvoke(Command(resume={"decision": "accept"}), config=_config())
     assert runtime.side_effects == ["w1", "w2"]
+
+
+# ----------------------------------------------------------------------
+# one budget for the parent and its workers
+# ----------------------------------------------------------------------
+
+
+def _budget_limits(model_calls: int, tool_calls: int = 10) -> ExecutionBudgetLimits:
+    return ExecutionBudgetLimits(
+        soft_model_calls=model_calls,
+        hard_model_calls=model_calls + 1,
+        soft_tool_calls=tool_calls,
+        hard_tool_calls=tool_calls + 1,
+        total_epochs_per_turn=2,
+    )
+
+
+class SpendingWorkerRuntime(RecordingWorkerRuntime):
+    """Uses ``used`` of whatever each task was given. ``None`` does not say."""
+
+    def __init__(self, used: tuple[int, int] | None, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.tasks: list[WorkerTask] = []
+        self._used = used
+
+    async def run(self, task, state, writer=None):
+        result = await super().run(task, state, writer)
+        self.tasks.append(task)
+        model_calls, tool_calls = self._used or (None, None)
+        return result.model_copy(update={"model_calls": model_calls, "tool_calls": tool_calls})
+
+
+def _two_waves() -> ScriptedPlanningModel:
+    return ScriptedPlanningModel(
+        [
+            _model_response(tool_calls=(_dispatch_call("a1", "a2", call_id="first"),)),
+            _model_response(tool_calls=(_dispatch_call("b1", call_id="second"),)),
+            _model_response(content="done"),
+        ]
+    )
+
+
+class _BackgroundGraph:
+    """The graph as a background worker runs it: every call is paid by the turn."""
+
+    def __init__(self, graph) -> None:
+        self._graph = graph
+        self._account = Account(model_calls=1000, tool_calls=1000)
+
+    async def ainvoke(self, *args, **kwargs):
+        with spending(self._account.budget):
+            return await self._graph.ainvoke(*args, **kwargs)
+
+
+def _background_graph(factory):
+    return _BackgroundGraph(_planning_graph(factory))
+
+
+async def test_workers_of_an_interactive_turn_keep_an_epoch_of_their_own():
+    """Nobody is charged for them, and a wave is never refused for want of budget."""
+    runtime = SpendingWorkerRuntime(used=(9, 9))
+    factory = _factory(_two_waves(), runtime, budget_limits=_budget_limits(4, tool_calls=1))
+
+    state = await _planning_graph(factory).ainvoke(_turn(), config=_config())
+
+    assert [task.task_id for task in runtime.tasks] == ["a1", "a2", "b1"]
+    assert {(t.max_model_calls, t.max_tool_calls) for t in runtime.tasks} == {(None, None)}
+    assert {task.scope_mode for task in runtime.tasks} == {"inherit"}
+    budget = state["execution_budget"]
+    assert (budget["model_calls"], budget["tool_calls"]) == (3, 0)
+
+
+async def test_a_second_wave_gets_what_the_first_one_left():
+    runtime = SpendingWorkerRuntime(used=(2, 1))
+    factory = _factory(_two_waves(), runtime, budget_limits=_budget_limits(20, tool_calls=5))
+
+    state = await _background_graph(factory).ainvoke(_turn(), config=_config())
+
+    shares = {t.task_id: (t.max_model_calls, t.max_tool_calls) for t in runtime.tasks}
+    # 20 - 1 dispatch - 1 answer, then 20 - 1 - 4 used - 1 - 1.
+    assert shares == {"a1": (9, 3), "a2": (9, 2), "b1": (13, 3)}
+    budget = state["execution_budget"]
+    assert (budget["model_calls"], budget["tool_calls"]) == (3 + 6, 3)
+    assert budget["turn_planning_model_calls"] == 3
+    assert budget["exhausted_by"] is None
+
+
+async def test_a_worker_that_does_not_say_what_it_used_is_charged_its_share():
+    runtime = SpendingWorkerRuntime(used=None)
+    factory = _factory(_two_waves(), runtime, budget_limits=_budget_limits(8))
+
+    state = await _background_graph(factory).ainvoke(_turn(), config=_config())
+
+    assert [task.task_id for task in runtime.tasks] == ["a1", "a2"]
+    assert state["execution_budget"]["model_calls"] == 8
+    assert state["execution_budget"]["exhausted_by"] == "model_calls"
+
+
+async def test_a_wave_nobody_can_pay_for_is_answered_and_the_turn_goes_on():
+    model = ScriptedPlanningModel(
+        [
+            _model_response(tool_calls=(_dispatch_call("a1", "a2", "a3", call_id="first"),)),
+            _model_response(content="done alone"),
+        ]
+    )
+    runtime = SpendingWorkerRuntime(used=(1, 0))
+    factory = _factory(model, runtime, budget_limits=_budget_limits(4))
+
+    state = await _background_graph(factory).ainvoke(_turn(), config=_config())
+
+    assert runtime.tasks == []
+    (refusal,) = [m for m in state["messages"] if isinstance(m, ToolMessage)]
+    assert refusal.tool_call_id == "first"
+    assert "insufficient_model_budget" in refusal.content
+    assert state["agent_outcome"].response.message.content == "done alone"
+
+
+async def test_a_wave_resumed_after_an_approval_is_charged_once():
+    runtime = SpendingWorkerRuntime(used=(2, 1), pause_task_ids={"w2"})
+    model = ScriptedPlanningModel(
+        [
+            _model_response(tool_calls=(_dispatch_call("w1", "w2"),)),
+            _model_response(content="done"),
+        ]
+    )
+    graph = _background_graph(_factory(model, runtime, budget_limits=_budget_limits(20)))
+    await graph.ainvoke(_turn(), config=_config())
+    state = await graph.ainvoke(Command(resume={"decision": "accept"}), config=_config())
+    assert state["execution_budget"]["model_calls"] == 2 + 4
+    assert state["execution_budget"]["tool_calls"] == 2
+
+
+async def test_planning_answers_with_the_last_call_of_the_turn():
+    """The first call and its retry use up all but one; the answer gets that one."""
+    account = Account(model_calls=3)
+    forced = []
+
+    async def model(state):
+        forced.append(bool((state.get("context") or {}).get("force_final_response")))
+        for _ in range(1 if forced[-1] else 3):
+            await charge_model_attempt()
+        return _model_response(content="what I have")
+
+    with spending(account.budget):
+        factory = _factory(model, RecordingWorkerRuntime())
+        state = await _planning_graph(factory).ainvoke(_turn(), config=_config())
+    assert forced == [False, True]
+    assert account.usage.model_calls == 3
+    assert state["agent_outcome"].response.message.content == "what I have"
+    assert state["execution_budget"]["exhausted_by"] == "model_calls"
+
+
+async def test_workers_get_no_more_than_the_turn_can_still_pay():
+    account = Account(model_calls=6, tool_calls=3)
+    runtime = SpendingWorkerRuntime(used=(1, 0))
+    model = ScriptedPlanningModel(
+        [
+            _model_response(tool_calls=(_dispatch_call("w1", "w2"),)),
+            _model_response(content="done"),
+        ]
+    )
+    with spending(account.budget):
+        await _planning_graph(_factory(model, runtime)).ainvoke(_turn(), config=_config())
+    shares = [(t.max_model_calls, t.max_tool_calls) for t in runtime.tasks]
+    assert sorted(shares, reverse=True) == [(3, 2), (2, 1)]
+
+
+async def test_planning_without_a_call_left_says_so():
+    account = Account(model_calls=1)
+
+    async def model(_state):
+        await charge_model_attempt()
+        await charge_model_attempt()
+
+    with spending(account.budget):
+        factory = _factory(model, RecordingWorkerRuntime())
+        state = await _planning_graph(factory).ainvoke(_turn(), config=_config())
+    assert state["agent_outcome"].response.message.content == OUT_OF_CALLS_TEXT
 
 
 async def test_the_turn_reaches_a_public_outcome_after_collection():
@@ -678,6 +861,8 @@ async def test_the_outer_invocation_bounds_live_workers(bound):
                     agent_id=task.agent_id,
                     status="completed",
                     content="done",
+                    model_calls=1,
+                    tool_calls=0,
                 )
             finally:
                 self.running -= 1

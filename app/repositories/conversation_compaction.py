@@ -343,6 +343,13 @@ class ConversationCompactionRepository(RepositorySessionMixin):
         Session-taking body shared by :meth:`persist_message` and
         :meth:`apersist_message`. Runs unchanged under ``AsyncSession.run_sync``.
         """
+        message = self.insert_message(session, message_data)
+        session.commit()
+        session.expunge(message)
+        return message
+
+    def insert_message(self, session: Session, message_data: Mapping[str, Any]) -> Message:
+        """Insert a message in the caller's transaction, which the caller commits."""
         data = dict(message_data)
         conversation_id = data["conversation_id"]
         data.pop("sequence", None)
@@ -370,8 +377,6 @@ class ConversationCompactionRepository(RepositorySessionMixin):
                     reopen=False,
                 )
             )
-        session.commit()
-        session.expunge(message)
         return message
 
     def persist_message(self, message_data: Mapping[str, Any]) -> Message:
@@ -922,69 +927,97 @@ class ConversationCompactionRepository(RepositorySessionMixin):
         """Mutate a message and atomically invalidate covered derived memory."""
         if delete == (new_content is not None):
             raise ValueError("exactly_one_mutation_required")
-        now = self._utcnow()
         with self.session_factory() as session:
-            message = session.execute(
-                select(Message)
-                .options(lazyload(Message.feedback))
-                .where(Message.id == message_id)
-                .with_for_update()
-            ).scalar_one_or_none()
-            if message is None or message.deleted_at is not None:
+            message = self._lock_live_message(session, message_id)
+            if message is None:
                 return False
             if delete:
-                message.deleted_at = now
+                message.deleted_at = self._utcnow()
             else:
                 message.content = new_content
-            message.updated_at = now
-
-            memory = session.execute(
-                select(ConversationMemorySummary)
-                .where(ConversationMemorySummary.conversation_id == message.conversation_id)
-                .with_for_update()
-            ).scalar_one_or_none()
-            covered = (
-                memory is not None
-                and memory.is_valid
-                and memory.last_summarized_sequence is not None
-                and message.sequence <= memory.last_summarized_sequence
-            )
-            if covered:
-                memory.summary_payload = {}
-                memory.last_summarized_sequence = None
-                memory.is_valid = False
-                memory.summary_version += 1
-                memory.updated_at = now
-                target = session.execute(
-                    select(func.max(Message.sequence)).where(
-                        Message.conversation_id == message.conversation_id,
-                        Message.sender == MessageRole.assistant.value,
-                        Message.deleted_at.is_(None),
-                    )
-                ).scalar_one()
-                if target is not None:
-                    session.execute(
-                        self._job_upsert_statement(
-                            conversation_id=message.conversation_id,
-                            requested_through_sequence=int(target),
-                            now=now,
-                        )
-                    )
-                    session.execute(
-                        update(ConversationSummaryJob)
-                        .where(ConversationSummaryJob.conversation_id == message.conversation_id)
-                        .values(
-                            status=SummaryJobStatus.PENDING.value,
-                            attempt_count=0,
-                            available_at=now,
-                            lease_token=None,
-                            lease_expires_at=None,
-                            last_error_code=None,
-                            updated_at=now,
-                        )
-                    )
+            self._forget_covering_summary(session, message)
             session.commit()
             return True
+
+    def rewrite_message(
+        self,
+        session: Session,
+        message_id: UUID,
+        *,
+        content: str,
+        metadata: Mapping[str, Any],
+    ) -> Message | None:
+        """Replace a message in the caller's transaction, which the caller commits.
+
+        ``None`` when there is no live message to replace.
+        """
+        message = self._lock_live_message(session, message_id)
+        if message is None:
+            return None
+        message.content = content
+        message.message_metadata = dict(metadata)
+        self._forget_covering_summary(session, message)
+        return message
+
+    @staticmethod
+    def _lock_live_message(session: Session, message_id: UUID) -> Message | None:
+        return session.execute(
+            select(Message)
+            .options(lazyload(Message.feedback))
+            .where(Message.id == message_id, Message.deleted_at.is_(None))
+            .with_for_update()
+        ).scalar_one_or_none()
+
+    def _forget_covering_summary(self, session: Session, message: Message) -> None:
+        """A summary that covers a changed message is wrong; ask for a new one."""
+        now = self._utcnow()
+        message.updated_at = now
+        memory = session.execute(
+            select(ConversationMemorySummary)
+            .where(ConversationMemorySummary.conversation_id == message.conversation_id)
+            .with_for_update()
+        ).scalar_one_or_none()
+        if (
+            memory is None
+            or not memory.is_valid
+            or memory.last_summarized_sequence is None
+            or message.sequence > memory.last_summarized_sequence
+        ):
+            return
+        memory.summary_payload = {}
+        memory.last_summarized_sequence = None
+        memory.is_valid = False
+        memory.summary_version += 1
+        memory.updated_at = now
+        target = session.execute(
+            select(func.max(Message.sequence)).where(
+                Message.conversation_id == message.conversation_id,
+                Message.sender == MessageRole.assistant.value,
+                Message.deleted_at.is_(None),
+            )
+        ).scalar_one()
+        if target is None:
+            return
+        session.execute(
+            self._job_upsert_statement(
+                conversation_id=message.conversation_id,
+                requested_through_sequence=int(target),
+                now=now,
+            )
+        )
+        session.execute(
+            update(ConversationSummaryJob)
+            .where(ConversationSummaryJob.conversation_id == message.conversation_id)
+            .values(
+                status=SummaryJobStatus.PENDING.value,
+                attempt_count=0,
+                available_at=now,
+                lease_token=None,
+                lease_expires_at=None,
+                last_error_code=None,
+                updated_at=now,
+            )
+        )
 
     _is_hidden_artifact = staticmethod(is_hidden_transcript_artifact)
 

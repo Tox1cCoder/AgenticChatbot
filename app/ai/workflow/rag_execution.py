@@ -38,19 +38,29 @@ from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
 from langgraph.config import get_config
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from typing_extensions import TypedDict
 
+from app.ai.workflow.contracts import WorkerScopeMode, with_stated_scope
 from app.ai.workflow.execution_budget import (
+    OUT_OF_CALLS_TEXT,
     ExecutionBudgetAccountant,
     ExecutionBudgetLimits,
     ExecutionBudgetState,
+    WorkerAllowance,
+)
+from app.core.background_context import current_lease
+from app.core.turn_budget import (
+    TurnBudgetSpent,
+    current_turn_budget,
+    writing_the_answer,
 )
 from app.observability.routing import get_routing_metrics_recorder
 from app.services.rag_grounding import (
     EvidencePack,
     GroundedAnswer,
     GroundedAnswerGate,
+    GroundedFinalization,
     merge_evidence_payloads,
     render_grounded_answer,
 )
@@ -103,6 +113,16 @@ class EvidenceIdAllocator:
         self._issued.add(evidence_id)
         return evidence_id
 
+    def resume_after(self, payloads: Sequence[Mapping[str, Any]]) -> None:
+        """Leave out every id an earlier process already issued in this run."""
+        for payload in payloads:
+            for record in payload.get("records") or ():
+                issued = str(record.get("evidence_id") or "")
+                self._issued.add(issued)
+                number = issued.removeprefix(self._prefix)
+                if number.isdecimal():
+                    self._next = max(self._next, int(number) + 1)
+
     def claim(self, evidence_id: str) -> str:
         """Reserve a specific ID, refusing one already issued this run."""
         if evidence_id in self._issued:
@@ -138,7 +158,10 @@ class RagExecutionRequest(BaseModel):
     persona: str | None = None
     model_request: dict[str, Any] | None = None
     history: list[Any] = Field(default_factory=list)
+    scope_mode: WorkerScopeMode = "inherit"
     allowed_tool_ids: tuple[str, ...] = ()
+    #: A worker's share of its parent's budget.
+    allowance: WorkerAllowance | None = None
     hitl_policy: dict[str, Any] = Field(default_factory=dict)
     attachments: list[Any] = Field(default_factory=list)
     mode: RagMode = "public"
@@ -153,6 +176,17 @@ class RagExecutionRequest(BaseModel):
     # tool calls would fall back to conversation scoping and share a bucket
     # with any other turn in flight for the same conversation.
     logical_turn_id: str | None = None
+    # What a write's receipt is recorded under.
+    thread_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_unmarked_scope(cls, data: Any) -> Any:
+        return with_stated_scope(data)
+
+    @property
+    def has_no_tools(self) -> bool:
+        return self.scope_mode != "inherit" and not self.allowed_tool_ids
 
 
 class RagModelTurn(BaseModel):
@@ -178,6 +212,8 @@ class RagToolOutcome(BaseModel):
     evidence_payloads: tuple[dict[str, Any], ...] = ()
     artifacts: tuple[dict[str, Any], ...] = ()
     images: tuple[dict[str, Any], ...] = ()
+    #: One of the calls may have changed something, and nobody knows whether it did.
+    mutation_outcome_unknown: bool = False
 
 
 class RagGroundingReport(BaseModel):
@@ -215,6 +251,7 @@ class RagExecutionResult(BaseModel):
     dispatch_id: str | None = None
     task_id: str | None = None
     execution_budget: dict[str, Any] = Field(default_factory=dict)
+    mutation_outcome_unknown: bool = False
 
 
 @dataclass
@@ -232,6 +269,9 @@ class RagInvocationScope:
     #: round reads them so a provider fallback is not metered against the
     #: provider that failed.
     turn_metadata: dict[str, Any] = field(default_factory=dict)
+    #: What this run has used so far. Kept here as well as in the graph's state,
+    #: which is lost with a run that fails.
+    budget: ExecutionBudgetState | None = None
 
 
 def _empty_evidence_pack() -> EvidencePack:
@@ -271,6 +311,36 @@ class RagExecutionState(TypedDict):
     execution_budget: NotRequired[ExecutionBudgetState | None]
     finalization: NotRequired[Any]
     result: NotRequired[RagExecutionResult | None]
+    mutation_outcome_unknown: NotRequired[bool]
+
+
+# A run that another process took over reads its state from a checkpoint, whose
+# serializer hands back this module's own types as plain data. Each reader below
+# accepts both, so the serializer's allowlist does not have to grow.
+
+
+def _request_of(state: RagExecutionState, scope: RagInvocationScope | None) -> RagExecutionRequest:
+    """The request, from the caller that is running now rather than from the record.
+
+    Its history holds messages, and those do not survive being dumped.
+    """
+    request = state["request"]
+    if isinstance(request, RagExecutionRequest):
+        return request
+    if scope is None:  # pragma: no cover - every caller goes through ``ainvoke``
+        raise RuntimeError("A resumed RAG run has no invocation scope")
+    return scope.request
+
+
+def _evidence_of(state: RagExecutionState) -> EvidencePack | None:
+    evidence = state.get("evidence")
+    if evidence is None or isinstance(evidence, EvidencePack):
+        return evidence
+    return merge_turn_evidence(state.get("evidence_payloads") or [])[0]
+
+
+def _typed(value: Any, model: type[BaseModel]) -> Any:
+    return model.model_validate(value) if isinstance(value, Mapping) else value
 
 
 class RagExecutionGraph:
@@ -328,17 +398,24 @@ class RagExecutionGraph:
         cannot live on ``self``. It lives in the graph state instead, and each
         node returns the counters it advanced.
         """
-        carried = state.get("execution_budget")
+        carried = _typed(state.get("execution_budget"), ExecutionBudgetState)
         if carried is None:
-            raw = state["request"].execution_budget
+            raw = _request_of(state, self._scope()).execution_budget
             if isinstance(raw, dict):
                 try:
                     carried = ExecutionBudgetState.model_validate(raw)
                 except Exception:
                     logger.warning("Ignored an unreadable carried RAG execution budget")
-        return ExecutionBudgetAccountant(
-            limits=ExecutionBudgetLimits.from_settings(self._settings), state=carried
+        scope = self._scope()
+        accountant = ExecutionBudgetAccountant(
+            limits=ExecutionBudgetLimits.from_settings(self._settings),
+            state=carried,
+            allowance=_request_of(state, scope).allowance,
+            turn=current_turn_budget(),
         )
+        if scope is not None:
+            scope.budget = accountant.state
+        return accountant
 
     @property
     def max_tool_iterations(self) -> int:
@@ -372,7 +449,7 @@ class RagExecutionGraph:
             },
             config=self._config_with_scope(config, invocation),
         )
-        result = state.get("result")
+        result = _typed(state.get("result"), RagExecutionResult)
         if not isinstance(result, RagExecutionResult):  # pragma: no cover - defensive
             raise RuntimeError("RAG execution produced no validated result")
         return result
@@ -418,18 +495,7 @@ class RagExecutionGraph:
         """One model turn. Tool calls and a final answer are different things."""
         scope = self._scope()
         accountant = self._accountant(state)
-        decision = accountant.note_model_call()
-        turn = await self._runtime.model_turn(
-            state["request"],
-            messages=list(state.get("messages") or []),
-            evidence=state.get("evidence"),
-            scope=scope,
-            # The RAG agent already has this seam: it maps to ``disable_tools``
-            # on the model binding, so the reserved answer call cannot ask for
-            # another retrieval however the prompt reads.
-            force_final=decision.tools_suppressed,
-        )
-        turn = _as_model_turn(turn)
+        turn = await self._model_turn(state, scope, accountant)
 
         message = AIMessage(
             content=turn.text,
@@ -439,6 +505,41 @@ class RagExecutionGraph:
         if not turn.tool_calls:
             update["answer"] = turn.answer if turn.answer is not None else GroundedAnswer()
         return update
+
+    async def _model_turn(
+        self,
+        state: RagExecutionState,
+        scope: RagInvocationScope | None,
+        accountant: ExecutionBudgetAccountant,
+    ) -> RagModelTurn:
+        """The model's turn, or the server's own statement when no call is left.
+
+        A retry can find that the turn has only its last call left. That one is for
+        the answer, so the same step is then taken again as the answer. When that
+        is refused as well there is nothing left, and the next look says so.
+        """
+        request = _request_of(state, scope)
+        while (decision := accountant.note_model_call()).allowed:
+            # The RAG agent already has this seam: it maps to ``disable_tools``
+            # on the model binding, so the reserved answer call cannot ask for
+            # another retrieval however the prompt reads.
+            final = decision.tools_suppressed or bool(state.get("mutation_outcome_unknown"))
+            try:
+                with writing_the_answer(final and accountant.writes_the_answer):
+                    return _as_model_turn(
+                        await self._runtime.model_turn(
+                            request,
+                            messages=list(state.get("messages") or []),
+                            evidence=_evidence_of(state),
+                            scope=scope,
+                            force_final=final or request.has_no_tools,
+                        )
+                    )
+            except TurnBudgetSpent:
+                accountant.force_answer("model_calls")
+        return RagModelTurn(
+            text=OUT_OF_CALLS_TEXT, answer=GroundedAnswer(raw_text=OUT_OF_CALLS_TEXT)
+        )
 
     def _after_model(self, state: RagExecutionState) -> str:
         """Route on the model's own last message, not on a counter.
@@ -451,7 +552,9 @@ class RagExecutionGraph:
         tool_calls = getattr(last, "tool_calls", None) or []
         if not tool_calls:
             return "validate"
-        budget = state.get("execution_budget")
+        if state.get("mutation_outcome_unknown"):
+            return "validate"
+        budget = _typed(state.get("execution_budget"), ExecutionBudgetState)
         if budget is not None and budget.forced_synthesis:
             # The answer call was already reserved and made tool-free. Anything
             # it still asked for is not going to run, so validate what it said.
@@ -476,12 +579,16 @@ class RagExecutionGraph:
         # Scope before budget and approval: an unauthorized call neither
         # spends the budget nor reaches a human, because approving it would
         # not make it authorized.
-        tool_calls, refused = _split_out_of_scope_calls(state["request"], tool_calls)
+        scope = self._scope()
+        request = _request_of(state, scope)
+        tool_calls, refused = _split_out_of_scope_calls(request, tool_calls)
+        if scope is not None:
+            scope.allocator.resume_after(state.get("evidence_payloads") or [])
 
         accountant = self._accountant(state)
         affordable: list[dict[str, Any]] = []
         for call in tool_calls:
-            if accountant.note_tool_call().allowed:
+            if (await accountant.spend_tool_call()).allowed:
                 affordable.append(call)
             else:
                 # Paired, not dropped. A transcript with an unanswered tool call
@@ -499,10 +606,10 @@ class RagExecutionGraph:
         outcome = (
             _as_tool_outcome(
                 await self._runtime.execute_tools(
-                    state["request"],
+                    request,
                     tool_calls=affordable,
                     iteration=int(state.get("tool_iterations") or 0),
-                    scope=self._scope(),
+                    scope=scope,
                 )
             )
             if affordable
@@ -514,6 +621,7 @@ class RagExecutionGraph:
             "artifacts": [dict(artifact) for artifact in outcome.artifacts],
             "images": [dict(image) for image in outcome.images],
             "execution_budget": accountant.state,
+            "mutation_outcome_unknown": outcome.mutation_outcome_unknown,
         }
 
     async def _collect_outputs(self, state: RagExecutionState) -> dict[str, Any]:
@@ -532,8 +640,8 @@ class RagExecutionGraph:
 
     async def _validate(self, state: RagExecutionState) -> dict[str, Any]:
         """Validate every result. There is no path that skips this node."""
-        evidence = state.get("evidence") or _empty_evidence_pack()
-        answer = state.get("answer") or GroundedAnswer()
+        evidence = _evidence_of(state) or _empty_evidence_pack()
+        answer = _typed(state.get("answer"), GroundedAnswer) or GroundedAnswer()
 
         finalization = await self._gate.finalize_answer(
             evidence=evidence,
@@ -543,10 +651,10 @@ class RagExecutionGraph:
         return {"answer": finalization.answer, "finalization": finalization}
 
     async def _package(self, state: RagExecutionState) -> dict[str, Any]:
-        request = state["request"]
-        evidence = state.get("evidence") or _empty_evidence_pack()
-        finalization = state.get("finalization")
-        answer = state.get("answer") or GroundedAnswer()
+        request = _request_of(state, self._scope())
+        evidence = _evidence_of(state) or _empty_evidence_pack()
+        finalization = _typed(state.get("finalization"), GroundedFinalization)
+        answer = _typed(state.get("answer"), GroundedAnswer) or GroundedAnswer()
 
         outcome = _outcome_for(finalization, answer, evidence)
         # Grounding is record-only, so this is the signal that tells an operator
@@ -586,7 +694,10 @@ class RagExecutionGraph:
             mode=request.mode,
             dispatch_id=request.dispatch_id,
             task_id=request.task_id,
-            execution_budget=_budget_snapshot(state.get("execution_budget")),
+            execution_budget=_budget_snapshot(
+                _typed(state.get("execution_budget"), ExecutionBudgetState)
+            ),
+            mutation_outcome_unknown=bool(state.get("mutation_outcome_unknown")),
         )
         return {"result": result}
 
@@ -675,10 +786,13 @@ class ProductionRagRuntime:
     and image records, blob offloading, and error normalization all live there.
     """
 
-    def __init__(self, *, rag_agent: Any, agent_lookup: Any, settings: Any) -> None:
+    def __init__(
+        self, *, rag_agent: Any, agent_lookup: Any, settings: Any, receipt_service: Any = None
+    ) -> None:
         self._rag_agent = rag_agent
         self._agent_lookup = agent_lookup
         self._settings = settings
+        self._receipt_service = receipt_service
 
     async def model_turn(
         self,
@@ -782,6 +896,7 @@ class ProductionRagRuntime:
         artifacts: list[dict[str, Any]] = []
         images: list[dict[str, Any]] = []
 
+        outcome_unknown = False
         non_search = [call for call in normalized if call.get("name") != "search_documents"]
         non_search_outputs: dict[str, dict[str, Any]] = {}
         if non_search:
@@ -798,6 +913,17 @@ class ProductionRagRuntime:
             )
             runnable, refused = await _split_gated_calls(request, non_search, tool_map)
             non_search_outputs.update(refused)
+            guarded = self._guarded_execution(request, agent, tool_map)
+            runnable, recorded = await _split_recorded_calls(runnable, tool_map)
+            for call in recorded:
+                message = await guarded.run_call(call)
+                non_search_outputs[str(call.get("id") or "")] = {
+                    "content": message.content,
+                    "refused": message.status == "error",
+                }
+            artifacts.extend(guarded.artifacts)
+            images.extend(guarded.images)
+            outcome_unknown = guarded.mutation_outcome_unknown
             outputs: list[dict[str, Any]] = []
             if runnable:
                 with tool_execution_context(
@@ -893,7 +1019,53 @@ class ProductionRagRuntime:
             evidence_payloads=tuple(evidence_payloads),
             artifacts=tuple(artifacts),
             images=tuple(images),
+            mutation_outcome_unknown=outcome_unknown,
         )
+
+    def _guarded_execution(
+        self, request: RagExecutionRequest, agent: Any, tool_map: dict[str, Any]
+    ) -> Any:
+        """The specialists' own path for a call that may change something."""
+        from app.ai.tool_execution import ensure_agent_tool_map
+        from app.ai.workflow.background_tools import BackgroundToolGate
+        from app.ai.workflow.middleware import (
+            SpecialistToolScope,
+            ToolExecutionMiddleware,
+            _mcp_manager,
+        )
+
+        scope = SpecialistToolScope(
+            agent=agent,
+            agent_key=_agent_key(agent),
+            conversation_id=request.conversation_id,
+            user_id=request.user_id,
+            device_id=request.device_id,
+            receipt_service=self._receipt_service,
+            thread_id=request.thread_id,
+            turn_id=request.logical_turn_id,
+            dispatch_id=request.dispatch_id,
+            task_id=request.task_id or "rag_agent",
+        )
+        scope.offer(list(tool_map.values()))
+
+        async def tools() -> list[Any]:
+            current = await ensure_agent_tool_map(
+                agent,
+                conversation_id=request.conversation_id,
+                user_id=request.user_id,
+                device_id=request.device_id,
+            )
+            return list(current.values())
+
+        gate = None
+        if current_lease() is not None:
+            gate = BackgroundToolGate(
+                scope=scope,
+                tool_factory=tools,
+                hitl_policy=_rag_policy(request),
+                mcp_manager=_mcp_manager,
+            )
+        return ToolExecutionMiddleware(scope=scope, tool_factory=tools, gate=gate)
 
     @staticmethod
     def _record_turn_metadata(scope: RagInvocationScope | None, response: Any) -> None:
@@ -930,13 +1102,14 @@ def _split_out_of_scope_calls(
 ) -> tuple[list[dict[str, Any]], list[ToolMessage]]:
     """Separate calls inside ``request.allowed_tool_ids`` from paired refusals.
 
-    Empty means "this agent's own scope", as it does for specialist workers
-    (``specialists._worker_tool_scope``); a non-empty set is a real narrowing.
+    An inherited scope is the agent's own, as it is for specialist workers
+    (``specialists._worker_tool_scope``); any other mode is a real narrowing.
     Matching is by call name, like ``WorkerToolScopeMiddleware``'s refusal.
     """
-    allowed = frozenset(str(tool_id) for tool_id in request.allowed_tool_ids or ())
-    if not allowed:
+    if request.scope_mode == "inherit":
         return calls, []
+    listed = request.allowed_tool_ids if request.scope_mode == "allowlist" else ()
+    allowed = frozenset(str(tool_id) for tool_id in listed)
     permitted: list[dict[str, Any]] = []
     refused: list[ToolMessage] = []
     for call in calls:
@@ -996,6 +1169,23 @@ async def _split_gated_calls(
         if (call_id := str(call.get("id") or "")) in gated_ids
     }
     return [call for call in calls if str(call.get("id") or "") not in gated_ids], refused
+
+
+async def _split_recorded_calls(
+    calls: list[dict[str, Any]], tool_map: dict[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Separate calls that only read from those a receipt must be written for."""
+    from app.ai.hitl_config import resolve_call_identity
+    from app.ai.workflow.middleware import SpecialistToolScope, _mcp_manager
+
+    manager = await _mcp_manager()
+    reads: list[dict[str, Any]] = []
+    recorded: list[dict[str, Any]] = []
+    for call in calls:
+        identity = resolve_call_identity(call, tool_map=tool_map, mcp_manager=manager)
+        writes = SpecialistToolScope.records(identity, tool_map.get(call.get("name")))
+        (recorded if writes else reads).append(call)
+    return reads, recorded
 
 
 def _turn_metadata(scope: RagInvocationScope | None) -> dict[str, Any]:

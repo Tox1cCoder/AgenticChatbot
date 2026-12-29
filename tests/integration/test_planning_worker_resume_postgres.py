@@ -22,9 +22,7 @@ and a node that runs once against a lost reservation is not.
 
 from __future__ import annotations
 
-import asyncio
 import os
-import sys
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -60,7 +58,9 @@ from app.services.tool_execution_receipt_service import (
     MutationExecutionScope,
     NormalizedToolResult,
     ToolExecutionReceiptService,
+    operation_digest,
 )
+from tests.database_isolation import run_on_psycopg_loop
 
 pytestmark = pytest.mark.selector_event_loop
 
@@ -137,10 +137,7 @@ def engines():
         yield factory, async_factory
     finally:
         engine.dispose()
-        if sys.platform == "win32":
-            asyncio.run(async_engine.dispose(), loop_factory=asyncio.SelectorEventLoop)
-        else:
-            asyncio.run(async_engine.dispose())
+        run_on_psycopg_loop(async_engine.dispose())
 
 
 class Owner(SimpleNamespace):
@@ -310,6 +307,8 @@ class RecordingWorkerRuntime:
             agent_id=task.agent_id,
             status="completed",
             content=f"result for {task.task_id}",
+            model_calls=1,
+            tool_calls=0,
         )
 
     async def _mutate(self, task) -> None:
@@ -318,6 +317,9 @@ class RecordingWorkerRuntime:
             task_id=task.task_id,
             tool_call_id=f"call-{task.task_id}",
             tool_id="mcp::send_email",
+            operation_digest=operation_digest(
+                tool_id="mcp::send_email", arguments={"task": task.task_id}
+            ),
             **self._scope_template,
         )
 

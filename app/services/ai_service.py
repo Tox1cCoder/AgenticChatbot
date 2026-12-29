@@ -1,10 +1,12 @@
 import asyncio
+from collections.abc import Awaitable, Callable
 from time import perf_counter
 from typing import Any
 from uuid import UUID
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
+from ..ai.durable_execution import TurnState
 from ..ai.prompts import TITLE_GENERATION_PROMPT
 from ..ai.schemas import (
     AgentResponse as AIAgentResponse,
@@ -72,6 +74,13 @@ class AIService:
 
     async def initialize(self) -> None:
         await self.workflow.initialize()
+
+    @property
+    def write_in_flight(self) -> bool:
+        return self.workflow.write_in_flight
+
+    async def turn_has_unresolved_write(self, **turn: Any) -> bool:
+        return await self.workflow.turn_has_unresolved_write(**turn)
 
     @property
     def model_usage_recorder(self):
@@ -283,6 +292,29 @@ class AIService:
             if normalized_response:
                 return normalized_response
         return self._build_error_response()
+
+    async def advance_turn(
+        self,
+        *,
+        thread_id: str,
+        usage: UsageContext,
+        start: Callable[[], Awaitable[WorkflowExecutionRequest]] | None,
+        before_resuming: Callable[[], Awaitable[None]],
+        answer: Callable[[TurnState], Any] = lambda _state: None,
+    ) -> tuple[TurnState, WorkflowResponse | None]:
+        """Run a background turn on from its checkpoint, to its end or next pause."""
+
+        async def ai_request() -> AIWorkflowExecutionRequest:
+            return self._to_ai_request(self._prepare_request(await start()))
+
+        with bind_usage_context(usage):
+            state = await self.workflow.advance_turn(
+                thread_id=thread_id,
+                start=ai_request if start is not None else None,
+                answer=answer,
+                before_resuming=before_resuming,
+            )
+        return state, self._to_service_response(state.response)
 
     async def execute_request_stream(self, request: WorkflowExecutionRequest):
         prepared_request = self._prepare_request(request)

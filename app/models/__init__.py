@@ -22,6 +22,8 @@ from app.models.generation import (
     GenerationCommand,
     GenerationCommandAction,
     GenerationStatus,
+    GenerationWork,
+    WorkOperation,
 )
 from app.models.hitl_interrupt import HITLInterrupt, HITLInterruptStatus
 from app.models.message import Message
@@ -58,6 +60,8 @@ __all__ = [
     "GenerationCommand",
     "GenerationCommandAction",
     "GenerationStatus",
+    "GenerationWork",
+    "WorkOperation",
     "Document",
     "DocumentChunk",
     "DocumentImage",

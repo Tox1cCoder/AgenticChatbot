@@ -97,8 +97,13 @@ def test_rag_reraises_other_provider_failures_unchanged():
 
 def test_a_specialist_without_fallback_surfaces_model_unavailable():
     config = SimpleNamespace(fallback_config=None, provider="gemini")
-    middleware = RuntimeModelMiddleware.__new__(RuntimeModelMiddleware)
-    middleware._compact_messages = None
+    middleware = RuntimeModelMiddleware(
+        runtime_model_resolver=None,
+        model_factory=None,
+        agent_key="chat",
+        user_id=None,
+        model_request=None,
+    )
     guard = SimpleNamespace(committed=False)
 
     with pytest.raises(Exception) as raised:

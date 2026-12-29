@@ -3,6 +3,8 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy.orm import Session
+
 from app.core.exceptions import ResourceNotFoundException
 from app.interfaces.planning_runtime_interface import IPlanningRuntimeService
 from app.interfaces.task_plan_service_interface import ITaskPlanService
@@ -244,70 +246,10 @@ class TaskPlanService(ITaskPlanService):
         *,
         preserve_existing_status: bool,
     ) -> list[TaskPlanRead]:
-        normalized_todos = self._normalize_todos(todos)
-        now = datetime.now(UTC)
-
         with self.task_plan_repository.session_factory() as session:
-            # Acquire a row-level lock on the Conversation to serialise concurrent
-            # _sync_todo_snapshot calls and prevent UniqueConstraint violations on
-            # (conversation_id, task_order).
-            session.query(Conversation).filter(
-                Conversation.id == conversation_id
-            ).with_for_update().first()
-
-            existing_tasks = (
-                session.query(TaskPlan)
-                .filter(TaskPlan.conversation_id == conversation_id)
-                .order_by(TaskPlan.task_order.asc())
-                .all()
+            self._write_todo_snapshot(
+                session, conversation_id, todos, preserve_existing_status=preserve_existing_status
             )
-
-            existing_by_id = {str(task.id): task for task in existing_tasks}
-            seen_task_ids: set[str] = set()
-            active_task_seen = False
-
-            for order, todo in enumerate(normalized_todos):
-                todo_id = todo.get("id")
-                task = existing_by_id.get(todo_id) if todo_id else None
-
-                if task is not None:
-                    seen_task_ids.add(str(task.id))
-                    task.task_order = order
-                    task.description = todo["description"]
-                    task.updated_at = now
-
-                    status = task.status if preserve_existing_status else todo["status"]
-                    if status == TaskStatus.in_progress:
-                        if active_task_seen:
-                            status = TaskStatus.pending
-                        else:
-                            active_task_seen = True
-                    self._set_task_status(task, status, now=now)
-                    continue
-
-                status = TaskStatus.pending if preserve_existing_status else todo["status"]
-                if status == TaskStatus.in_progress:
-                    if active_task_seen:
-                        status = TaskStatus.pending
-                    else:
-                        active_task_seen = True
-
-                task = TaskPlan(
-                    conversation_id=conversation_id,
-                    task_order=order,
-                    description=todo["description"],
-                    status=status,
-                    task_metadata={},
-                    created_at=now,
-                    updated_at=now,
-                    completed_at=now if status == TaskStatus.completed else None,
-                )
-                session.add(task)
-
-            for task in existing_tasks:
-                if str(task.id) not in seen_task_ids:
-                    session.delete(task)
-
             session.commit()
 
             stored_tasks = (
@@ -317,6 +259,109 @@ class TaskPlanService(ITaskPlanService):
                 .all()
             )
             return [TaskPlanRead.model_validate(task) for task in stored_tasks]
+
+    def _write_todo_snapshot(
+        self,
+        session: Session,
+        conversation_id: UUID,
+        todos: list[dict[str, Any]],
+        *,
+        preserve_existing_status: bool,
+    ) -> Conversation | None:
+        """Make the stored plan match ``todos``. The caller commits."""
+        normalized_todos = self._normalize_todos(todos)
+        now = datetime.now(UTC)
+        # Acquire a row-level lock on the Conversation to serialise concurrent
+        # snapshots and prevent UniqueConstraint violations on
+        # (conversation_id, task_order).
+        conversation = (
+            session.query(Conversation)
+            .filter(Conversation.id == conversation_id)
+            .with_for_update()
+            .first()
+        )
+
+        existing_tasks = (
+            session.query(TaskPlan)
+            .filter(TaskPlan.conversation_id == conversation_id)
+            .order_by(TaskPlan.task_order.asc())
+            .all()
+        )
+
+        existing_by_id = {str(task.id): task for task in existing_tasks}
+        seen_task_ids: set[str] = set()
+        active_task_seen = False
+
+        for order, todo in enumerate(normalized_todos):
+            todo_id = todo.get("id")
+            task = existing_by_id.get(todo_id) if todo_id else None
+
+            if task is not None:
+                seen_task_ids.add(str(task.id))
+                task.task_order = order
+                task.description = todo["description"]
+                task.updated_at = now
+
+                status = task.status if preserve_existing_status else todo["status"]
+                if status == TaskStatus.in_progress:
+                    if active_task_seen:
+                        status = TaskStatus.pending
+                    else:
+                        active_task_seen = True
+                self._set_task_status(task, status, now=now)
+                continue
+
+            status = TaskStatus.pending if preserve_existing_status else todo["status"]
+            if status == TaskStatus.in_progress:
+                if active_task_seen:
+                    status = TaskStatus.pending
+                else:
+                    active_task_seen = True
+
+            task = TaskPlan(
+                conversation_id=conversation_id,
+                task_order=order,
+                description=todo["description"],
+                status=status,
+                task_metadata={},
+                created_at=now,
+                updated_at=now,
+                completed_at=now if status == TaskStatus.completed else None,
+            )
+            session.add(task)
+
+        for task in existing_tasks:
+            if str(task.id) not in seen_task_ids:
+                session.delete(task)
+        return conversation
+
+    def record_turn_in_session(
+        self,
+        session: Session,
+        conversation_id: UUID,
+        *,
+        todos: list[dict[str, Any]] | None,
+        lifecycle: PlanLifecycle | None,
+    ) -> TaskPlan | None:
+        """What a finished turn did to the plan, in the caller's transaction.
+
+        The same changes as :meth:`sync_todos_from_agent` and
+        :meth:`set_plan_lifecycle`, for an answer that must be saved together
+        with them or not at all. Returns the task that is up next.
+        """
+        if todos is not None:
+            conversation = self._write_todo_snapshot(
+                session, conversation_id, todos, preserve_existing_status=False
+            )
+        else:
+            conversation = session.get(Conversation, conversation_id)
+        if conversation is not None:
+            if todos is not None:
+                conversation.planning_mode_enabled = True
+            if lifecycle is not None:
+                conversation.plan_lifecycle = lifecycle
+        session.flush()
+        return self.task_plan_repository.next_task_in_session(session, conversation_id)
 
     async def create_task_plan(
         self,

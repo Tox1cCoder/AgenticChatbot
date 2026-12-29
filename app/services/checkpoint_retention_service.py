@@ -81,6 +81,7 @@ class CheckpointRetentionService:
         hitl_interrupt_repository,
         conversation_repository,
         message_repository=None,
+        background_repository=None,
     ):
         self.checkpoint_manager = checkpoint_manager
         self.hitl_interrupt_repository = hitl_interrupt_repository
@@ -89,6 +90,8 @@ class CheckpointRetentionService:
         # conversation needs its turn IDs. Optional: without it, cleanup still
         # removes the pre-v2 conversation-named thread.
         self.message_repository = message_repository
+        # Names the threads a background turn is still running on or paused at.
+        self.background_repository = background_repository
 
     async def cleanup_expired_and_deleted_threads(self, *, now: datetime) -> dict[str, int]:
         """Expire stale HITL interrupts and delete their checkpoint threads.
@@ -124,10 +127,8 @@ class CheckpointRetentionService:
             if thread_id:
                 expired_thread_ids.append(thread_id)
 
-        # De-dup while preserving order (a thread can back multiple interrupts).
-        counts["hitl_checkpoint_threads_deleted"] = await self._delete_checkpoint_threads(
-            list(dict.fromkeys(expired_thread_ids))
-        )
+        self._end_unanswered_jobs()
+        counts["hitl_checkpoint_threads_deleted"] = await self.delete_threads(expired_thread_ids)
 
         soft_deleted_conversations = self.conversation_repository.get_soft_deleted()
         counts["soft_deleted_conversations_inspected"] = len(soft_deleted_conversations)
@@ -142,11 +143,20 @@ class CheckpointRetentionService:
                 owned_v2_thread_ids(conversation_id, self._turn_ids_for(conversation_id))
             )
 
-        counts["conversation_checkpoint_threads_deleted"] = await self._delete_checkpoint_threads(
-            list(dict.fromkeys(conversation_thread_ids))
+        counts["conversation_checkpoint_threads_deleted"] = await self.delete_threads(
+            conversation_thread_ids
         )
 
         return counts
+
+    def _end_unanswered_jobs(self) -> None:
+        """End background jobs whose approval expired. Until then they hold their thread."""
+        if self.background_repository is None:
+            return
+        try:
+            self.background_repository.end_expired_approvals()
+        except Exception:
+            logger.warning("Could not end jobs with an expired approval", exc_info=True)
 
     def _turn_ids_for(self, conversation_id: str) -> list[str]:
         """Persisted user-message IDs, which are this conversation's turn IDs.
@@ -171,14 +181,31 @@ class CheckpointRetentionService:
             )
             return []
 
-    async def _delete_checkpoint_threads(self, thread_ids: list[str]) -> int:
-        """Delete checkpoint rows for each thread, swallowing per-thread errors.
+    def _held_threads(self, thread_ids: list[str]) -> set[str]:
+        """The threads that must stay: all of them if that cannot be found out."""
+        if self.background_repository is None or not thread_ids:
+            return set()
+        try:
+            return self.background_repository.held_threads(thread_ids)
+        except Exception:
+            logger.warning(
+                "Could not tell which checkpoint threads are in use; deleting none", exc_info=True
+            )
+            return set(thread_ids)
+
+    async def delete_threads(self, thread_ids: Iterable[str]) -> int:
+        """Delete checkpoint rows for each unused thread, swallowing per-thread errors.
 
         One bad thread (e.g. a transient connection blip) must not abort
         cleanup for the rest — checkpoint tables themselves are never dropped.
         """
+        # De-dup while preserving order (a thread can back multiple interrupts).
+        unique = list(dict.fromkeys(thread_ids))
+        held = self._held_threads(unique)
         deleted_count = 0
-        for thread_id in thread_ids:
+        for thread_id in unique:
+            if thread_id in held:
+                continue
             try:
                 if await self.checkpoint_manager.delete_thread(thread_id):
                     deleted_count += 1

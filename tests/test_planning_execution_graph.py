@@ -27,6 +27,11 @@ from app.ai.workflow.contracts import (
     WorkerResult,
     WorkerTask,
 )
+from app.ai.workflow.execution_budget import (
+    OUT_OF_CALLS_TEXT,
+    ExecutionBudgetState,
+    WorkerAllowance,
+)
 from app.ai.workflow.inventory import AgentDescriptor, RoutingInventory
 from app.ai.workflow.planning_execution import (
     InvalidPlanningDispatch,
@@ -111,13 +116,16 @@ def _allow_all(agent_id: str, state: dict) -> tuple[str, ...]:
     return ("search::web", "calc::tax")
 
 
-def _validate(tool_call, state=None, *, limits=None, inventory=None, resolve=None):
+def _validate(
+    tool_call, state=None, *, limits=None, inventory=None, resolve=None, available=None
+):
     return validate_dispatch_call(
         tool_call=tool_call,
         state=state if state is not None else _state(tool_calls=[tool_call]),
         inventory=inventory or _inventory(),
         limits=limits or _limits(),
         resolve_allowed_tools=resolve or _allow_all,
+        available=available or WorkerAllowance(model_calls=100, tool_calls=100),
     )
 
 
@@ -264,6 +272,31 @@ def test_task_budget_is_cumulative_across_waves():
     assert excinfo.value.code == "dispatch_task_limit"
 
 
+def test_a_wave_divides_what_the_parent_can_spare():
+    call = _tool_call([_proposal("t1"), _proposal("t2")])
+
+    tasks = _validate(call, available=WorkerAllowance(model_calls=5, tool_calls=1)).tasks
+
+    assert [task.max_model_calls for task in tasks] == [3, 2]
+    assert [task.max_tool_calls for task in tasks] == [1, 0]
+    assert [task.scope_mode for task in tasks] == ["allowlist", "none"]
+    assert tasks[1].allowed_tool_ids == ()
+
+
+def test_an_agents_own_scope_is_inherited():
+    call = _tool_call([_proposal("t1")])
+    (task,) = _validate(call, resolve=lambda _agent_id, _state: ()).tasks
+    assert (task.scope_mode, task.allowed_tool_ids) == ("inherit", ())
+
+
+def test_a_wave_that_cannot_give_every_worker_a_model_call_is_rejected():
+    call = _tool_call([_proposal("t1"), _proposal("t2")])
+    with pytest.raises(InvalidPlanningDispatch) as rejected:
+        _validate(call, available=WorkerAllowance(model_calls=1, tool_calls=9))
+    assert rejected.value.code == "insufficient_model_budget"
+    assert rejected.value.tool_call_id == "call-1"
+
+
 def test_oversized_parent_context_is_rejected_not_truncated():
     state = _state(
         task_plan_id="plan-1",
@@ -315,6 +348,8 @@ def _result(dispatch_id: str, task_id: str, position: int, **overrides) -> Worke
         "agent_id": "search_agent",
         "status": "completed",
         "content": f"result for {task_id}",
+        "model_calls": 1,
+        "tool_calls": 0,
     }
     payload.update(overrides)
     return WorkerResult(**payload)
@@ -460,6 +495,69 @@ async def test_rag_worker_uses_the_shared_compiled_graph():
     assert result.evidence == ({"evidence_id": "E1"},)
     assert result.artifacts == ({"tool_call_id": "call-1"},)
     assert result.images == ({"image_id": "img-1"},)
+
+
+async def test_a_worker_is_given_its_share_and_its_scope():
+    factory, rag_graph = FakeSpecialistFactory(), FakeRagGraph()
+    runtime = _runtime(factory, rag_graph)
+    limits = {"max_model_calls": 3, "max_tool_calls": 0, "scope_mode": "none"}
+
+    await runtime.run(_task("t1", "chat_agent", **limits), _parent_state())
+    await runtime.run(_task("t2", "rag_agent", **limits), _parent_state())
+
+    share = WorkerAllowance(model_calls=3, tool_calls=0)
+    extras = factory.last_request.extras
+    assert (extras["allowance"], extras["scope_mode"]) == (share, "none")
+    (request,) = rag_graph.requests
+    assert (request.allowance, request.scope_mode) == (share, "none")
+
+
+async def test_a_task_from_before_shares_existed_runs_without_one():
+    factory = FakeSpecialistFactory()
+    await _runtime(factory).run(_task("t1", "chat_agent"), _parent_state())
+    assert factory.last_request.extras["allowance"] is None
+
+
+async def test_a_rag_worker_says_what_it_used():
+    class Counted(FakeRagGraph):
+        async def ainvoke(self, request, **kwargs):
+            result = await super().ainvoke(request)
+            result.execution_budget = {"model_calls": 4, "tool_calls": 2}
+            return result
+
+    result = await _runtime(rag_graph=Counted()).run(_task("t1", "rag_agent"), _parent_state())
+    assert (result.model_calls, result.tool_calls) == (4, 2)
+
+
+async def test_a_rag_worker_that_fails_still_says_what_it_used():
+    class Failing:
+        async def ainvoke(self, _request, *, scope):
+            scope.budget = ExecutionBudgetState(model_calls=2, tool_calls=1)
+            raise RuntimeError("provider down")
+
+    result = await _runtime(rag_graph=Failing()).run(_task("t1", "rag_agent"), _parent_state())
+    assert result.error_code == "tool_execution_failed"
+    assert (result.model_calls, result.tool_calls) == (2, 1)
+
+
+async def test_a_worker_without_calls_left_is_a_partial():
+    class Spent(FakeRagGraph):
+        async def ainvoke(self, request, **kwargs):
+            result = await super().ainvoke(request)
+            result.content = OUT_OF_CALLS_TEXT
+            return result
+
+    result = await _runtime(rag_graph=Spent()).run(_task("t1", "rag_agent"), _parent_state())
+    assert result.status == "partial"
+
+
+async def test_a_worker_that_never_ran_used_nothing_and_a_lost_one_does_not_say():
+    never = _runtime(FakeSpecialistFactory(raises=UnavailableSpecialist("gone")))
+    lost = _runtime(FakeSpecialistFactory(raises=RuntimeError("boom")))
+    unavailable = await never.run(_task("t1", "chat_agent"), _parent_state())
+    failed = await lost.run(_task("t1", "chat_agent"), _parent_state())
+    assert (unavailable.model_calls, unavailable.tool_calls) == (0, 0)
+    assert (failed.model_calls, failed.tool_calls) == (None, None)
 
 
 async def test_rag_worker_forwards_bounded_parent_context_to_its_model_request():

@@ -24,10 +24,13 @@ since it means this module failed to reserve the synthesis call at all.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
+
+from app.core.turn_budget import ANSWER_CALLS, TurnBudget
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +40,8 @@ __all__ = [
     "ExecutionBudgetLimits",
     "ExecutionBudgetState",
     "ExhaustionReason",
+    "WorkerAllowance",
+    "split_allowance",
 ]
 
 ExhaustionReason = Literal["model_calls", "tool_calls", "hard_limit"]
@@ -57,6 +62,14 @@ def _setting(settings: Any, name: str) -> int:
     value = getattr(settings, name, None)
     return int(DEFAULT_LIMITS[name] if value is None else value)
 
+
+#: The answer when no model call is left to write one. Server-owned, so that a
+#: turn or a worker out of budget still ends with a statement and its evidence.
+OUT_OF_CALLS_TEXT = (
+    "I ran out of budget before I could write up what I found. The results gathered "
+    "so far are kept, but this answer is incomplete."
+)
+
 #: Appended to the reserved synthesis call. Server-owned: a model that could
 #: talk itself out of answering would defeat the reservation.
 FORCED_SYNTHESIS_INSTRUCTION = (
@@ -64,6 +77,22 @@ FORCED_SYNTHESIS_INSTRUCTION = (
     "only the evidence already present. State uncertainty and missing facts "
     "explicitly. Do not request, promise, or imply another automatic tool call."
 )
+
+
+def split_allowance(remaining: int, workers: int) -> tuple[int, ...]:
+    """Share ``remaining`` calls among ``workers``. The first ones get the remainder."""
+    if remaining < 0 or workers < 1:
+        raise ValueError("invalid allowance")
+    each, extra = divmod(remaining, workers)
+    return tuple(each + int(index < extra) for index in range(workers))
+
+
+@dataclass(frozen=True)
+class WorkerAllowance:
+    """The part of its parent's budget a delegated worker may use. Not a soft limit."""
+
+    model_calls: int
+    tool_calls: int
 
 
 class ExecutionBudgetState(BaseModel):
@@ -139,15 +168,24 @@ class BudgetDecision:
 
 
 class ExecutionBudgetAccountant:
-    """Counts one epoch's calls and decides when to reserve the answer."""
+    """Counts one epoch's calls and decides when to reserve the answer.
+
+    The epoch's own limit can be made tighter by a worker's ``allowance`` and by
+    what is left of a background ``turn``. Those two are not soft: past them no
+    model call is allowed, and the caller answers without one.
+    """
 
     def __init__(
         self,
         *,
         limits: ExecutionBudgetLimits,
         state: ExecutionBudgetState | None = None,
+        allowance: WorkerAllowance | None = None,
+        turn: TurnBudget | None = None,
     ) -> None:
         self._limits = limits
+        self._allowance = allowance
+        self._turn = turn
         self._state = state.model_copy(deep=True) if state is not None else ExecutionBudgetState()
 
     @property
@@ -157,6 +195,52 @@ class ExecutionBudgetAccountant:
     @property
     def limits(self) -> ExecutionBudgetLimits:
         return self._limits
+
+    def resume(self, state: ExecutionBudgetState) -> None:
+        """Go on from the counts another process left."""
+        self._state = state
+
+    @property
+    def writes_the_answer(self) -> bool:
+        """Whether this is the turn's own agent, and not a worker it delegated to."""
+        return self._allowance is None
+
+    # ------------------------------------------------------------------
+    # what is left
+    # ------------------------------------------------------------------
+
+    def _model_calls_granted(self) -> float:
+        """Model calls left of the limits that may not be passed."""
+        left = math.inf
+        if self._allowance is not None:
+            left = self._allowance.model_calls - self._state.model_calls
+        if self._turn is not None:
+            # The last one of the turn is for its answer, which no worker writes.
+            kept = 0 if self.writes_the_answer else ANSWER_CALLS
+            left = min(left, self._turn.usage.model_calls_left - kept)
+        return left
+
+    def _tool_calls_left(self) -> int:
+        left = self._limits.soft_tool_calls - self._state.tool_calls
+        if self._allowance is not None:
+            left = min(left, self._allowance.tool_calls - self._state.tool_calls)
+        if self._turn is not None:
+            left = min(left, self._turn.usage.tool_calls_left)
+        return max(0, left)
+
+    def delegable(self) -> WorkerAllowance | None:
+        """What the parent can hand to workers and still write its answer.
+
+        ``None`` in an interactive turn, where each worker has an epoch of its own.
+        """
+        if self._turn is None:
+            return None
+        left = min(
+            self._limits.soft_model_calls - self._state.model_calls, self._model_calls_granted()
+        )
+        return WorkerAllowance(
+            model_calls=max(0, int(left) - ANSWER_CALLS), tool_calls=self._tool_calls_left()
+        )
 
     # ------------------------------------------------------------------
     # accounting
@@ -173,24 +257,49 @@ class ExecutionBudgetAccountant:
             return BudgetDecision(
                 allowed=False, forced_synthesis=True, reason=self._state.exhausted_by
             )
-        if self._state.tool_calls >= self._limits.soft_tool_calls:
-            self._force("tool_calls")
+        if not self._tool_calls_left():
+            self.force_answer("tool_calls")
             return BudgetDecision(allowed=False, forced_synthesis=True, reason="tool_calls")
         self._state.tool_calls += 1
         self._state.turn_tool_calls += 1
         return BudgetDecision(allowed=True)
 
-    def note_model_call(self, *, planning: bool = False) -> BudgetDecision:
-        """Ask how one model call must be made. Always allowed.
+    async def spend_tool_call(self) -> BudgetDecision:
+        """:meth:`note_tool_call`, charged to the turn as well."""
+        decision = self.note_tool_call()
+        if not decision.allowed or self._turn is None or await self._turn.charge_tool_call():
+            return decision
+        # A sibling took the last one between the look and the charge.
+        self._state.tool_calls -= 1
+        self._state.turn_tool_calls -= 1
+        self.force_answer("tool_calls")
+        return BudgetDecision(allowed=False, forced_synthesis=True, reason="tool_calls")
 
-        Refusing a model call would leave the turn with no answer at all, which
-        is the outcome this budget exists to avoid. What changes is whether the
-        call carries tools.
+    def charge_workers(self, spent: WorkerAllowance) -> None:
+        """Count what a finished wave used. The turn was charged when it was used."""
+        self._state.model_calls += spent.model_calls
+        self._state.turn_model_calls += spent.model_calls
+        self._state.tool_calls += spent.tool_calls
+        self._state.turn_tool_calls += spent.tool_calls
+
+    def note_model_call(self, *, planning: bool = False) -> BudgetDecision:
+        """Ask how one model call must be made.
+
+        The epoch's limit never refuses one: that would leave the turn with no
+        answer at all, which is the outcome this budget exists to avoid. What
+        changes is whether the call carries tools. Only a worker past its
+        allowance, or a turn with nothing left at all, is refused.
         """
-        if not self._state.forced_synthesis and (
-            self._state.model_calls >= self._limits.soft_model_calls - 1
-        ):
-            self._force("model_calls")
+        granted = self._model_calls_granted()
+        if self._state.model_calls >= self._limits.soft_model_calls - 1 or granted <= 1:
+            self.force_answer("model_calls")
+        if granted < 1:
+            return BudgetDecision(
+                allowed=False,
+                tools_suppressed=True,
+                forced_synthesis=True,
+                reason=self._state.exhausted_by,
+            )
         self._state.model_calls += 1
         self._state.turn_model_calls += 1
         if planning:
@@ -246,7 +355,8 @@ class ExecutionBudgetAccountant:
     # internals
     # ------------------------------------------------------------------
 
-    def _force(self, reason: ExhaustionReason) -> None:
+    def force_answer(self, reason: ExhaustionReason) -> None:
+        """Make every further model call of this epoch an answer without tools."""
         self._state.forced_synthesis = True
         if self._state.exhausted_by is None:
             self._state.exhausted_by = reason

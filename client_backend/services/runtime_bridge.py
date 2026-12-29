@@ -28,6 +28,7 @@ from websockets.exceptions import (
     InvalidMessage,
 )
 
+from app.core.mcp_adapter_utils import FailedToolContent
 from app.schemas.runtime_protocol import (
     RUNTIME_ERROR_EXECUTION_TIMEOUT,
     RUNTIME_ERROR_NOT_STARTED,
@@ -818,6 +819,7 @@ class RuntimeBridgeService:
 
         try:
             result = await self._run_before_deadline(request, deadline)
+            tool_failed = isinstance(result, FailedToolContent)
             result, truncated = cap_tool_result(
                 result,
                 max_text_bytes=request.max_result_text_bytes,
@@ -830,6 +832,7 @@ class RuntimeBridgeService:
                 result=result,
                 execution_time_ms=duration_ms,
                 truncated=truncated,
+                tool_failed=tool_failed,
             )
         except Exception as exc:
             duration_ms = int((datetime.now(UTC) - started_at).total_seconds() * 1000)

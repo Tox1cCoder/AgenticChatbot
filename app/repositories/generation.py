@@ -21,24 +21,39 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import insert, select, update
+from sqlalchemy import func, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.producer_identity import current_producer_token
 from app.models.generation import (
     ACTIVE_STATUSES,
+    BUDGET_PAUSE_REASON,
+    DEVICE_PAUSE_REASON,
     Generation,
     GenerationCommand,
     GenerationCommandAction,
     GenerationStatus,
+    GenerationWork,
 )
+from app.models.hitl_interrupt import HITLInterrupt
 from app.repositories.session_transport import RepositorySessionMixin
-from app.schemas.generation import CommandClaim, CreateGeneration, GenerationSnapshot
+from app.schemas.generation import (
+    CommandClaim,
+    CreateGeneration,
+    GenerationSnapshot,
+    PendingAction,
+)
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["GenerationRepository", "ResumeContext"]
+__all__ = [
+    "GenerationRepository",
+    "ResumeContext",
+    "has_active_background_job",
+    "insert_generation",
+    "read_snapshot",
+]
 
 
 @dataclass(frozen=True)
@@ -55,6 +70,79 @@ _RETURNED = tuple(Generation.__table__.c)
 
 def _now() -> datetime:
     return datetime.now(UTC)
+
+
+def insert_generation(session: Session, command: CreateGeneration, **columns: Any) -> Any:
+    """Insert a lifecycle row in the caller's transaction, which the caller commits."""
+    return session.execute(
+        insert(Generation)
+        .values(
+            id=uuid.uuid4(),
+            logical_turn_id=command.logical_turn_id,
+            checkpoint_thread_id=command.checkpoint_thread_id,
+            user_id=command.user_id,
+            conversation_id=command.conversation_id,
+            status=GenerationStatus.STARTING,
+            version=1,
+            execution_epoch=0,
+            active_agent_id=command.active_agent_id,
+            continuation_available=False,
+            **columns,
+        )
+        .returning(*_RETURNED)
+    ).one()
+
+
+def read_snapshot(session: Session, row: Any) -> GenerationSnapshot:
+    """Project a row, reading the work record when it is background work.
+
+    The lease is judged by the database clock that wrote it: a host whose clock
+    is off would otherwise report a running job as queued.
+    """
+    if row.submission_key is None:
+        return GenerationSnapshot.from_row(row)
+    work, now = session.execute(
+        select(GenerationWork, func.clock_timestamp()).where(
+            GenerationWork.generation_id == row.id
+        )
+    ).one()
+    return GenerationSnapshot.from_row(
+        row, work=work, now=now, pending_action=_pending_action(session, row, work)
+    )
+
+
+def _pending_action(session: Session, row: Any, work: GenerationWork) -> PendingAction | None:
+    """What a parked job waits for. Names and references, and never an argument."""
+    if row.status is not GenerationStatus.CONTINUABLE:
+        return None
+    if work.pause_reason == BUDGET_PAUSE_REASON:
+        return PendingAction(kind="continue")
+    waits = {
+        "interrupt_id": work.interrupt_id,
+        "interrupt_ids": list(work.pending_interrupt_ids or ()),
+    }
+    if work.pause_reason == DEVICE_PAUSE_REASON:
+        return PendingAction(kind="device", device_id=work.options.get("device_id"), **waits)
+    asked = session.get(HITLInterrupt, work.interrupt_id) if work.interrupt_id else None
+    if asked is None:
+        return None
+    return PendingAction(
+        kind="approval",
+        tool_names=[str(request.get("action")) for request in asked.action_requests_json],
+        device_id=asked.device_id,
+        expires_at=asked.expires_at,
+        **waits,
+    )
+
+
+def has_active_background_job(session: Session, conversation_id: uuid.UUID) -> bool:
+    """Queued or running background work. A paused job blocks nothing."""
+    statement = select(Generation.id).where(
+        Generation.conversation_id == conversation_id,
+        Generation.submission_key.is_not(None),
+        Generation.status.in_(tuple(ACTIVE_STATUSES)),
+    )
+    return session.execute(statement.limit(1)).first() is not None
 
 
 class GenerationRepository(RepositorySessionMixin):
@@ -74,27 +162,11 @@ class GenerationRepository(RepositorySessionMixin):
         """
 
         def work(session: Session) -> GenerationSnapshot:
-            row = session.execute(
-                insert(Generation)
-                .values(
-                    id=uuid.uuid4(),
-                    logical_turn_id=command.logical_turn_id,
-                    checkpoint_thread_id=command.checkpoint_thread_id,
-                    user_id=command.user_id,
-                    conversation_id=command.conversation_id,
-                    status=GenerationStatus.STARTING,
-                    version=1,
-                    execution_epoch=0,
-                    active_agent_id=command.active_agent_id,
-                    continuation_available=False,
-                    # Stamped here rather than taken from the command: the
-                    # producer is whichever process is doing the writing, and
-                    # a caller able to name someone else's could have its rows
-                    # reclaimed out from under it.
-                    producer_token=current_producer_token(),
-                )
-                .returning(*_RETURNED)
-            ).one()
+            # The producer is stamped here rather than taken from the command:
+            # it is whichever process is doing the writing, and a caller able
+            # to name someone else's could have its rows reclaimed out from
+            # under it.
+            row = insert_generation(session, command, producer_token=current_producer_token())
             session.commit()
             return GenerationSnapshot.from_row(row)
 
@@ -116,7 +188,7 @@ class GenerationRepository(RepositorySessionMixin):
                     Generation.conversation_id == conversation_id,
                 )
             ).first()
-            return None if row is None else GenerationSnapshot.from_row(row)
+            return None if row is None else read_snapshot(session, row)
 
         return await self._arun(work)
 
@@ -181,7 +253,7 @@ class GenerationRepository(RepositorySessionMixin):
                     Generation.conversation_id == conversation_id,
                 )
             ).first()
-            return None if row is None else GenerationSnapshot.from_row(row)
+            return None if row is None else read_snapshot(session, row)
 
         return await self._arun(work)
 
@@ -221,15 +293,15 @@ class GenerationRepository(RepositorySessionMixin):
                 .values(**values, version=Generation.version + 1, updated_at=_now())
                 .returning(*_RETURNED)
             ).first()
+            snapshot = None if row is None else read_snapshot(session, row)
             session.commit()
-            if row is None:
+            if snapshot is None:
                 logger.info(
                     "Generation %s not transitioned: version %s or status no longer matched",
                     generation_id,
                     expected_version,
                 )
-                return None
-            return GenerationSnapshot.from_row(row)
+            return snapshot
 
         return await self._arun(work)
 
@@ -244,13 +316,17 @@ class GenerationRepository(RepositorySessionMixin):
         deployment, not a user, and an abandoned row blocks its conversation
         regardless of who owns it. ``None`` is included rather than filtered
         out so the caller can report rows that name no producer instead of
-        silently ignoring them.
+        silently ignoring them. Background jobs are left out: a lease, not a
+        process on some host, says whether one of those is still being worked on.
         """
 
         def work(session: Session) -> list[str | None]:
             rows = session.execute(
                 select(Generation.producer_token)
-                .where(Generation.status.in_(tuple(ACTIVE_STATUSES)))
+                .where(
+                    Generation.status.in_(tuple(ACTIVE_STATUSES)),
+                    Generation.submission_key.is_(None),
+                )
                 .distinct()
             ).all()
             return [row[0] for row in rows]
@@ -285,6 +361,7 @@ class GenerationRepository(RepositorySessionMixin):
                 update(Generation)
                 .where(
                     Generation.producer_token.in_(tokens),
+                    Generation.submission_key.is_(None),
                     Generation.status.in_(tuple(ACTIVE_STATUSES)),
                 )
                 .values(

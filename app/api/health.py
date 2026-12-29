@@ -8,6 +8,7 @@ from fastapi import APIRouter
 from fastapi.responses import JSONResponse, Response
 
 from app.core.config import settings
+from app.observability.background import BackgroundLoad, BackgroundMetrics
 from app.observability.conversation_compaction import (
     ConversationCompactionHealthService,
     ConversationCompactionMetrics,
@@ -46,6 +47,12 @@ def _default_service() -> ConversationCompactionHealthService:
     )
 
 
+def _measure_background() -> BackgroundLoad:
+    from app.core.container import get_container
+
+    return get_container().background_generation_repository().measure()
+
+
 def _default_model_usage_service() -> ModelUsageHealthService:
     from app.core.container import get_container
 
@@ -71,6 +78,7 @@ def create_health_router(
     routing_metrics: RoutingMetricsRecorder | None = None,
     web_research_metrics: WebResearchMetrics | None = None,
     streaming_metrics: StreamingMetrics | None = None,
+    background_metrics: BackgroundMetrics | None = None,
 ) -> APIRouter:
     router = APIRouter(tags=["health"])
     selected_metrics = metrics or conversation_compaction_metrics
@@ -80,6 +88,15 @@ def create_health_router(
     selected_routing_metrics = routing_metrics or get_routing_metrics_recorder()
     selected_web_research_metrics = web_research_metrics or web_research_metrics_singleton
     selected_streaming_metrics = streaming_metrics or streaming_metrics_singleton
+
+    selected_background_metrics = background_metrics or BackgroundMetrics(_measure_background)
+
+    @router.get("/metrics/background-generations")
+    def background_generation_metrics_endpoint():
+        return Response(
+            content=selected_background_metrics.render(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
+        )
 
     @router.get("/health/conversation-compaction")
     def conversation_compaction_health():

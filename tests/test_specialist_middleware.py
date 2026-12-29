@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 from langchain.agents.middleware.types import AgentMiddleware
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from app.ai.request_budget import ContextBudgetExceededError
 from app.ai.workflow.middleware import (
@@ -584,9 +584,10 @@ async def test_a_decided_mutation_leaves_the_flag_alone(monkeypatch):
     from uuid import uuid4
 
     from app.ai.workflow import middleware as middleware_module
+    from app.services.tool_execution_receipt_service import NormalizedToolResult
 
     async def decide(scope, invoke):
-        return SimpleNamespace(model_visible_payload=lambda: {"content": "done"})
+        return NormalizedToolResult(content="done")
 
     scope = _mutating_scope(decide, uuid4())
     monkeypatch.setattr(
@@ -612,14 +613,20 @@ class _ReceiptLedger:
 
         return ReceiptRecord(execution_key=key, status=ReceiptStatus.RESERVED, fresh=True)
 
-    async def afail(self, *, key, scope, error_code):
-        self.status = "failed"
+    async def afail(self, *, key, scope, error_code, result=None):
+        self.status = f"failed:{error_code}"
+        return True
 
     async def amark_outcome_unknown(self, *, key, scope):
         self.status = "outcome_unknown"
+        return True
 
     async def acomplete(self, *, key, scope, result, provider_receipt_id):
         self.status = "completed"
+        return True
+
+    async def aread(self, *, scope, key):
+        return None
 
 
 def _failing_execution(monkeypatch, artifact_detail: dict) -> None:
@@ -659,7 +666,34 @@ async def test_a_mutation_that_may_have_run_is_not_left_retryable(monkeypatch):
     assert middleware.mutation_outcome_unknown is True
 
 
-async def test_a_mutation_that_certainly_failed_stays_retryable(monkeypatch):
+@pytest.mark.parametrize(
+    ("marker", "recorded"),
+    [
+        ("rejected_before_effect", "failed:rejected_before_effect"),
+        # The tool ran and said it failed: the answer is final, not retryable.
+        ("reported_failure", "failed:reported_failure"),
+    ],
+)
+async def test_a_decided_failure_keeps_the_tools_own_words(monkeypatch, marker, recorded):
+    from uuid import uuid4
+
+    from app.services.tool_execution_receipt_service import ToolExecutionReceiptService
+
+    ledger = _ReceiptLedger()
+    _failing_execution(monkeypatch, {marker: True})
+    service = ToolExecutionReceiptService(repository=ledger)
+    middleware = ToolExecutionMiddleware(
+        scope=_mutating_scope(service.execute_mutation, uuid4()), tool_factory=_no_tools
+    )
+
+    message = await middleware.awrap_tool_call(_tool_request(), _unused_handler)
+
+    assert ledger.status == recorded
+    assert (message.content, message.status) == ("timed out", "error")
+    assert middleware.mutation_outcome_unknown is False
+
+
+async def test_an_unmarked_failure_of_a_write_is_undecided(monkeypatch):
     from uuid import uuid4
 
     from app.services.tool_execution_receipt_service import ToolExecutionReceiptService
@@ -671,11 +705,80 @@ async def test_a_mutation_that_certainly_failed_stays_retryable(monkeypatch):
         scope=_mutating_scope(service.execute_mutation, uuid4()), tool_factory=_no_tools
     )
 
+    await middleware.awrap_tool_call(_tool_request(), _unused_handler)
+
+    assert ledger.status == "outcome_unknown"
+    assert middleware.mutation_outcome_unknown is True
+
+
+@pytest.mark.parametrize(
+    "missing", ["receipt_service", "thread_id", "turn_id", "conversation_id", "user_id"]
+)
+async def test_a_write_without_a_full_receipt_identity_is_not_run(monkeypatch, missing):
+    from uuid import uuid4
+
+    from app.ai.workflow import middleware as middleware_module
+
+    async def never(**kwargs):
+        raise AssertionError("a write ran with no receipt")
+
+    monkeypatch.setattr(middleware_module, "execute_tool_calls", never)
+    monkeypatch.setattr(
+        middleware_module, "resolve_call_identity", lambda call, **kwargs: _mutation_identity()
+    )
+    scope = _mutating_scope(never, uuid4())
+    setattr(scope, missing, None)
+    middleware = ToolExecutionMiddleware(scope=scope, tool_factory=_no_tools)
+
     message = await middleware.awrap_tool_call(_tool_request(), _unused_handler)
 
-    assert ledger.status == "failed"
-    assert message.content == "timed out"
+    assert message.status == "error"
+    assert message.content == middleware_module.MUTATION_NOT_ADMITTED_TEXT
+    # Nothing happened, so there is nothing to reconcile.
     assert middleware.mutation_outcome_unknown is False
+
+
+async def test_one_turns_writes_run_in_the_order_they_were_proposed(monkeypatch):
+    """The framework starts them together; the later one arrives first here."""
+    import asyncio
+    from uuid import uuid4
+
+    from app.ai.workflow import middleware as middleware_module
+    from app.services.tool_execution_receipt_service import ToolExecutionReceiptService
+
+    order: list[str] = []
+
+    async def execute(**kwargs):
+        call_id = kwargs["tool_calls"][0]["id"]
+        order.append(f"start {call_id}")
+        await asyncio.sleep(0.01)
+        order.append(f"end {call_id}")
+        return (
+            [{"tool_call_id": call_id, "name": "do_thing", "content": "ok"}],
+            [{"tool_call_id": call_id, "tool": "do_thing", "status": "success"}],
+            [],
+        )
+
+    monkeypatch.setattr(middleware_module, "execute_tool_calls", execute)
+    monkeypatch.setattr(
+        middleware_module, "resolve_call_identity", lambda call, **kwargs: _mutation_identity()
+    )
+    scope = _mutating_scope(None, uuid4())
+    scope.receipt_service = ToolExecutionReceiptService(repository=_ReceiptLedger())
+    middleware = ToolExecutionMiddleware(scope=scope, tool_factory=_no_tools)
+    calls = [{"name": "do_thing", "args": {}, "id": f"w{n}"} for n in (1, 2, 3)]
+    state = {"messages": [AIMessage(content="", tool_calls=calls)]}
+
+    await asyncio.gather(
+        *(
+            middleware.awrap_tool_call(
+                SimpleNamespace(tool_call=call, state=state), _unused_handler
+            )
+            for call in reversed(calls)
+        )
+    )
+
+    assert order == [f"{edge} w{n}" for n in (1, 2, 3) for edge in ("start", "end")]
 
 
 def _mutation_identity():
@@ -980,3 +1083,49 @@ async def test_the_compacted_attempt_gets_its_own_retries_after_an_overflow():
 
     assert result.content == "ok"
     assert seen == [2, 1, 1]
+
+
+def _numbered_from_the_start_again() -> dict:
+    """Two model turns from a provider that calls the first call of each ``call_0``."""
+    call = {"name": "send_mail", "id": "call_0", "type": "tool_call"}
+    return {
+        "messages": [
+            AIMessage(content="", tool_calls=[{**call, "args": {"text": "first"}}]),
+            ToolMessage(content="Sent", tool_call_id="call_0", name="send_mail"),
+            AIMessage(content="", tool_calls=[{**call, "args": {"text": "second"}}]),
+        ]
+    }
+
+
+async def test_a_call_that_reuses_an_answered_id_is_still_put_to_the_user(monkeypatch):
+    from app.ai.workflow.middleware import ToolApprovalMiddleware
+
+    asked = []
+
+    def ask(question):
+        asked.append(question["action_requests"][0]["args"])
+        return [{"type": "reject", "tool_call_id": "call_0"}]
+
+    monkeypatch.setattr("app.ai.workflow.middleware.interrupt", ask)
+    monkeypatch.setattr(
+        "app.ai.workflow.middleware.calls_requiring_approval",
+        lambda calls, **_: {call["id"] for call in calls},
+    )
+    gate = ToolApprovalMiddleware(scope=_scope(), hitl_policy={"master_enabled": True})
+
+    update = await gate.aafter_model(_numbered_from_the_start_again())
+
+    assert asked == [{"text": "second"}]
+    assert [m.tool_call_id for m in update["messages"][1:]] == ["call_0"]
+
+
+async def test_a_blocked_turn_refuses_a_call_that_reuses_an_answered_id():
+    from types import SimpleNamespace
+
+    from app.ai.workflow.middleware import UnresolvedWriteMiddleware
+
+    blocked = UnresolvedWriteMiddleware(
+        tool_execution=SimpleNamespace(mutation_outcome_unknown=True)
+    )
+    update = await blocked.aafter_model(_numbered_from_the_start_again())
+    assert [m.tool_call_id for m in update["messages"]] == ["call_0"]

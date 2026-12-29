@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -28,7 +29,13 @@ from app.ai.workflow.errors import (
     workflow_error_payload,
 )
 from app.core.config import settings
-from app.core.exceptions import CustomHTTPException, PauseReason
+from app.core.exceptions import (
+    AuthorizationException,
+    ConversationTurnConflictError,
+    CustomHTTPException,
+    PauseReason,
+    ResourceNotFoundException,
+)
 from app.core.response_constants import (
     ERROR_RESPONSE_AFTER_RESUME,
     NO_RESPONSE_GENERATED,
@@ -521,6 +528,7 @@ class MessageService(IMessageService):
         web_image_service=None,
         turn_coordinator: ConversationTurnCoordinator | None = None,
         generation_control_service: Any | None = None,
+        background_generation_repository: Any | None = None,
         project_context_service: Any | None = None,
         fork_memory_preparer: Any | None = None,
     ):
@@ -547,6 +555,8 @@ class MessageService(IMessageService):
         # when the command lands on a different worker than the stream, and
         # Continue resume the exact checkpoint a pause left behind.
         self.generation_control_service = generation_control_service
+        # Lets a foreground entry point see background work before it writes.
+        self.background_generation_repository = background_generation_repository
         # Resolves project instructions into the system prompt when wired;
         # None preserves plain persona-only behavior.
         self.project_context_service = project_context_service
@@ -565,6 +575,55 @@ class MessageService(IMessageService):
         cannot pass unnoticed.
         """
         return getattr(self, "generation_control_service", None)
+
+    async def _arefuse_during_background_work(
+        self, conversation_id: UUID, *, request_id: str
+    ) -> None:
+        """Refuse a foreground turn while a background one owns the conversation.
+
+        A background job does not hold the turn lock, which would tie up a
+        connection for as long as it is queued. Without this check the turn
+        would save the user's message and only then lose on the lifecycle index,
+        leaving a question in the history that nobody is going to answer.
+        """
+        repository = getattr(self, "background_generation_repository", None)
+        if repository is None or not await repository.ahas_active(conversation_id):
+            return
+        raise WorkflowRoutingException(
+            workflow_error(
+                "conversation_turn_conflict",
+                request_id=request_id,
+                details={"reason": "background_generation_active"},
+            )
+        )
+
+    async def _abackground_control_event(
+        self, action: str, *, user_id: UUID, conversation_id: UUID, **identity: Any
+    ) -> V3StreamEvent | None:
+        """The refusal for streaming control of a background job, or ``None``.
+
+        Its worker is elsewhere, so a stream opened here would run the graph a
+        second time. The refusal names the route that does work.
+        """
+        repository = getattr(self, "background_generation_repository", None)
+        if repository is None:
+            return None
+        job = await repository.afind_owned(
+            user_id=user_id, conversation_id=conversation_id, **identity
+        )
+        if job is None:
+            return None
+        return make_event(
+            "error",
+            sequence=0,
+            conversation_id=str(conversation_id),
+            data={
+                "error": "This turn runs in the background and is controlled over JSON.",
+                "error_code": "background_control_required",
+                "status_code": 409,
+                "control_url": f"/messages/background/{job.generation_id}/{action}",
+            },
+        )
 
     async def _astart_generation(
         self,
@@ -673,32 +732,11 @@ class MessageService(IMessageService):
         content = str(payload.get("validated_content") or "").strip()
         budget = payload.get("budget") if isinstance(payload.get("budget"), dict) else None
 
-        metadata: dict[str, Any] = {
-            "partial": True,
-            "continuable": True,
-            "stop_reason": "execution_budget_exhausted",
-            "generation_id": payload.get("generation_id") or str(generation.generation_id)
-            if generation
-            else payload.get("generation_id"),
-            "logical_turn_id": payload.get("logical_turn_id"),
-            "execution_epoch": payload.get("execution_epoch"),
-            "persona_used": sanitized_persona,
-        }
-        if budget:
-            metadata["execution_budget"] = budget
-        web_sources = payload.get("web_sources")
-        if isinstance(web_sources, list) and web_sources:
-            metadata["web_sources"] = [dict(item) for item in web_sources if isinstance(item, dict)]
-            metadata["web_sources_version"] = 1
-        rich_items = payload.get("rich_items")
-        if isinstance(rich_items, list) and rich_items:
-            metadata["rich_items"] = [dict(item) for item in rich_items if isinstance(item, dict)]
-            metadata["rich_items_version"] = 1
-        grounding_warnings = payload.get("web_grounding_warnings")
-        if isinstance(grounding_warnings, list) and grounding_warnings:
-            metadata["web_grounding_warnings"] = [
-                dict(item) for item in grounding_warnings if isinstance(item, dict)
-            ]
+        metadata = self._continuation_pause_metadata(
+            payload,
+            generation_id=getattr(generation, "generation_id", None),
+            sanitized_persona=sanitized_persona,
+        )
         if tool_artifacts:
             metadata["tool_artifacts"] = tool_artifacts
         self._attach_active_agent_metadata(
@@ -797,6 +835,33 @@ class MessageService(IMessageService):
             message_id=str(bot_message_id),
             data=self._generation_status_data(offered),
         )
+
+    @staticmethod
+    def _continuation_pause_metadata(
+        payload: dict[str, Any], *, generation_id: Any, sanitized_persona: str | None
+    ) -> dict[str, Any]:
+        """What a saved partial records about the budget pause that ended it."""
+        budget = payload.get("budget")
+        metadata: dict[str, Any] = {
+            "partial": True,
+            "continuable": True,
+            "stop_reason": "execution_budget_exhausted",
+            "generation_id": payload.get("generation_id")
+            or (str(generation_id) if generation_id else None),
+            "logical_turn_id": payload.get("logical_turn_id"),
+            "execution_epoch": payload.get("execution_epoch"),
+            "persona_used": sanitized_persona,
+        }
+        if budget and isinstance(budget, dict):
+            metadata["execution_budget"] = budget
+        for name in ("web_sources", "rich_items", "web_grounding_warnings"):
+            items = payload.get(name)
+            if not isinstance(items, list) or not items:
+                continue
+            metadata[name] = [dict(item) for item in items if isinstance(item, dict)]
+            if name != "web_grounding_warnings":
+                metadata[f"{name}_version"] = 1
+        return metadata
 
     @staticmethod
     def _stop_left_stream_open(exc: BaseException, inflight: Any) -> bool:
@@ -1963,23 +2028,29 @@ class MessageService(IMessageService):
         assistant_message_id: UUID,
     ) -> None:
         """The HITL lifecycle record that makes a pending approval recoverable."""
-        interrupt_metadata = _interrupt_metadata_of(interrupt_dict)
-        execution_scope = self._derive_interrupt_execution_scope(interrupt_metadata)
         self.hitl_interrupt_repository.create(
             interrupt_id=interrupt_dict.get("interrupt_id"),
             conversation_id=conversation_id,
             user_id=context.user_id,
             thread_id=context.thread_id or str(conversation_id),
-            expires_at=datetime.now(UTC)
-            + timedelta(minutes=settings.hitl_approval_timeout_minutes),
-            action_requests_json=interrupt_dict.get("action_requests") or [],
             assistant_message_id=assistant_message_id,
-            device_id=_interrupt_device_id(interrupt_metadata),
-            interrupt_metadata_json=interrupt_metadata,
-            session_id=execution_scope.get("session_id"),
-            catalog_version=execution_scope.get("catalog_version"),
-            tool_instance_id=execution_scope.get("tool_instance_id"),
+            **self._interrupt_record_fields(interrupt_dict),
         )
+
+    def _interrupt_record_fields(self, interrupt_dict: dict[str, Any]) -> dict[str, Any]:
+        """What was asked, until when, and the device and tool it was asked about."""
+        interrupt_metadata = _interrupt_metadata_of(interrupt_dict)
+        execution_scope = self._derive_interrupt_execution_scope(interrupt_metadata)
+        return {
+            "expires_at": datetime.now(UTC)
+            + timedelta(minutes=settings.hitl_approval_timeout_minutes),
+            "action_requests_json": interrupt_dict.get("action_requests") or [],
+            "device_id": _interrupt_device_id(interrupt_metadata),
+            "interrupt_metadata_json": interrupt_metadata,
+            "session_id": execution_scope.get("session_id"),
+            "catalog_version": execution_scope.get("catalog_version"),
+            "tool_instance_id": execution_scope.get("tool_instance_id"),
+        }
 
     async def create_message(
         self, message_create_data: MessageCreate, user_id: UUID
@@ -1998,6 +2069,12 @@ class MessageService(IMessageService):
         await self.conversation_validation_utils.avalidate_conversation_access(
             user_id, message_create_data.conversation_id
         )
+        try:
+            await self._arefuse_during_background_work(
+                message_create_data.conversation_id, request_id=str(uuid4())
+            )
+        except WorkflowRoutingException as exc:
+            raise ConversationTurnConflictError from exc
 
         message_entity = MessageFactory.create_from_schema_with_role(
             message_create_data, message_create_data.role
@@ -2163,6 +2240,9 @@ class MessageService(IMessageService):
         # token but every other in-flight stream sharing the event loop.
         await self.conversation_validation_utils.avalidate_conversation_access(
             user_id, message_create_data.conversation_id
+        )
+        await self._arefuse_during_background_work(
+            message_create_data.conversation_id, request_id=str(bot_message_id)
         )
 
         # Create and persist the user message
@@ -3267,6 +3347,16 @@ class MessageService(IMessageService):
             interrupt_id=interrupt_id,
             bot_message_id=bot_message_id,
         )
+        refusal = await self._abackground_control_event(
+            "resume",
+            user_id=user_id,
+            conversation_id=conversation_id,
+            checkpoint_thread_id=thread_id,
+        )
+        if refusal is not None:
+            yield refusal
+            return
+        await self._arefuse_during_background_work(conversation_id, request_id=thread_id)
 
         fetched_interrupt_record = self._validate_and_claim_interrupt_resume(
             thread_id=thread_id,
@@ -3912,6 +4002,19 @@ class MessageService(IMessageService):
             GenerationControlError,
         )
 
+        refusal = await self._abackground_control_event(
+            "continue",
+            user_id=user_id,
+            conversation_id=conversation_id,
+            generation_id=generation_id,
+        )
+        if refusal is not None:
+            yield refusal
+            return
+        await self._arefuse_during_background_work(
+            conversation_id, request_id=str(bot_message_id)
+        )
+
         control = self._generation_control()
         try:
             # Run to completion: the lease commits `continuing` before it
@@ -4429,7 +4532,12 @@ class MessageService(IMessageService):
         control = self._generation_control()
         if control is None:
             return None
-        self.conversation_validation_utils.validate_conversation_access(user_id, conversation_id)
+        try:
+            self.conversation_validation_utils.validate_conversation_access(
+                user_id, conversation_id
+            )
+        except (AuthorizationException, ResourceNotFoundException):
+            return None
         return await control.aget_snapshot(
             generation_id=generation_id,
             user_id=user_id,
@@ -4496,6 +4604,9 @@ class MessageService(IMessageService):
             self._release_stopped_approval_entry(generation_id, settled)
             return settled
 
+        if requested.execution_mode == "background":
+            # The saved reply changes with the row, and this process may hold it.
+            self.ai_service.invalidate_history_cache(str(conversation_id))
         if self._release_stopped_approval_entry(generation_id, requested):
             return requested
 
@@ -4570,7 +4681,11 @@ class MessageService(IMessageService):
             GenerationStatus.COMPLETED_PARTIAL,
             GenerationStatus.COMPLETED,
         }
-        status = "cancelled" if snapshot.status in confirmed else "stop_requested"
+        if snapshot.status is GenerationStatus.FAILED:
+            # It ended by itself. No worker is left to confirm a pending stop.
+            status = "not_inflight"
+        else:
+            status = "cancelled" if snapshot.status in confirmed else "stop_requested"
 
         message = None
         if snapshot.assistant_message_id is not None:
@@ -4706,10 +4821,16 @@ class MessageService(IMessageService):
         }
 
     def _externalize_generated_images(
-        self, metadata: dict[str, Any], conversation_id: UUID, user_id: UUID
+        self,
+        metadata: dict[str, Any],
+        conversation_id: UUID,
+        user_id: UUID | None,
+        store: Callable[..., dict] | None = None,
     ) -> None:
         """Move inline base64 in ``metadata['images']`` into storage, in place.
-        No-op when the storage service is absent or there are no images."""
+        No-op when the storage service is absent or there are no images.
+
+        ``store`` puts one image away; by default as a row of its own, at once."""
         if getattr(self, "chat_image_service", None) is None or not user_id:
             return
         images = metadata.get("images")
@@ -4725,7 +4846,7 @@ class MessageService(IMessageService):
                 name=name,
             )
 
-        metadata["images"] = externalize_metadata_images(images, store=_store)
+        metadata["images"] = externalize_metadata_images(images, store=store or _store)
 
     async def _externalize_remote_rich_images(
         self,
@@ -4824,6 +4945,15 @@ class MessageService(IMessageService):
         service = getattr(self, "web_image_service", None)
         if service is None:
             return
+        reference_ids = self._persisted_web_image_ids(metadata)
+        if reference_ids:
+            await service.mark_selected(
+                reference_ids, user_id=user_id, conversation_id=conversation_id
+            )
+
+    @staticmethod
+    def _persisted_web_image_ids(metadata: dict[str, Any]) -> list[UUID]:
+        """The registered web images a saved answer shows, each once."""
         reference_ids: list[UUID] = []
         for item in metadata.get("rich_items") or ():
             payload = item.get("payload") if isinstance(item, dict) else None
@@ -4838,12 +4968,7 @@ class MessageService(IMessageService):
                     reference_ids.append(UUID(url.removeprefix("/web-images/").split("?", 1)[0]))
                 except ValueError:
                     continue
-        if reference_ids:
-            await service.mark_selected(
-                list(dict.fromkeys(reference_ids)),
-                user_id=user_id,
-                conversation_id=conversation_id,
-            )
+        return list(dict.fromkeys(reference_ids))
 
     async def _externalize_group_cells(
         self,
@@ -5397,21 +5522,14 @@ class MessageService(IMessageService):
         ``workflow_request`` is None on the resume path, which has no original
         request object — planning-context enrichment is skipped there.
         """
-        _require_publishable_response(bot_response)
-        bot_response_content = fix_markdown_code_blocks(
-            extract_response_content(bot_response, fallback_content)
+        bot_response_content, bot_metadata = await self._prepare_answer(
+            bot_response,
+            conversation_id=conversation_id,
+            user_id=user_id,
+            sanitized_persona=sanitized_persona,
+            reply_to_user_message_id=reply_to_user_message_id,
+            fallback_content=fallback_content,
         )
-        bot_response_content = finalize_article_content(bot_response, bot_response_content)
-        bot_metadata = build_bot_metadata(bot_response, sanitized_persona)
-        self._externalize_generated_images(bot_metadata, conversation_id, user_id)
-        bot_response_content, bot_metadata = await self._externalize_remote_rich_images(
-            bot_response_content,
-            bot_metadata,
-            conversation_id,
-            user_id,
-        )
-        if reply_to_user_message_id:
-            bot_metadata["reply_to_user_message_id"] = str(reply_to_user_message_id)
 
         if self._sync_response_plan_state(
             conversation_id=conversation_id,
@@ -5423,13 +5541,6 @@ class MessageService(IMessageService):
         ):
             bot_metadata["todos_synced"] = True
 
-        if bot_response and bot_response.metadata.get("planning_budget_reached"):
-            bot_metadata["execution_paused"] = True
-            bot_metadata["execution_pause_reason"] = PauseReason.MAX_TASKS_REACHED.value
-            bot_metadata["execution_pause_message"] = (
-                "Completed a planning iteration. Send a message to continue."
-            )
-
         if (
             workflow_request is not None
             and workflow_request.planning.planning_mode_enabled
@@ -5439,11 +5550,7 @@ class MessageService(IMessageService):
             try:
                 next_task = self.task_plan_service.get_active_or_next_task(conversation_id, user_id)
                 if next_task:
-                    bot_metadata["next_task"] = {
-                        "id": str(next_task.id),
-                        "description": next_task.description,
-                        "order": next_task.task_order,
-                    }
+                    bot_metadata["next_task"] = self._next_task_metadata(next_task)
             except Exception:
                 logging.warning("Could not attach the next planned task", exc_info=True)
 
@@ -5469,6 +5576,47 @@ class MessageService(IMessageService):
             )
 
         return bot_message
+
+    async def _prepare_answer(
+        self,
+        bot_response: WorkflowResponse | None,
+        *,
+        conversation_id: UUID,
+        user_id: UUID | None,
+        sanitized_persona: str | None,
+        reply_to_user_message_id: UUID | None = None,
+        fallback_content: str = NO_RESPONSE_GENERATED,
+        store_image: Callable[..., dict] | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """The text and metadata a finished turn is saved with. Saves no message.
+
+        Raises for a response that may not be published at all.
+        """
+        _require_publishable_response(bot_response)
+        content = fix_markdown_code_blocks(extract_response_content(bot_response, fallback_content))
+        content = finalize_article_content(bot_response, content)
+        metadata = build_bot_metadata(bot_response, sanitized_persona)
+        self._externalize_generated_images(metadata, conversation_id, user_id, store_image)
+        content, metadata = await self._externalize_remote_rich_images(
+            content, metadata, conversation_id, user_id
+        )
+        if reply_to_user_message_id:
+            metadata["reply_to_user_message_id"] = str(reply_to_user_message_id)
+        if bot_response and bot_response.metadata.get("planning_budget_reached"):
+            metadata["execution_paused"] = True
+            metadata["execution_pause_reason"] = PauseReason.MAX_TASKS_REACHED.value
+            metadata["execution_pause_message"] = (
+                "Completed a planning iteration. Send a message to continue."
+            )
+        return content, metadata
+
+    @staticmethod
+    def _next_task_metadata(task: Any) -> dict[str, Any]:
+        return {
+            "id": str(task.id),
+            "description": task.description,
+            "order": task.task_order,
+        }
 
     def _sync_todos_to_database(
         self,
