@@ -5,10 +5,16 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
+
+from sqlalchemy.orm import Session
+
+from app.models.chat_image import ChatImage
+from app.repositories.chat_image import ChatImageRepository
 
 CHAT_IMAGE_URL_PREFIX = "/chat-images/"
 
@@ -27,8 +33,7 @@ class StagedImage:
     name: str
     sha256: str
     record: dict[str, Any]
-    #: Whether this upload wrote the file, or found the content already there.
-    wrote_file: bool
+    path: Path
     content: bytes = field(repr=False)
 
 
@@ -73,12 +78,12 @@ class ChatImageStorageService:
         if existing is not None:
             return existing
 
-        rel_path, _ = self._write_content_addressed(sha, content_type, raw)
+        rel_path = self._write_content_addressed(sha, content_type, raw)
         record = self.repository.create(
             self._row(conversation_id, user_id, sha, content_type, rel_path, len(raw))
         )
         # Again, now that the row is visible: :meth:`discard` may have removed
-        # the file between the first look and this row being committed.
+        # the file before this row was inserted.
         self._write_content_addressed(sha, content_type, raw)
         # ``record`` may be a concurrent winner's row, so describe that row.
         return self.reference(record, name=name, sha=sha)
@@ -86,7 +91,7 @@ class ChatImageStorageService:
     def stage(
         self, *, conversation_id: UUID, user_id: UUID, mime: str, data_b64: str, name: str
     ) -> StagedImage:
-        """Write an upload's bytes now, for a row the caller's transaction inserts.
+        """Write an upload's bytes now, for a row that :meth:`insert_staged` inserts.
 
         Raises ``ValueError`` for bytes that cannot be stored. The caller owes a
         :meth:`discard` if its transaction does not commit.
@@ -94,30 +99,40 @@ class ChatImageStorageService:
         raw = self._decode_within_cap(data_b64)
         sha = hashlib.sha256(raw).hexdigest()
         content_type = mime if mime.startswith("image/") else "image/png"
-        rel_path, wrote = self._write_content_addressed(sha, content_type, raw)
+        rel_path = self._write_content_addressed(sha, content_type, raw)
         return StagedImage(
             name=name,
             sha256=sha,
             record=self._row(conversation_id, user_id, sha, content_type, rel_path, len(raw)),
-            wrote_file=wrote,
+            path=self.storage_root / rel_path,
             content=raw,
         )
 
-    def discard(self, staged: StagedImage) -> None:
-        """Remove a staged file nothing refers to.
+    @staticmethod
+    def insert_staged(session: Session, images: Sequence[StagedImage]) -> list[ChatImage]:
+        """Insert the rows of staged uploads in the caller's transaction, in order.
 
-        Files are shared by content, so another upload of the same bytes may be
-        in flight. Removing first and looking again closes that race from this
-        side: a row committed meanwhile gets its file back.
+        Files are shared by content: since an upload was staged, :meth:`discard` may
+        have removed its file on behalf of another one. It is put back here, and the
+        content stays held until the transaction ends, so a committed row always
+        has its file.
         """
-        if not staged.wrote_file or self.repository.content_is_referenced(staged.sha256):
-            return
-        path = self.storage_root / staged.record["storage_path"]
-        path.unlink(missing_ok=True)
-        if self.repository.content_is_referenced(staged.sha256):
-            self._write_content_addressed(
-                staged.sha256, staged.record["content_type"], staged.content
-            )
+        ChatImageRepository.hold_contents(session, [image.sha256 for image in images])
+        rows = []
+        for image in images:
+            rows.append(ChatImageRepository.insert_in_session(session, image.record))
+            _write_missing(image.path, image.content)
+        return rows
+
+    def discard(self, staged: StagedImage) -> None:
+        """Remove a staged file unless a committed row refers to it.
+
+        Another upload of the same bytes may still be on its way. It needs no
+        regard here: :meth:`insert_staged` puts the file back.
+        """
+        self.repository.remove_unreferenced(
+            staged.sha256, lambda: staged.path.unlink(missing_ok=True)
+        )
 
     @staticmethod
     def _row(
@@ -186,15 +201,15 @@ class ChatImageStorageService:
         except (binascii.Error, ValueError) as err:
             raise ValueError("invalid base64 image data") from err
 
-    def _write_content_addressed(
-        self, sha: str, content_type: str, raw: bytes
-    ) -> tuple[str, bool]:
-        """The file's relative path, and whether this call wrote it."""
+    def _write_content_addressed(self, sha: str, content_type: str, raw: bytes) -> str:
+        """Write the file unless it is there. Returns its relative path."""
         ext = _EXT_BY_MIME.get(content_type, "bin")
         rel = Path(sha[:2]) / f"{sha}.{ext}"
-        dest = self.storage_root / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        wrote = not dest.exists()
-        if wrote:
-            dest.write_bytes(raw)
-        return str(rel).replace("\\", "/"), wrote
+        _write_missing(self.storage_root / rel, raw)
+        return str(rel).replace("\\", "/")
+
+
+def _write_missing(path: Path, content: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        path.write_bytes(content)

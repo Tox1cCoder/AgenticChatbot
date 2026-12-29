@@ -1,14 +1,19 @@
 """Repository for stored chat image records."""
 
+from collections.abc import Callable, Iterable
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.models.chat_image import ChatImage
+
+#: First half of the advisory-lock keys that guard image files, spelling "imag". The
+#: application's other advisory locks use the one-number form, a separate key space.
+_CONTENT_LOCK = 0x696D6167
 
 _DIALECT_INSERTS = {"postgresql": postgresql_insert, "sqlite": sqlite_insert}
 
@@ -34,7 +39,11 @@ class ChatImageRepository:
 
     @classmethod
     def insert_in_session(cls, db: Session, data: dict[str, Any]) -> ChatImage:
-        """:meth:`create` in the caller's transaction, which the caller commits."""
+        """:meth:`create` in the caller's transaction, which the caller commits.
+
+        Until then no cleanup can take the content's file away.
+        """
+        cls.hold_contents(db, [data["sha256"]])
         dialect = db.get_bind().dialect.name
         insert = _DIALECT_INSERTS.get(dialect)
         if insert is None:
@@ -71,13 +80,32 @@ class ChatImageRepository:
         )
         return db.execute(statement).scalars().first()
 
-    def content_is_referenced(self, sha256: str) -> bool:
-        """Whether any live row, of any user, still points at these bytes."""
+    @staticmethod
+    def hold_contents(db: Session, sha256s: Iterable[str]) -> None:
+        """Keep everyone else from adding or removing these files until ``db`` ends.
+
+        Rows of different users share one file, so no row lock can guard it. Taken
+        in one order, so that two sends of the same pictures cannot deadlock.
+        SQLite has one writer at a time and needs no lock.
+        """
+        if db.get_bind().dialect.name != "postgresql":
+            return
+        for sha256 in sorted(set(sha256s)):
+            key = int.from_bytes(bytes.fromhex(sha256[:8]), signed=True)
+            db.execute(select(func.pg_advisory_xact_lock(_CONTENT_LOCK, key)))
+
+    def remove_unreferenced(self, sha256: str, remove: Callable[[], None]) -> None:
+        """Call ``remove`` unless a live row, of any user, points at these bytes.
+
+        A row on its way in is waited for, and none can come in meanwhile.
+        """
         with self.session_factory() as db:
+            self.hold_contents(db, [sha256])
             statement = select(ChatImage.id).where(
                 ChatImage.sha256 == sha256, ChatImage.deleted_at.is_(None)
             )
-            return db.execute(statement.limit(1)).first() is not None
+            if db.execute(statement.limit(1)).first() is None:
+                remove()
 
     def get_by_user_and_sha(self, user_id: UUID, sha256: str) -> ChatImage | None:
         """Earliest non-deleted row owned by ``user_id`` for this content hash.

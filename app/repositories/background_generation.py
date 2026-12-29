@@ -6,7 +6,7 @@ uploads they refer to. Either all of it is there and a scan will find it due, or
 none of it is and the client's retry starts clean.
 
 Locks are taken in one order throughout background work: conversation,
-generation, work, then receipt or command.
+generation, work, receipt or command, then the contents of images.
 """
 
 from __future__ import annotations
@@ -147,9 +147,13 @@ class BackgroundGenerationRepository(
             return existing
         if self._has_active_turn(session, submission.conversation_id):
             raise ActiveTurnExists
+        staged = [item for item in submission.attachments if isinstance(item, StagedImage)]
+        saved = iter(ChatImageStorageService.insert_staged(session, staged))
         attachments = [
-            self._attachment_reference(session, submission.user_id, attachment)
-            for attachment in submission.attachments
+            ChatImageStorageService.reference(next(saved), name=item.name, sha=item.sha256)
+            if isinstance(item, StagedImage)
+            else self._attachment_reference(session, submission.user_id, item)
+            for item in submission.attachments
         ]
         data = dict(submission.message)
         if attachments:
@@ -231,14 +235,10 @@ class BackgroundGenerationRepository(
 
     @staticmethod
     def _attachment_reference(
-        session: Session, user_id: uuid.UUID, attachment: dict[str, Any] | StagedImage
+        session: Session, user_id: uuid.UUID, attachment: dict[str, Any]
     ) -> dict[str, Any]:
-        """What is stored for one attachment: a reference this user may read."""
-        if isinstance(attachment, StagedImage):
-            row = ChatImageRepository.insert_in_session(session, attachment.record)
-            return ChatImageStorageService.reference(
-                row, name=attachment.name, sha=attachment.sha256
-            )
+        """What is stored for one attachment that is no upload: a reference this
+        user may read."""
         image_id = attachment.get("image_id")
         if not image_id:
             return dict(attachment)

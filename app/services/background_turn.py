@@ -36,7 +36,6 @@ from app.repositories.background_settlement import (
     DeviceReconnect,
     TurnReply,
 )
-from app.repositories.chat_image import ChatImageRepository
 from app.repositories.web_image_reference import WebImageReferenceRepository
 from app.schemas.generation import BackgroundJob
 from app.schemas.message import MessageCreate
@@ -438,8 +437,8 @@ class BackgroundTurnExecutor:
     ) -> None:
         """Insert the rows, and point the answer at whichever row owns the bytes."""
         stored = {}
-        for image in staged:
-            row = ChatImageRepository.insert_in_session(session, image.record)
+        rows = ChatImageStorageService.insert_staged(session, staged)
+        for image, row in zip(staged, rows, strict=True):
             stored[str(image.record["id"])] = ChatImageStorageService.reference(
                 row, name=image.name, sha=image.sha256
             )

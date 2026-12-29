@@ -8,6 +8,7 @@ shares no memory with the first.
 from __future__ import annotations
 
 import asyncio
+import base64
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -423,6 +424,30 @@ async def test_a_worker_that_was_replaced_publishes_nothing(chat):
     assert script.answered == 1
 
 
+async def test_an_answer_that_comes_after_the_deadline_is_not_published(chat):
+    generation_id = await _accepted(chat)
+    script = Script(metadata={"images": [{"data": PNG_BASE64, "mime": "image/png"}]})
+
+    async with worker(chat, script) as process:
+        prepare = process.messages._prepare_answer
+
+        async def at_the_last_second(*args, **kwargs):
+            prepared = await prepare(*args, **kwargs)
+            chat.set(GenerationWork, generation_id, deadline_at=chat.database_now())
+            return prepared
+
+        process.messages._prepare_answer = at_the_last_second
+        assert await process.run(generation_id) == "failed"
+
+    assert script.answered == 1
+    assert chat.generation(generation_id).terminal_reason == "deadline_exceeded"
+    assert chat.work(generation_id).lease_token is None
+    assert _replies(chat) == []
+    # The picture it came with is gone too.
+    assert chat.rows(ChatImage, ChatImage.user_id == chat.owner_id) == []
+    assert [path for path in chat.storage_root.rglob("*") if path.is_file()] == []
+
+
 async def test_a_worker_cancelled_while_saving_still_saves_all_of_it(chat):
     generation_id = await _accepted(chat)
     script = Script(metadata={"images": [{"data": PNG_BASE64, "mime": "image/png"}]})
@@ -830,6 +855,32 @@ async def test_images_and_plan_commit_with_the_answer(chat):
     (conversation,) = chat.rows(Conversation, Conversation.id == chat.conversation_id)
     assert conversation.planning_mode_enabled is True
     assert conversation.plan_lifecycle == PlanLifecycle.executing
+
+
+async def test_a_picture_survives_an_identical_upload_that_is_thrown_away(chat):
+    generation_id = await _accepted(chat)
+    script = Script(metadata={"images": [{"data": PNG_BASE64, "mime": "image/png"}]})
+    upload = chat.images.stage(
+        conversation_id=chat.stranger_conversation_id,
+        user_id=chat.stranger_id,
+        mime="image/png",
+        data_b64=PNG_BASE64,
+        name="same",
+    )
+
+    async with worker(chat, script) as process:
+        prepare = process.messages._prepare_answer
+
+        async def then_the_upload_is_refused(*args, **kwargs):
+            prepared = await prepare(*args, **kwargs)
+            await asyncio.to_thread(chat.images.discard, upload)
+            return prepared
+
+        process.messages._prepare_answer = then_the_upload_is_refused
+        assert await process.run(generation_id) == "finished"
+
+    (image,) = chat.rows(ChatImage, ChatImage.user_id == chat.owner_id)
+    assert chat.images.read_bytes(image) == base64.b64decode(PNG_BASE64)
 
 
 async def test_an_image_the_owner_already_has_is_not_stored_twice(chat):

@@ -8,20 +8,26 @@ cannot disagree with the code about any of them.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import hashlib
 import threading
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from sqlalchemy import text
 
 from app.core.exceptions import CustomHTTPException
 from app.models.chat_image import ChatImage
 from app.models.conversation import Conversation
 from app.models.generation import Generation, GenerationStatus, GenerationWork
+from app.repositories.background_generation import ActiveTurnExists
+from app.repositories.chat_image import ChatImageRepository
 from app.repositories.conversation import ConversationRepository
 from app.schemas.generation import CreateGeneration
 from app.schemas.message import MessageCreate
+from app.services.chat_image_service import ChatImageStorageService
 from app.services.generation_control_service import GenerationControlService
 from app.services.message_service import MessageService
 from tests.durable_chat_support import PNG_BASE64, DurableChat, durable_chat, open_engines
@@ -324,6 +330,127 @@ async def test_cleaning_up_never_removes_bytes_another_message_uses(chat):
     (image,) = chat.rows(ChatImage, ChatImage.user_id == chat.owner_id)
     assert str(image.id) == kept["image_id"]
     assert chat.images.read_bytes(image)
+
+
+def _upload(chat: DurableChat, data: str = PNG_BASE64) -> dict:
+    return {
+        "conversationId": chat.stranger_conversation_id,
+        "attachments": [{"name": "p.png", "mime": "image/png", "data": data}],
+    }
+
+
+async def test_a_discarded_upload_leaves_the_file_to_an_identical_one(chat):
+    """The second finds the file of the first on disk. The first is refused and
+    cleans up before the second is accepted."""
+    first_staged, second_staged, first_gone = (asyncio.Event() for _ in range(3))
+
+    async def refused(_submission):
+        first_staged.set()
+        await second_staged.wait()
+        raise ActiveTurnExists
+
+    async def accepted(submission):
+        second_staged.set()
+        await first_gone.wait()
+        return await chat.repository.aaccept(submission)
+
+    def service(accept):
+        found = SimpleNamespace(afind_submission=chat.repository.afind_submission, aaccept=accept)
+        return chat.service(repository=found)
+
+    async def first():
+        attachments = _upload(chat)["attachments"]
+        request = chat.submission(attachments=attachments)
+        await _refusal(service(refused).submit(user_id=chat.owner_id, request=request))
+        first_gone.set()
+
+    async def second():
+        await first_staged.wait()
+        request = chat.submission(**_upload(chat))
+        await service(accepted).submit(user_id=chat.stranger_id, request=request)
+
+    async with asyncio.timeout(20), asyncio.TaskGroup() as group:
+        group.create_task(first())
+        group.create_task(second())
+
+    (image,) = chat.rows(ChatImage, ChatImage.user_id == chat.stranger_id)
+    assert chat.images.read_bytes(image) == base64.b64decode(PNG_BASE64)
+    assert len(_files(chat)) == 1
+
+
+def _stage(chat: DurableChat, user_id):
+    return chat.images.stage(
+        conversation_id=chat.conversation_id,
+        user_id=user_id,
+        mime="image/png",
+        data_b64=PNG_BASE64,
+        name="p.png",
+    )
+
+
+async def _waits_for_a_lock(chat: DurableChat, task: asyncio.Task) -> bool:
+    """Whether ``task`` is held up by the database, or was not and has ended."""
+    waiting = text("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")
+    async with asyncio.timeout(10):
+        while not task.done():
+            with chat.engines.sync() as session:
+                if session.execute(waiting).scalar_one():
+                    return True
+            await asyncio.sleep(0.02)
+    return False
+
+
+async def test_cleaning_up_waits_for_an_upload_that_is_being_saved(chat):
+    discarded, saved = _stage(chat, chat.owner_id), _stage(chat, chat.stranger_id)
+
+    with chat.engines.sync() as session:
+        ChatImageRepository.insert_in_session(session, saved.record)
+        cleanup = asyncio.create_task(asyncio.to_thread(chat.images.discard, discarded))
+        waited = await _waits_for_a_lock(chat, cleanup)
+        session.commit()
+    await cleanup
+
+    assert waited
+    (image,) = chat.rows(ChatImage, ChatImage.user_id == chat.stranger_id)
+    assert chat.images.read_bytes(image)
+
+
+async def test_two_identical_uploads_that_are_both_refused_leave_nothing(chat):
+    first, second = _stage(chat, chat.owner_id), _stage(chat, chat.stranger_id)
+    chat.images.discard(first)
+    with chat.engines.sync() as session:
+        ChatImageStorageService.insert_staged(session, [second])
+        assert len(_files(chat)) == 1
+        session.rollback()
+
+    chat.images.discard(second)
+
+    assert _files(chat) == []
+
+
+async def test_uploads_are_taken_in_one_order_whatever_order_they_came_in(chat):
+    """Two sends with the same two pictures must not end up waiting for each other."""
+    pictures = sorted((b"one", b"two"), key=lambda raw: hashlib.sha256(raw).hexdigest())
+    low, high = (hashlib.sha256(raw).hexdigest() for raw in pictures)
+    attachments = [
+        {"name": "p.png", "mime": "image/png", "data": base64.b64encode(raw).decode()}
+        for raw in reversed(pictures)
+    ]
+    request = chat.submission(attachments=attachments)
+
+    with chat.engines.sync() as session:
+        ChatImageRepository.hold_contents(session, [low])
+        send = asyncio.create_task(chat.service().submit(user_id=chat.owner_id, request=request))
+        assert await _waits_for_a_lock(chat, send)
+        with chat.engines.sync() as other:
+            other.execute(text("SET LOCAL lock_timeout = '2s'"))
+            ChatImageRepository.hold_contents(other, [high])
+        session.commit()
+    await send
+
+    (message,) = chat.message_rows()
+    stored = [item["content_hash"] for item in message.message_metadata["attachments"]]
+    assert stored == [high, low]
 
 
 async def test_another_users_upload_cannot_be_attached(chat):
