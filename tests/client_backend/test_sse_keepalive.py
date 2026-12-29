@@ -418,7 +418,9 @@ async def test_a_client_that_leaves_a_silent_stream_closes_the_connection(quick,
         response = messages_api._build_sse_response(
             client.stream_ai_sdk_chat("c-1", {}), ai_sdk=True
         )
-        assert '"start"' in await anext(response.body_iterator)
+        # Heartbeats may come first, while the connection is still being opened.
+        while '"start"' not in await asyncio.wait_for(anext(response.body_iterator), 5):
+            pass
 
         await response.body_iterator.aclose()
 
