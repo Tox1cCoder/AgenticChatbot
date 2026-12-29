@@ -45,7 +45,9 @@ These limits are constants in the code:
 | Wait for a device before pausing | 15 seconds |
 
 An operation is one start, resume or continue. Time spent waiting for a person
-does not count.
+does not count. When the time is up, the database refuses new model calls, new
+writes, checkpoints and the answer, even if the worker has not noticed yet. The
+result of a write that was already sent is still recorded.
 
 ## Worker pools
 
@@ -178,6 +180,11 @@ job treats an MCP result marked `isError` or a skill command that failed as a wr
 that may have happened. Nothing repeats it, neither the scan nor Continue. Check the
 system the tool changes, for example the outbox. Then tell the user, who can ask
 again if it did not happen.
+
+A picture counts as a write, because it is charged. After a timeout or any 5xx from
+the provider, a 503 for overload included, the job asks neither that provider again
+nor the fallback. Look for `internal::image_generation` in the receipts, and compare
+its time with the provider's usage page. Interactive chat still retries a 503.
 
 ## Turn it off
 

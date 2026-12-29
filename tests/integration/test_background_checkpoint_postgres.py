@@ -186,12 +186,16 @@ def _stopped(chat, lease):
     chat.set(Generation, lease.generation_id, status=GenerationStatus.STOP_REQUESTED)
 
 
+def _out_of_time(chat, lease):
+    chat.set(GenerationWork, lease.generation_id, deadline_at=chat.database_now())
+
+
 def _next_epoch(chat, lease):
     chat.set(Generation, lease.generation_id, execution_epoch=lease.epoch + 1)
 
 
 @pytest.mark.parametrize("write", ["checkpoint", "pending_writes"])
-@pytest.mark.parametrize("lose", [_taken_over, _expired, _stopped, _next_epoch])
+@pytest.mark.parametrize("lose", [_taken_over, _expired, _stopped, _out_of_time, _next_epoch])
 async def test_a_worker_that_lost_the_job_saves_nothing(chat, pool, lose, write):
     lease, thread_id = await _claimed(chat)
     saver = LeaseGuardedSaver(pool, serde=_build_checkpoint_serializer())

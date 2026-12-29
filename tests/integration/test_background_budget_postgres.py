@@ -185,6 +185,15 @@ async def test_a_worker_without_the_lease_cannot_spend(chat):
     assert _usage(chat, generation_id).model_calls == 0
 
 
+async def test_a_worker_out_of_time_cannot_spend(chat):
+    generation_id = await _accepted(chat)
+    lease = await chat.repository.aclaim(generation_id)
+    chat.set(GenerationWork, generation_id, deadline_at=chat.database_now())
+    with pytest.raises(LeaseLost):
+        await chat.repository.acharge(lease, 1, 0, 1)
+    assert _usage(chat, generation_id).model_calls == 0
+
+
 async def test_parallel_charges_stop_at_the_limit(chat, allow):
     allow(model_calls=5, tool_calls=3)
     generation_id = await _accepted(chat)

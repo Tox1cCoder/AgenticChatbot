@@ -2,9 +2,9 @@
 
 A lease is a random token and an expiry, both written by PostgreSQL. Holding the
 token is the only right to continue a job: every write that matters -- a
-checkpoint, a tool reservation, the published answer -- re-reads it inside its
-own transaction, so a worker that lost its lease without noticing changes
-nothing.
+checkpoint, a tool reservation, a charge, the published answer -- re-reads it
+inside its own transaction, so a worker that lost its lease or ran out of time
+without noticing changes nothing.
 
 Celery may deliver an id twice, late, or never. Delivery only suggests looking;
 :meth:`BackgroundLeases.aclaim` decides.
@@ -116,10 +116,16 @@ def require_lease(session: Session, lease: BackgroundLease) -> LockedJob:
     """Lock the job and prove ``lease`` may still act for it, or raise.
 
     For use inside the transaction that does the acting: the locks are what keep
-    a takeover or a Stop out until that transaction ends.
+    a takeover or a Stop out until that transaction ends. Ending the job needs
+    less than this: :meth:`BackgroundLeases.aconclude` works past the deadline.
     """
     held = lock_job(session, lease.generation_id)
-    if held is None or not held.owned_by(lease) or held.generation.status not in WORKING_STATUSES:
+    if (
+        held is None
+        or not held.owned_by(lease)
+        or held.generation.status not in WORKING_STATUSES
+        or held.past_deadline
+    ):
         raise LeaseLost(str(lease.generation_id))
     return held
 
@@ -197,8 +203,6 @@ class BackgroundLeases:
                 held = require_lease(session, lease)
             except LeaseLost:
                 return False
-            if held.past_deadline:
-                return False
             _extend(held)
             session.commit()
             return True
@@ -230,7 +234,8 @@ class BackgroundLeases:
         """Save what a run of the graph produced, and end or park the job with it.
 
         Raises :class:`LeaseLost` with nothing written when the job is no longer
-        this worker's. That includes a Stop: the answer it beat is not published.
+        this worker's. That includes a Stop and the deadline: an answer they beat
+        is not published.
         """
 
         def work(session: Session) -> GenerationStatus:

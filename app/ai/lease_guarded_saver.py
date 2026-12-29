@@ -39,7 +39,7 @@ WHERE id = %s AND checkpoint_thread_id = %s AND submission_key IS NOT NULL
 FOR SHARE
 """
 _LOCK_WORK = """
-SELECT lease_expires_at FROM generation_work
+SELECT lease_expires_at, deadline_at FROM generation_work
 WHERE generation_id = %s AND lease_token = %s
 FOR SHARE
 """
@@ -108,8 +108,9 @@ async def _lease_is_live(connection: AsyncConnection[Any], lease: BackgroundLeas
     row = await cursor.fetchone()
     if row is None or row[0] is None:
         return False
+    expires_at, deadline_at = row
     # Asked for once the lock is held: a clock read while waiting for it would
     # call an expired lease live.
     cursor = await connection.execute("SELECT clock_timestamp()")
-    (now,) = await cursor.fetchone() or (row[0],)
-    return row[0] > now
+    (now,) = await cursor.fetchone() or (expires_at,)
+    return expires_at > now and (deadline_at is None or deadline_at > now)

@@ -198,6 +198,33 @@ async def test_a_renewal_past_the_deadline_is_refused(chat):
     assert chat.generation(generation_id).terminal_reason == "deadline_exceeded"
 
 
+async def test_a_write_sent_in_time_is_recorded_after_the_deadline(chat):
+    """The limit keeps a new write out. It must not lose what a finished one answered."""
+    generation_id = await _accepted(chat)
+    lease = await chat.repository.aclaim(generation_id)
+
+    async def slowly():
+        chat.set(GenerationWork, generation_id, deadline_at=chat.database_now())
+        return NormalizedToolResult(content="done")
+
+    await _receipts(chat).execute_mutation(_scope(chat, generation_id, lease), slowly)
+
+    (row,) = chat.rows(ToolExecutionReceipt, ToolExecutionReceipt.user_id == chat.owner_id)
+    assert row.status is ReceiptStatus.COMPLETED
+    assert await chat.repository.aconclude(lease) is GenerationStatus.FAILED
+    assert chat.generation(generation_id).terminal_reason == "deadline_exceeded"
+
+
+async def test_a_stop_still_wins_once_the_time_is_up(chat):
+    generation_id = await _accepted(chat)
+    lease = await chat.repository.aclaim(generation_id)
+    chat.set(GenerationWork, generation_id, deadline_at=chat.database_now())
+    chat.set(Generation, generation_id, status=GenerationStatus.STOP_REQUESTED)
+
+    assert await chat.repository.arenew(lease) is False
+    assert await chat.repository.aconclude(lease) is GenerationStatus.STOPPED
+
+
 # --- takeover -------------------------------------------------------------------------
 
 
@@ -430,7 +457,7 @@ async def test_a_reservation_records_which_claim_made_it(chat):
     assert sent == ["sent"]
 
 
-@pytest.mark.parametrize("change", ["expired", "stop_requested", "epoch"])
+@pytest.mark.parametrize("change", ["expired", "stop_requested", "deadline", "epoch"])
 async def test_no_write_is_admitted_without_a_live_right_to_run(chat, change):
     generation_id = await _accepted(chat)
     lease = await chat.repository.aclaim(generation_id)
@@ -438,6 +465,8 @@ async def test_no_write_is_admitted_without_a_live_right_to_run(chat, change):
         _expire(chat, generation_id)
     elif change == "stop_requested":
         chat.set(Generation, generation_id, status=GenerationStatus.STOP_REQUESTED)
+    elif change == "deadline":
+        chat.set(GenerationWork, generation_id, deadline_at=chat.database_now())
     else:
         chat.set(Generation, generation_id, execution_epoch=1)
     sent: list = []
