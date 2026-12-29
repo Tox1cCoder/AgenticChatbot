@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
+import openai
 import pytest
 from langchain_core.messages import AIMessage
 from langchain_mcp_adapters.tools import load_mcp_tools
@@ -456,11 +457,28 @@ async def test_an_image_is_generated_and_charged_once(chat):
     assert receipt.status is ReceiptStatus.COMPLETED
 
 
-async def test_a_picture_that_may_have_been_charged_is_not_asked_for_again(chat):
+def _provider_error(status: int) -> openai.APIStatusError:
+    request = httpx.Request("POST", "https://provider.example.test/v1/images")
+    # The provider asks for a retry, as an overloaded one does.
+    headers = {"x-should-retry": "true", "retry-after-ms": "1"}
+    response = httpx.Response(status, request=request, headers=headers)
+    return openai.APIStatusError("no", response=response, body=None)
+
+
+_UNDECIDED = [
+    pytest.param(httpx.ReadTimeout("no answer"), id="timeout"),
+    pytest.param(_provider_error(503), id="503"),
+]
+
+
+@pytest.mark.parametrize("failure", _UNDECIDED)
+async def test_a_picture_that_may_have_been_charged_is_not_asked_for_again(chat, failure):
+    """Neither from the same provider, nor from the one the account falls back to."""
     script = Specialist(
-        steps=[httpx.ReadTimeout("no answer")],
+        steps=[failure],
         agent_type=AgentType.IMAGE_GENERATOR,
         images=chat.images,
+        fallback=True,
     )
     generation_id = await _accepted(chat)
 
@@ -469,6 +487,41 @@ async def test_a_picture_that_may_have_been_charged_is_not_asked_for_again(chat)
     assert script.asked == 1
     assert _pause_reason(chat, generation_id) == "mutation_outcome_unknown"
     assert [receipt.status for receipt in _receipts(chat)] == [ReceiptStatus.OUTCOME_UNKNOWN]
+    (item,) = _reply(chat).message_metadata["needs_review"]
+    assert item["tool"] == "image_generation"
+
+
+async def test_a_retry_that_may_have_been_charged_is_the_last_one(chat):
+    """The first attempt was refused for its rate. Nobody knows about the second."""
+    script = Specialist(
+        refusals=[_provider_error(429), _provider_error(503)],
+        steps=[AIMessage(content="A picture.")],
+        agent_type=AgentType.IMAGE_GENERATOR,
+        images=chat.images,
+        fallback=True,
+    )
+    generation_id = await _accepted(chat)
+
+    await _run(chat, generation_id, script)
+
+    assert script.asked == 2
+    assert [receipt.status for receipt in _receipts(chat)] == [ReceiptStatus.OUTCOME_UNKNOWN]
+
+
+async def test_a_picture_the_provider_refused_may_come_from_the_other_one(chat):
+    script = Specialist(
+        refusals=[_provider_error(403)],
+        steps=[AIMessage(content="A picture.")],
+        agent_type=AgentType.IMAGE_GENERATOR,
+        images=chat.images,
+        fallback=True,
+    )
+    generation_id = await _accepted(chat)
+
+    assert await _run(chat, generation_id, script) == "finished"
+
+    assert script.asked == 2
+    assert [receipt.status for receipt in _receipts(chat)] == [ReceiptStatus.COMPLETED]
 
 
 # --- approvals ----------------------------------------------------------------------------

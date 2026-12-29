@@ -217,14 +217,16 @@ def is_retryable(exc: BaseException) -> bool:
 def provider_refused(exc: BaseException) -> bool:
     """Whether the provider declined the request, or never received it.
 
-    A timeout, a lost connection and a gateway's error all leave that open: the
-    request may have been carried out with nobody left to hear about it.
+    A timeout, a lost connection and any 5xx leave that open: the request may have
+    been carried out with nobody left to hear about it. That includes a 503, even
+    one that asks for a retry: neither OpenAI nor Google documents that an
+    overloaded request was not processed or not charged.
     """
     status, _ = _http_metadata(exc)
     if status is None:
         never_sent = (ContextBudgetExceededError, httpx.ConnectError, httpx.ConnectTimeout)
         return any(isinstance(linked, never_sent) for linked in _exception_chain(exc))
-    return status == 503 or (400 <= status < 500 and status != 408)
+    return 400 <= status < 500 and status != 408
 
 
 def _backoff_seconds(retry_index: int) -> float:

@@ -61,11 +61,15 @@ class Specialist:
 
     #: An exception is a provider that failed at that step.
     steps: list[AIMessage | Exception]
+    #: Errors of the first attempts, before the steps are followed.
+    refusals: list[Exception] = field(default_factory=list)
     tools: Callable[[SpecialistRequest], list[Any]] = lambda _request: []
     policy: dict[str, Any] = field(default_factory=lambda: dict(NO_APPROVAL))
     agent_type: AgentType = AgentType.CHAT
     agent: Any = None
     images: Any = None
+    #: Whether the account has a second provider to fall back to.
+    fallback: bool = False
     #: Run it as a Planning worker instead of as the turn's own specialist.
     as_worker: bool = False
     #: The model and tool calls its parent gave that worker, and what it reported.
@@ -104,7 +108,7 @@ class _StepModel(BaseChatModel):
         step = sum(isinstance(message, AIMessage) for message in messages)
         script.asked += 1
         script.shown = [str(m.content) for m in messages if isinstance(m, ToolMessage)]
-        answer = script.steps[step]
+        answer = script.refusals.pop(0) if script.refusals else script.steps[step]
         if isinstance(answer, Exception):
             raise answer
         answer = answer.model_copy(deep=True)
@@ -177,6 +181,11 @@ def _factory(script: Specialist, receipts: Any) -> SpecialistFactory:
         capabilities={},
         fallback_config=None,
     )
+    if script.fallback:
+        config.fallback_config = SimpleNamespace(
+            **{**vars(config), "provider": "openai", "reasoning_effort": None},
+            context_window=None,
+        )
     return SpecialistFactory(
         definitions={"chat_agent": definition},
         runtime_model_resolver=SimpleNamespace(resolve_runtime_config=lambda *a, **k: config),

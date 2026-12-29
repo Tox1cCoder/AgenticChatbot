@@ -525,13 +525,21 @@ def test_reasoning_and_tool_fragments_do_not_commit_the_guard():
         (_openai_error(400), True),
         (_openai_error(429), True),
         (_gemini_client_error(429), True),
-        (_openai_error(503), True),
         (httpx.ConnectError("refused"), True),
         (_chained(RuntimeError("adapter"), httpx.ConnectTimeout("no route")), True),
         # From here on, the request may have been carried out.
         (_openai_error(408), False),
         (_openai_error(500), False),
         (_openai_error(502), False),
+        # Overloaded: neither provider says that nothing was generated or charged.
+        (_openai_error(503), False),
+        (
+            _chained(
+                RuntimeError("adapter"),
+                genai_errors.ServerError(503, {"error": {"code": 503, "status": "UNAVAILABLE"}}),
+            ),
+            False,
+        ),
         (_openai_error(504), False),
         (httpx.ReadTimeout("no answer"), False),
         (httpx.RemoteProtocolError("closed"), False),
