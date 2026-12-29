@@ -692,7 +692,7 @@ def test_a_stop_during_a_write_does_not_pretend_that_nothing_happened(stack, roo
 
 def test_a_stop_that_races_the_answer_leaves_one_outcome(stack):
     seen = set()
-    for head_start in (0.3, 0.05, 0.03, 0.02, 0.01, 0.0):
+    for head_start in (None, 0.05, 0.03, 0.02, 0.01, 0.0):
         room = Room(stack)
         room.model(["The answer."])
         gate = stack.world.gate("model", f"{room.case}:0")
@@ -700,8 +700,11 @@ def test_a_stop_that_races_the_answer_leaves_one_outcome(stack):
         gate.wait()
         current = room.person.job(job)
         with ThreadPoolExecutor(1) as other_tab:
-            other_tab.submit(room.person.command, "stop", current)
-            time.sleep(head_start)
+            stop = other_tab.submit(room.person.command, "stop", current)
+            if head_start is None:
+                assert stop.result().status_code == 200
+            else:
+                time.sleep(head_start)
             gate.open()
             ended = room.person.follow(job)
 
@@ -709,7 +712,7 @@ def test_a_stop_that_races_the_answer_leaves_one_outcome(stack):
         assert (ended["status"], said) in [("completed", ["The answer."]), ("stopped", [])]
         assert room.person.job(job) == ended
         seen.add(ended["status"])
-    # With such a head start Stop always wins. The others may go either way.
+    # Accepted before the answer exists, Stop always wins. The others may go either way.
     assert "stopped" in seen
 
 
