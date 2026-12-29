@@ -192,7 +192,7 @@ draft cleanup below -- `data-answer-preview` `clear` and/or one
 | Interrupt | [settle] → [`text-delta` with pause copy] → `text-end` → [`reasoning-end`] → `data-interrupt` → `finish-step` → `finish` → `[DONE]` |
 | Budget pause | [settle to the saved partial] → [`data-generation` `continuation_available`] → `text-end` → [`reasoning-end`] → `finish-step` → `finish` → `[DONE]` |
 | Error | [settle] → [`data-error-message`] → [`data-stream-error`] → `error` → `text-end` → [`reasoning-end`] → `finish-step` → `finish` `{finishReason: "error"}` → `[DONE]` |
-| Incomplete (server stream ended early, or a Stop) | [settle] → `data-stream-error` `{errorCode: "stream_incomplete"}` → `error` → `text-end` → [`reasoning-end`] → `finish-step` → `finish` `{finishReason: "error"}` → `[DONE]` |
+| Incomplete (server stream ended early or sent nothing for 60 seconds, or a Stop) | [settle] → `data-stream-error` `{errorCode: "stream_incomplete"}` → `error` → `text-end` → [`reasoning-end`] → `finish-step` → `finish` `{finishReason: "error"}` → `[DONE]` |
 
 A stream whose `finish` has `finishReason: "error"` did not complete: read the
 generation status and history rather than treating the text as an answer. A

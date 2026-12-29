@@ -25,14 +25,15 @@ from client_backend.services.server_api import (
     get_server_client,
 )
 from client_backend.services.upstream_auth import get_upstream_auth_service
+from shared.streaming import drain_one_at_a_time
 
 router = APIRouter(tags=["messages"])
 ai_sdk_router = APIRouter(tags=["messages"])
 logger = get_logger(__name__)
 
-# Keepalive interval for SSE proxy responses.  The server's AI SDK endpoint
-# does not emit heartbeats during tool execution, so the sidecar injects its
-# own to prevent the frontend from assuming the stream is dead.
+# Keepalive interval for SSE proxy responses. The server's own comments stop at
+# the sidecar, which only reads them as a sign of life, and come too rarely to
+# tell the frontend that its connection to the sidecar is alive.
 _SSE_KEEPALIVE_INTERVAL_SECONDS = 2.0
 
 
@@ -81,46 +82,6 @@ def _upstream_ai_sdk_error_events(exc: Exception) -> list[dict[str, Any]]:
 
 
 _KEEPALIVE = object()
-
-
-async def _drain_one_at_a_time(
-    queue: asyncio.Queue[Any],
-    producer: asyncio.Task[None],
-    interval: float,
-) -> AsyncGenerator[Any, None]:
-    """Yield queued items in order, or ``_KEEPALIVE`` after ``interval`` of silence.
-
-    Ends once the producer has finished and everything it queued is delivered.
-    Completion is read from the task, never from a sentinel the producer would
-    have to enqueue -- into a full queue, from ``finally``, while cancelled.
-    """
-    getter: asyncio.Future[Any] | None = None
-    try:
-        while True:
-            if getter is None:
-                if not queue.empty():
-                    yield queue.get_nowait()
-                    continue
-                if producer.done():
-                    return
-                getter = asyncio.ensure_future(queue.get())
-            waiting = {getter} if producer.done() else {getter, producer}
-            await asyncio.wait(waiting, timeout=interval, return_when=asyncio.FIRST_COMPLETED)
-            if getter.done():
-                item = getter.result()
-                getter = None
-                yield item
-            elif producer.done():
-                if queue.empty():
-                    return
-            else:
-                yield _KEEPALIVE
-    finally:
-        if getter is not None:
-            getter.cancel()
-            # Let it finish unwinding, so no task outlives the stream.
-            with contextlib.suppress(asyncio.CancelledError):
-                await getter
 
 
 def _frame_exceeds_ceiling(frame: str) -> bool:
@@ -215,7 +176,9 @@ def _build_sse_response(
         proxied = 0
         try:
             failure: Exception | None = None
-            drained = _drain_one_at_a_time(queue, reader_task, _SSE_KEEPALIVE_INTERVAL_SECONDS)
+            drained = drain_one_at_a_time(
+                queue, reader_task, _SSE_KEEPALIVE_INTERVAL_SECONDS, _KEEPALIVE
+            )
             async with contextlib.aclosing(drained) as items:
                 async for event in items:
                     if event is _KEEPALIVE:

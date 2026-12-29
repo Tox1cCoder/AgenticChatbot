@@ -13,15 +13,12 @@ from app.repositories.command_strategy import DefaultCommandStrategy
 from app.repositories.generation import has_active_background_job
 from app.repositories.query_strategy import DefaultQueryStrategy
 from app.repositories.session_transport import RepositorySessionMixin
+from app.repositories.utils.case_folding import FoldedSearch
 from app.repositories.utils.pagination import Paginator
 from app.schemas.conversation import ConversationCreate, ConversationUpdate
 from app.utils.validation.pagination_validation import validate_pagination_params
 
 MATCH_SNIPPET_LENGTH = 200
-
-
-def _normalize_search(search: str | None) -> str:
-    return search.strip().lower() if isinstance(search, str) else ""
 
 
 def _build_owned_conversation_queries(
@@ -31,7 +28,7 @@ def _build_owned_conversation_queries(
     limit: int,
     order_by: str,
     order_direction: str,
-    search: str | None,
+    search: FoldedSearch | None,
     project_id: UUID | None = None,
 ) -> tuple[Any, Any]:
     """Build matching count and page queries for one owner's conversations."""
@@ -41,18 +38,17 @@ def _build_owned_conversation_queries(
     ]
     if project_id is not None:
         conditions.append(Conversation.project_id == project_id)
-    normalized_search = _normalize_search(search)
 
-    if normalized_search:
-        title = func.lower(Conversation.title)
-        title_exact = title == normalized_search
-        title_prefix = title.startswith(normalized_search, autoescape=True)
-        title_contains = title.contains(normalized_search, autoescape=True)
+    if search:
+        title_position = search.position(Conversation.title)
+        title_exact = search.fold(Conversation.title) == search.term
+        title_prefix = title_position == 1
+        title_contains = title_position > 0
         message_match = exists(
             select(Message.id).where(
                 Message.conversation_id == Conversation.id,
                 Message.deleted_at.is_(None),
-                func.lower(Message.content).contains(normalized_search, autoescape=True),
+                search.position(Message.content) > 0,
             )
         ).correlate(Conversation)
         conditions.append(or_(title_contains, message_match))
@@ -114,32 +110,29 @@ def _live_message_previews(
 
 
 def _attach_match_snippets(
-    db: Session, conversations: list[Conversation], search: str | None
+    db: Session, conversations: list[Conversation], search: FoldedSearch | None
 ) -> None:
     """Set ``match_snippet`` to an excerpt of each row's newest matching live message.
 
     The database cuts the excerpt, so the case folding that found the message is
     the one that locates it, and whole messages are never loaded.
     """
-    term = _normalize_search(search)
     snippets: dict[UUID, str] = {}
-    if term and conversations:
-        content = func.lower(Message.content)
-        lead = max(0, MATCH_SNIPPET_LENGTH - len(term)) // 2
-        start = func.greatest(func.strpos(content, term) - lead, 1)
-        statement = (
-            select(
-                Message.conversation_id,
-                func.substr(Message.content, start, MATCH_SNIPPET_LENGTH),
-            )
+    if search and conversations:
+        # Which message first, so that only the ones shown are cut.
+        newest = (
+            select(Message.id)
             .distinct(Message.conversation_id)
             .where(
                 Message.conversation_id.in_([row.id for row in conversations]),
                 Message.deleted_at.is_(None),
-                content.contains(term, autoescape=True),
+                search.position(Message.content) > 0,
             )
             .order_by(Message.conversation_id, Message.created_at.desc(), Message.sequence.desc())
         )
+        statement = select(
+            Message.conversation_id, search.excerpt(Message.content, MATCH_SNIPPET_LENGTH)
+        ).where(Message.id.in_(newest))
         snippets = {row[0]: row[1] for row in db.execute(statement)}
     for conversation in conversations:
         conversation.match_snippet = snippets.get(conversation.id)
@@ -169,18 +162,19 @@ class ConversationCRUDStrategy(
         """Get conversations by owner ID with page-based pagination and ordering"""
 
         validate_pagination_params(page, limit)
+        folded = FoldedSearch.of(db, search)
         count_statement, page_statement = _build_owned_conversation_queries(
             owner_id=owner_id,
             page=page,
             limit=limit,
             order_by=order_by,
             order_direction=order_direction,
-            search=search,
+            search=folded,
             project_id=project_id,
         )
         total = int(db.execute(count_statement).scalar() or 0)
         items = list(db.execute(page_statement).scalars().all())
-        _attach_match_snippets(db, items, search)
+        _attach_match_snippets(db, items, folded)
 
         return Paginator.create(items, total, page, limit)
 
@@ -192,13 +186,14 @@ class ConversationCRUDStrategy(
         project_id: UUID | None = None,
     ) -> int:
         """Count conversations by owner ID"""
+        folded = FoldedSearch.of(db, search)
         count_statement, _ = _build_owned_conversation_queries(
             owner_id=owner_id,
             page=1,
             limit=1,
             order_by="updated_at",
             order_direction="desc",
-            search=search,
+            search=folded,
             project_id=project_id,
         )
         return int(db.execute(count_statement).scalar() or 0)
@@ -221,13 +216,14 @@ class ConversationCRUDStrategy(
         are loaded for the whole page in two queries rather than two per
         conversation.
         """
+        folded = FoldedSearch.of(db, search)
         _, page_statement = _build_owned_conversation_queries(
             owner_id=owner_id,
             page=page,
             limit=limit,
             order_by=order_by,
             order_direction=order_direction,
-            search=search,
+            search=folded,
             project_id=project_id,
         )
         conversations = list(db.execute(page_statement).scalars().all())
@@ -237,7 +233,7 @@ class ConversationCRUDStrategy(
         counts, recent = _live_message_previews(
             db, [conversation.id for conversation in conversations], latest_messages
         )
-        _attach_match_snippets(db, conversations, search)
+        _attach_match_snippets(db, conversations, folded)
         for conversation in conversations:
             db.expunge(conversation)
             conversation.__dict__["messages"] = recent.get(conversation.id, [])

@@ -34,7 +34,6 @@ from pydantic import ValidationError
 
 from app.ai.client_runtime_tools import get_active_client_runtime_session
 from app.ai.client_tool_catalog import get_client_tool_catalog
-from app.ai.context_overflow import is_context_overflow_error
 from app.ai.deferred_tool_inventory import strip_deferred_tool_inventory
 from app.ai.deferred_tool_state import get_deferred_tool_state
 from app.ai.hitl_config import (
@@ -513,7 +512,8 @@ class RuntimeModelMiddleware(AgentMiddleware):
 
     Resolution happens per invocation because provider, model, and credential
     are user-scoped. A failed request can use one configured fallback provider.
-    Each provider runs its own request preflight, including context compaction.
+    Each provider runs its own request preflight, which shortens the request to
+    that provider's window. One that overflows even so is not retried there.
     """
 
     def __init__(
@@ -524,7 +524,6 @@ class RuntimeModelMiddleware(AgentMiddleware):
         agent_key: str,
         user_id: str | None,
         model_request: dict[str, Any] | None,
-        compact_messages: Callable[[list[Any]], list[Any]] | None = None,
         may_resend: Callable[[BaseException], bool] = lambda _exc: True,
     ) -> None:
         super().__init__()
@@ -535,7 +534,6 @@ class RuntimeModelMiddleware(AgentMiddleware):
         self._agent_key = agent_key
         self._user_id = user_id
         self._model_request = model_request
-        self._compact_messages = compact_messages
         self._max_retries = settings.llm_max_retries
         self._runtime_config: ResolvedRuntimeModelConfig | None = None
 
@@ -554,9 +552,9 @@ class RuntimeModelMiddleware(AgentMiddleware):
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         """Call the model, retrying and recovering only before answer text exists.
 
-        One guard covers every attempt in this call -- same-provider retries,
-        the compaction retry, and the fallback -- because each of them would
-        replay the answer from the start. Every attempt goes through
+        One guard covers every attempt in this call -- same-provider retries
+        and the fallback -- because each of them would replay the answer from
+        the start. Every attempt goes through
         ``handler``, so the inner stack (preflight, usage recording, execution
         accounting) runs once per provider attempt.
         """
@@ -573,7 +571,7 @@ class RuntimeModelMiddleware(AgentMiddleware):
             # there would chain the first failure as its ``__context__``, and
             # that failure's status or overflow text would then decide whether
             # the recovery attempt's own failure is retried.
-            return await self._recover(request, handler, attempt, config, guard, failure)
+            return await self._recover(request, handler, config, guard, failure)
 
     async def _call_with_retries(self, handler: Any, request: Any, guard: AnswerStreamGuard):
         def _retry_on(exc: BaseException) -> bool:
@@ -600,16 +598,12 @@ class RuntimeModelMiddleware(AgentMiddleware):
         self,
         request: Any,
         handler: Any,
-        attempt: Any,
         config: ResolvedRuntimeModelConfig,
         guard: AnswerStreamGuard,
         exc: Exception,
     ) -> Any:
         if guard.committed or isinstance(exc, GraphBubbleUp) or not self._may_resend(exc):
             raise exc
-        if self._compact_messages is not None and is_context_overflow_error(exc):
-            compacted = attempt.override(messages=self._compact_messages(attempt.messages))
-            return await self._call_with_retries(handler, compacted, guard)
 
         fallback = getattr(config, "fallback_config", None)
         if fallback is None or not (getattr(fallback, "api_key", "") or "").strip():

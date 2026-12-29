@@ -1,5 +1,8 @@
 # Answer-first harness follow-up
 
+> Superseded in part: ordinary chat goes straight to Chat again by default. `ROUTE_ALL_TURNS=true`
+> restores the model routing of every turn that this plan calls for.
+
 This plan follows the [answer-first harness implementation plan](2026-12-03-answer-first-chat-harness.md) on `feat/answer-first-chat-harness`. The current routing requirement supersedes that plan's proposed Automatic shortcut. The LLM makes content-based routing decisions in every language. Explicit user controls such as Reply only, authorization, and checkpoint resumption remain workflow constraints.
 
 ## Design

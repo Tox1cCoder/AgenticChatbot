@@ -156,7 +156,7 @@ async def test_the_startup_hook_subscribes_this_worker():
     from app import main
 
     lifespan_source = inspect.getsource(main.lifespan)
-    assert "await _subscribe_generation_stop_signals()" in lifespan_source
+    assert "await _subscribe_generation_stop_signals(" in lifespan_source
 
     assert "install_generation_stop_subscriber" in inspect.getsource(
         main._subscribe_generation_stop_signals

@@ -159,8 +159,6 @@ class ConversationService(IConversationService):
         if order_direction.lower() not in valid_directions:
             raise ValueError(f"Invalid order_direction. Must be one of: {valid_directions}")
 
-        normalized_search = search.strip().lower() if isinstance(search, str) else ""
-
         self.user_validation_utils.validate_user_exists(owner_id)
         paginated_conversations = self.repository.get_by_owner_id(
             owner_id,
@@ -170,7 +168,7 @@ class ConversationService(IConversationService):
             order_direction=order_direction,
             include=include,
             latest_messages=latest_messages,
-            search=normalized_search or None,
+            search=search,
             project_id=project_id,
         )
         # Convert items to ConversationRead schemas

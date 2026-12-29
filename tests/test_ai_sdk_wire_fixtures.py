@@ -259,6 +259,25 @@ async def test_text_stream_fixture_direct_and_proxied(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_unicode_line_separators_stay_inside_their_frame(monkeypatch):
+    """Only CR and LF end an SSE line; ``str.splitlines`` splits at these too."""
+    text = "one\u2028two\u2029three\u0085four\x0bfive\x0csix"
+
+    async def source():
+        yield make_event("message_delta", sequence=1, data={"text": text})
+        yield make_event("complete", sequence=2, data={"message": {"id": "m-1", "content": text}})
+
+    direct = await direct_wire(source)
+    proxied = await proxy_wire(direct, monkeypatch)
+    record_fixture("line-separators-direct", direct)
+    record_fixture("line-separators-proxied", proxied)
+
+    for wire in (direct, proxied):
+        deltas = [frame["delta"] for frame in payloads(wire) if frame["type"] == "text-delta"]
+        assert "".join(deltas) == text
+
+
+@pytest.mark.asyncio
 async def test_direct_response_declares_the_v1_ui_message_stream_header():
     response = _build_ui_message_stream_response(_text_source, _state())
     body = await _drain(response)

@@ -386,13 +386,13 @@ class ServerAPIClient:
         """
         Stream Server-Sent Events from the server.
 
-        Uses an unbounded read timeout because the server's AI SDK streaming
-        endpoint does not emit heartbeats during tool execution.  The
-        connection stays alive until the server sends ``[DONE]`` or closes.
-
         ``require_done`` (AI SDK streams) raises ``ServerStreamIncompleteError``
-        when the connection ends before ``[DONE]``; the internal SSE wire has
-        no terminator, so its callers keep the default.
+        when the connection ends, or goes silent for ``ai_sdk_idle_seconds``,
+        before ``[DONE]``. The server sends a comment every 15 seconds while it
+        works, so silence means that it is gone. The internal SSE wire has no
+        terminator and may be silent for as long as a tool runs, so its callers
+        keep the default. A stream is never requested again: the server may have
+        accepted the message.
         """
         _refuse_unforwardable_path(path)
         client = await self._get_client()
@@ -402,11 +402,9 @@ class ServerAPIClient:
         headers = auth_headers
         headers["Accept"] = "text/event-stream"
 
-        # Streaming needs an unbounded read timeout: the server may pause for
-        # tens of seconds during tool execution without sending any bytes.
         stream_timeout = httpx.Timeout(
             connect=min(self.timeout, 30),
-            read=None,
+            read=client_settings.ai_sdk_idle_seconds if require_done else None,
             write=min(self.timeout, 30),
             pool=min(self.timeout, 30),
         )
@@ -453,12 +451,8 @@ class ServerAPIClient:
 
         except httpx.ConnectError as e:
             raise ServerConnectionError(f"Cannot connect to server at {self.base_url}: {e}") from e
-        except httpx.ReadTimeout:
-            logger.warning(
-                "SSE stream read timeout on %s (this should not happen with read=None)", path
-            )
-        except (httpx.RemoteProtocolError, httpx.ReadError) as exc:
-            # A crashed server or reset connection mid-response is how an
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout) as exc:
+            # A crashed server, a reset connection or a silent one is how an
             # early end usually arrives -- not as a clean EOF.
             if not require_done:
                 raise

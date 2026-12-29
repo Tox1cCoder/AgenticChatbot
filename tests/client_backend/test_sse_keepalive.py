@@ -5,14 +5,19 @@ HITL resume flow (model not generating response after approval).
 Covers:
 - Server AI SDK endpoint emits keepalive comments during long-running operations
 - Sidecar stream_sse filters heartbeat events from the upstream
-- Sidecar stream_sse uses an extended read timeout for streaming
+- Sidecar stream_sse gives up on a server that went silent, but only for the
+  AI SDK streams, whose server sends a comment every 15 seconds
 """
 
 import asyncio
+import contextlib
 import json
 
+import httpx
 import pytest
+from pydantic import ValidationError
 
+from client_backend.core.config import ClientSettings, client_settings
 from client_backend.services.server_api import ServerAPIClient
 
 # Server-side AI SDK tests require qdrant_client and other heavy deps
@@ -206,18 +211,218 @@ async def test_stream_sse_filters_heartbeat_events(monkeypatch):
 # ── Sidecar stream_sse timeout configuration tests ─────────────────────
 
 
-def test_stream_sse_uses_extended_read_timeout():
-    """Verify that stream_sse creates a timeout with a much longer read
-    value than the default client timeout."""
-    # The implementation creates httpx.Timeout(connect=self.timeout, read=600.0, ...)
-    # inside stream_sse. We verify the intent via the client's default timeout
-    # and the documented contract.
-    client = ServerAPIClient(base_url="http://test.local", timeout=30)
-    # Default client timeout should be the configured value
-    assert client.timeout == 30
-    # The stream_sse method internally uses read=600.0 (documented in code)
-    # We can't easily test the httpx.Timeout passed per-request without mocking,
-    # but the test_stream_sse_filters_heartbeat_events above exercises the path.
+_STREAMS = pytest.mark.parametrize(
+    ("method", "args", "read"),
+    [
+        ("stream_ai_sdk_chat", ("c-1", {}), 60),
+        ("continue_ai_sdk_generation", ({},), 60),
+        ("resume_ai_sdk_interrupt", ({},), 60),
+        ("stream_internal_message", ({},), None),
+        ("resume_interrupt", ({},), None),
+        ("continue_generation", ({},), None),
+    ],
+)
+
+
+@pytest.mark.asyncio
+@_STREAMS
+async def test_only_ai_sdk_streams_limit_the_silence_between_bytes(method, args, read):
+    seen: list[dict] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request.extensions["timeout"])
+        return httpx.Response(200, content=b"data: [DONE]\n\n")
+
+    client = ServerAPIClient(base_url="http://test.local", timeout=45)
+    client._client = httpx.AsyncClient(
+        base_url="http://test.local", transport=httpx.MockTransport(answer)
+    )
+    [event async for event in getattr(client, method)(*args)]
+    await client.close()
+
+    assert seen == [{"connect": 30, "read": read, "write": 30, "pool": 30}]
+
+
+@pytest.mark.parametrize("seconds", [0, -1, float("inf"), float("nan")])
+def test_the_silence_limit_is_a_positive_number_of_seconds(seconds):
+    with pytest.raises(ValidationError):
+        ClientSettings(ai_sdk_idle_seconds=seconds)
+
+
+class _Upstream:
+    """A server on a real socket. MockTransport enforces no timeout."""
+
+    HEAD = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+        b"Transfer-Encoding: chunked\r\n\r\n"
+    )
+
+    def __init__(self, serve) -> None:
+        self._serve = serve
+        self.requests = 0
+        self.hung_up = asyncio.Event()
+
+    async def _accept(self, reader, writer) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        self.requests += 1
+        serving = asyncio.ensure_future(self._serve(self, writer))
+        # Answers end of file, or a reset, once the proxy closed its side.
+        with contextlib.suppress(ConnectionError):
+            while await reader.read(1024):
+                pass
+        self.hung_up.set()
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+        writer.close()
+
+    @staticmethod
+    async def send(writer, *lines: str) -> None:
+        data = "".join(f"{line}\n" for line in lines).encode()
+        writer.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+        await writer.drain()
+
+    @contextlib.asynccontextmanager
+    async def running(self):
+        server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        client = ServerAPIClient(base_url=f"http://127.0.0.1:{port}", timeout=5)
+        try:
+            yield client
+        finally:
+            await client.close()
+            server.close()
+
+
+async def _proxied(client: ServerAPIClient) -> str:
+    from client_backend.api import messages as messages_api
+
+    response = messages_api._build_sse_response(client.stream_ai_sdk_chat("c-1", {}), ai_sdk=True)
+    async with asyncio.timeout(10):
+        return "".join([chunk async for chunk in response.body_iterator])
+
+
+def _errors(body: str) -> list[str]:
+    frames = [frame for frame in _frames(body) if frame != "[DONE]"]
+    return [f["data"]["errorCode"] for f in frames if f["type"] == "data-stream-error"]
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    """Half a second of silence is too much, and the client hears from us often."""
+    monkeypatch.setattr(client_settings, "ai_sdk_idle_seconds", 0.5)
+    monkeypatch.setattr("client_backend.api.messages._SSE_KEEPALIVE_INTERVAL_SECONDS", 0.05)
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_never_answers_ends_the_stream(quick):
+    async def silent(upstream, writer):
+        await asyncio.Event().wait()
+
+    upstream = _Upstream(silent)
+    async with upstream.running() as client:
+        body = await _proxied(client)
+        await asyncio.wait_for(upstream.hung_up.wait(), 5)
+
+    # Our own comments went out all the while. They say nothing about the server.
+    assert ": keepalive" in body
+    assert _errors(body) == ["stream_incomplete"]
+    assert _frames(body)[-1] == "[DONE]"
+    assert _frames(body).count("[DONE]") == 1
+    assert upstream.requests == 1
+
+
+@pytest.mark.asyncio
+async def test_a_server_that_goes_silent_mid_answer_ends_the_stream_once(quick):
+    async def partial(upstream, writer):
+        writer.write(upstream.HEAD)
+        await upstream.send(writer, *_PARTIAL_UPSTREAM)
+        await asyncio.Event().wait()
+
+    upstream = _Upstream(partial)
+    async with upstream.running() as client:
+        body = await _proxied(client)
+
+    wire = [frame for frame in _frames(body) if frame != "[DONE]"]
+    assert [frame["type"] for frame in wire][-6:] == [
+        "text-delta",
+        "data-stream-error",
+        "error",
+        "text-end",
+        "finish-step",
+        "finish",
+    ]
+    assert _errors(body) == ["stream_incomplete"]
+    assert _frames(body).count("[DONE]") == 1
+    # The send may have been answered and saved. A second one would be a new message.
+    assert upstream.requests == 1
+
+
+@pytest.mark.asyncio
+async def test_comments_from_the_server_keep_a_long_call_alive(quick):
+    async def working(upstream, writer):
+        writer.write(upstream.HEAD)
+        await upstream.send(writer, *_PARTIAL_UPSTREAM)
+        for _ in range(8):
+            await asyncio.sleep(0.2)
+            await upstream.send(writer, ": keepalive", "")
+        await upstream.send(
+            writer,
+            'data: {"type":"text-end","id":"t1"}',
+            'data: {"type":"finish-step"}',
+            'data: {"type":"finish"}',
+            "data: [DONE]",
+            "",
+        )
+
+    async with _Upstream(working).running() as client:
+        body = await _proxied(client)
+
+    assert _errors(body) == []
+    assert [f["type"] for f in _frames(body) if f != "[DONE]"][-1] == "finish"
+    assert _frames(body).count("[DONE]") == 1
+
+
+@pytest.mark.asyncio
+async def test_silence_after_the_finish_is_not_an_error(quick):
+    async def unterminated(upstream, writer):
+        writer.write(upstream.HEAD)
+        await upstream.send(
+            writer,
+            *_PARTIAL_UPSTREAM,
+            'data: {"type":"text-end","id":"t1"}',
+            'data: {"type":"finish-step"}',
+            'data: {"type":"finish"}',
+        )
+        await asyncio.Event().wait()
+
+    async with _Upstream(unterminated).running() as client:
+        body = await _proxied(client)
+
+    assert not any(f != "[DONE]" and f["type"] == "error" for f in _frames(body))
+    assert _frames(body).count("[DONE]") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_leaves_a_silent_stream_closes_the_connection(quick, monkeypatch):
+    from client_backend.api import messages as messages_api
+
+    monkeypatch.setattr(client_settings, "ai_sdk_idle_seconds", 60)
+
+    async def partial(upstream, writer):
+        writer.write(upstream.HEAD)
+        await upstream.send(writer, *_PARTIAL_UPSTREAM)
+        await asyncio.Event().wait()
+
+    upstream = _Upstream(partial)
+    async with upstream.running() as client:
+        response = messages_api._build_sse_response(
+            client.stream_ai_sdk_chat("c-1", {}), ai_sdk=True
+        )
+        assert '"start"' in await anext(response.body_iterator)
+
+        await response.body_iterator.aclose()
+
+        await asyncio.wait_for(upstream.hung_up.wait(), 5)
 
 
 @_skip_server

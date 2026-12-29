@@ -126,6 +126,20 @@ or later, PostgreSQL 14 or later, Redis 7 or later, and Qdrant. Run the
 commands from the repository root. Stop the full Compose stack first if you
 plan to reuse its published ports.
 
+Create the PostgreSQL database with UTF-8 encoding. Conversation search ignores
+case in every script, whatever locale the database has: it uses the built-in
+`pg_c_utf8` collation on PostgreSQL 17 or later, and ICU's `und-x-icu` before
+that. On a server that has neither (PostgreSQL 14 to 16 built without ICU), the
+locale of the database has to do it, so create it with a Unicode one:
+
+```sql
+CREATE DATABASE chatbot TEMPLATE template0 ENCODING 'UTF8'
+  LC_COLLATE 'en_US.UTF-8' LC_CTYPE 'en_US.UTF-8';
+```
+
+If none of the three works, a search fails with HTTP 503 and the error code
+`search_unavailable`. Lists without a search are not affected.
+
 ### Install the application
 
 **PowerShell**
@@ -225,7 +239,7 @@ values in `compose.yaml` take precedence over those files.
 | Set local database passwords | Set `COMPOSE_POSTGRES_PASSWORD` and `REDIS_PASSWORD` before first startup. Use letters, digits, hyphens, or underscores in these connection URLs. Changing the PostgreSQL variable later leaves the password in the volume unchanged. |
 | Enable web and image search | Set `TAVILY_API_KEY` for web retrieval and `BRAVE_SEARCH_API_KEY` for image search. |
 | Choose models | Set `CHAT_AGENT_MODEL`, `RAG_AGENT_MODEL`, or `SEARCH_AGENT_MODEL` to Gemini model IDs that `GET /model-config/options` lists. A retired ID (for example `gemini-3-pro-preview`) is not replaced: the Models tab warns and each call fails with the provider's model-unavailable error. Use `PATCH /model-config` for per-user overrides. A message's `modelConfig` applies per agent: its own entry, then `all`, then the saved setting, then these variables. |
-| Configure routing | `ROUTE_ALL_TURNS=false` lets simple requests bypass the routing model. Leave `ROUTER_PROVIDER` unset so the router uses a provider the account has configured. Setting it pins every account to that provider: an account without it cannot route (`routing_provider_unavailable`). `ROUTER_MODEL` must be a model of that provider. |
+| Configure routing | `ROUTE_ALL_TURNS=false` sends ordinary chat straight to the chat agent; `true` asks the routing model about every new turn. The default replaced the [December 7 plan](docs/superpowers/plans/2026-12-07-langchain-langgraph-middleware.md), which had the model route every turn. Leave `ROUTER_PROVIDER` unset so the router uses a provider the account has configured. Setting it pins every account to that provider: an account without it cannot route (`routing_provider_unavailable`). `ROUTER_MODEL` must be a model of that provider. |
 | Adjust worker concurrency | `CELERY_PARSE_CONCURRENCY`, `CELERY_INDEX_CONCURRENCY`, `CELERY_WORKER_CONCURRENCY`, and `CELERY_CHAT_CONCURRENCY` control the parse, index, summary, and chat workers respectively. |
 | Answer messages after the client disconnects | Off by default. Set `BACKGROUND_CHAT_ENABLED=true` once the chat worker and Celery Beat run. See the [operations guide](docs/operations/background-generations.md) and the [API guide](docs/api/background-generations.md). |
 | Enable LangSmith tracing | Set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`, and optionally `LANGSMITH_PROJECT`. Review the [analytics settings](#model-usage-analytics) before production use. |
