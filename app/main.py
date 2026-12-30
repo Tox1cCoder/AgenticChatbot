@@ -9,8 +9,9 @@ from functools import partial
 from typing import Any
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from redis import Redis
 
 from app.api import (
@@ -107,11 +108,11 @@ async def init_server_secrets():
     await asyncio.to_thread(resolve_server_secrets)
 
 
-async def init_checkpoint_tables(resources: AsyncExitStack) -> None:
+async def init_checkpoint_tables(resources: AsyncExitStack) -> bool:
     """Initialize LangGraph checkpoint tables at application startup."""
     if not settings.enable_langgraph_checkpoints:
         logger.info("LangGraph checkpoints disabled in settings")
-        return
+        return False
 
     try:
         checkpoint_manager = get_container().checkpoint_manager()
@@ -119,7 +120,9 @@ async def init_checkpoint_tables(resources: AsyncExitStack) -> None:
         resources.push_async_callback(_close, "checkpoint_manager", checkpoint_manager.cleanup)
         await checkpoint_manager.setup()
     except Exception as e:
-        logger.warning(f"Checkpoint table setup failed (non-fatal): {e}")
+        logger.warning("Checkpoint table setup failed: %s", type(e).__name__)
+        return False
+    return True
 
 
 async def init_agents():
@@ -346,7 +349,7 @@ async def lifespan(app: FastAPI):
         # Built by whoever first needs them, from init_agents to the last turn.
         resources.push_async_callback(_close, "client runtime store", close_client_runtime_store)
         resources.push_async_callback(_close, "MCP manager", _close_mcp_manager)
-        await init_checkpoint_tables(resources)
+        app.state.checkpoints_ready = await init_checkpoint_tables(resources)
         await init_agents()
         _log_widget_runtime_status()
         _ensure_qdrant_collection(resources)
@@ -477,13 +480,25 @@ async def root():
 
 
 @app.get("/health")
-async def health_check():
+async def health_check(request: Request):
     """Basic health check, including the build this process is running.
 
     The build identity makes a stale process immediately distinguishable from
     current source when an endpoint's behavior is disputed.
     """
-    return {"status": "healthy", "message": "OK", **resolve_build_info()}
+    build = resolve_build_info()
+    if settings.background_chat_enabled and not getattr(
+        request.app.state, "checkpoints_ready", False
+    ):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "message": "Background chat checkpoints unavailable",
+                **build,
+            },
+        )
+    return {"status": "healthy", "message": "OK", **build}
 
 
 # The three dependency probes below are synchronous network clients. They run

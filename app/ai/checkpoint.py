@@ -6,7 +6,12 @@ from importlib.metadata import PackageNotFoundError, version
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+from psycopg import ProgrammingError
+from psycopg.conninfo import make_conninfo
 from psycopg_pool import AsyncConnectionPool
+from sqlalchemy.dialects.postgresql.psycopg import PGDialect_psycopg
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 
 from app.ai.lease_guarded_saver import LeaseGuardedSaver
 from app.ai.schemas import AgentMessage, AgentResponse, AgentType, MessageRole
@@ -79,14 +84,19 @@ def _build_checkpoint_serializer() -> JsonPlusSerializer:
 
 class CheckpointManager:
     def __init__(self, db_url: str, settings: Settings):
-        self.db_url = db_url
+        try:
+            url = make_url(db_url)
+            if url.get_backend_name() != "postgresql":
+                raise ValueError
+            args, kwargs = PGDialect_psycopg().create_connect_args(url)
+            self.db_url = make_conninfo(*args, **kwargs)
+        except (ArgumentError, ProgrammingError, ValueError):
+            raise ValueError("Invalid PostgreSQL URL for checkpoint storage") from None
+
         self.settings = settings
         self.checkpointer: AsyncPostgresSaver | None = None
         self._pool: AsyncConnectionPool | None = None
         self._initialized = False
-
-        if "postgresql+psycopg2://" in self.db_url:
-            self.db_url = self.db_url.replace("postgresql+psycopg2://", "postgresql://")
 
         logger.debug(f"CheckpointManager initialized with schema: {settings.checkpoint_schema}")
 
@@ -125,8 +135,7 @@ class CheckpointManager:
 
             self._initialized = True
 
-        except Exception as e:
-            logger.error(f"Failed to setup checkpoint manager: {e}", exc_info=True)
+        except Exception:
             # A retry builds a fresh pool, so an opened one must not outlive
             # the failed attempt holding its connections.
             if self._pool is not None:
@@ -161,26 +170,8 @@ class CheckpointManager:
         if not self._initialized or self.checkpointer is None:
             await self.setup()
 
-        if self.checkpointer is not None:
-            async_delete_thread = getattr(self.checkpointer, "adelete_thread", None)
-            if callable(async_delete_thread):
-                await async_delete_thread(normalized_thread_id)
-                return True
-
-        if self._pool is None:
-            return False
-
-        # Fixed, code-controlled table list only — never accept table names
-        # from caller input. Delete children before parents (writes/blobs
-        # reference checkpoints) to stay dependency-safe under FK constraints.
-        tables = ("checkpoint_writes", "checkpoint_blobs", "checkpoints")
-        schema = getattr(self.settings, "checkpoint_schema", "public") or "public"
-        async with self._pool.connection() as conn:
-            for table_name in tables:
-                await conn.execute(
-                    f'DELETE FROM "{schema}"."{table_name}" WHERE thread_id = %s',
-                    (normalized_thread_id,),
-                )
+        assert self.checkpointer is not None
+        await self.checkpointer.adelete_thread(normalized_thread_id)
         return True
 
     async def cleanup(self) -> None:

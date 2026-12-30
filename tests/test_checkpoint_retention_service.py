@@ -162,49 +162,6 @@ async def test_soft_deleted_conversation_threads_are_deleted():
 
 
 @pytest.mark.asyncio
-async def test_schema_qualified_fallback_sql_used_when_adelete_thread_unavailable():
-    """Exercise CheckpointManager.delete_thread directly (as the service calls
-    it) to verify the SQL fallback is schema-qualified and deletes in
-    dependency-safe order: writes/blobs (children) before checkpoints (parent).
-    """
-    import app.ai.checkpoint as checkpoint_module
-
-    manager = checkpoint_module.CheckpointManager(
-        db_url="postgresql://user:pass@localhost/db",
-        settings=SimpleNamespace(checkpoint_schema="custom_schema"),
-    )
-    manager._initialized = True
-    manager.checkpointer = SimpleNamespace()  # no adelete_thread attribute
-    executed: list[tuple[str, tuple[str]]] = []
-
-    class FakeConnection:
-        async def execute(self, statement: str, params: tuple[str]) -> None:
-            executed.append((statement, params))
-
-    class FakePoolConnection:
-        async def __aenter__(self):
-            return FakeConnection()
-
-        async def __aexit__(self, exc_type, exc, traceback):
-            return False
-
-    class FakePool:
-        def connection(self):
-            return FakePoolConnection()
-
-    manager._pool = FakePool()
-
-    deleted = await manager.delete_thread("thread-99")
-
-    assert deleted is True
-    assert executed == [
-        ('DELETE FROM "custom_schema"."checkpoint_writes" WHERE thread_id = %s', ("thread-99",)),
-        ('DELETE FROM "custom_schema"."checkpoint_blobs" WHERE thread_id = %s', ("thread-99",)),
-        ('DELETE FROM "custom_schema"."checkpoints" WHERE thread_id = %s', ("thread-99",)),
-    ]
-
-
-@pytest.mark.asyncio
 async def test_cleanup_never_issues_ddl_against_checkpoint_tables():
     """Guard against regressions that would let retention cleanup drop or
     truncate the LangGraph checkpoint tables themselves."""

@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 
 import app.ai.checkpoint as checkpoint_module
 from app.ai.schemas import AgentMessage, AgentResponse, AgentType, MessageRole
@@ -18,6 +19,36 @@ from app.ai.workflow.contracts import (
     WorkerTask,
     WorkflowError,
 )
+
+
+def test_checkpoint_database_url_uses_libpq_syntax():
+    manager = checkpoint_module.CheckpointManager(
+        db_url=(
+            "postgresql+psycopg://user:test%2Fpw@/db?host=first%3A5432&host=second%3A5433"
+            "&sslmode=require&options=-c%20search_path%3Dcustom"
+        ),
+        settings=SimpleNamespace(checkpoint_schema="public"),
+    )
+
+    assert conninfo_to_dict(manager.db_url) == {
+        "user": "user",
+        "password": "test/pw",
+        "dbname": "db",
+        "host": "first,second",
+        "port": "5432,5433",
+        "sslmode": "require",
+        "options": "-c search_path=custom",
+    }
+
+
+def test_invalid_checkpoint_database_url_error_omits_credentials():
+    with pytest.raises(ValueError, match="Invalid PostgreSQL URL") as error:
+        checkpoint_module.CheckpointManager(
+            db_url="postgresql://user:secret-test-password@localhost/db?invalid_option=bad",
+            settings=SimpleNamespace(checkpoint_schema="public"),
+        )
+    assert "secret-test-password" not in str(error.value)
+
 
 _CHECKPOINT_TYPES = (
     AgentType,
@@ -173,43 +204,6 @@ async def test_checkpoint_manager_delete_thread_delegates_to_async_saver():
 
     assert deleted is True
     assert calls == ["thread-1"]
-
-
-@pytest.mark.asyncio
-async def test_checkpoint_manager_delete_thread_falls_back_to_pool_sql():
-    manager = checkpoint_module.CheckpointManager(
-        db_url="postgresql://user:pass@localhost/db",
-        settings=SimpleNamespace(checkpoint_schema="public"),
-    )
-    manager._initialized = True
-    manager.checkpointer = SimpleNamespace()
-    executed: list[tuple[str, tuple[str]]] = []
-
-    class FakeConnection:
-        async def execute(self, statement: str, params: tuple[str]) -> None:
-            executed.append((statement, params))
-
-    class FakePoolConnection:
-        async def __aenter__(self):
-            return FakeConnection()
-
-        async def __aexit__(self, exc_type, exc, traceback):
-            return False
-
-    class FakePool:
-        def connection(self):
-            return FakePoolConnection()
-
-    manager._pool = FakePool()
-
-    deleted = await manager.delete_thread("thread-1")
-
-    assert deleted is True
-    assert executed == [
-        ('DELETE FROM "public"."checkpoint_writes" WHERE thread_id = %s', ("thread-1",)),
-        ('DELETE FROM "public"."checkpoint_blobs" WHERE thread_id = %s', ("thread-1",)),
-        ('DELETE FROM "public"."checkpoints" WHERE thread_id = %s', ("thread-1",)),
-    ]
 
 
 def _routed_checkpoint_state() -> dict[str, object]:

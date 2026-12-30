@@ -128,13 +128,29 @@ def test_canonical_health_reports_the_build(monkeypatch):
     monkeypatch.setenv("BUILD_SHA", "abc1234")
     build_info.resolve_build_info.cache_clear()
 
-    from app.main import app
+    from app.main import app, settings
+
+    monkeypatch.setattr(settings, "background_chat_enabled", False)
 
     body = TestClient(app).get("/health").json()
 
     assert body["status"] == "healthy"
     assert body["build_sha"] == "abc1234"
     assert body["build_source"] == "env"
+
+
+def test_canonical_health_requires_checkpoints_when_background_chat_is_enabled(monkeypatch):
+    from app.main import app, settings
+
+    monkeypatch.setattr(settings, "background_chat_enabled", True)
+    monkeypatch.setattr(app.state, "checkpoints_ready", False, raising=False)
+
+    response = TestClient(app).get("/health")
+    assert response.status_code == 503
+    assert response.json()["status"] == "unhealthy"
+
+    monkeypatch.setattr(app.state, "checkpoints_ready", True)
+    assert TestClient(app).get("/health").status_code == 200
 
 
 def test_sidecar_health_reports_the_build(monkeypatch):
