@@ -554,10 +554,17 @@ def test_a_computer_that_left_before_the_call_is_waited_for(stack, room):
     assert parked["pendingAction"]["deviceId"] == computer.id
     assert room.effects() == []
 
+    resume = {
+        "interruptId": parked["pendingAction"]["interruptId"],
+        "idempotencyKey": f"resume-device-{parked['generationId']}",
+    }
+    still_away = room.person.command("resume", parked, **resume)
+    assert still_away.status_code == 409, still_away.text
+    assert still_away.json()["code"] == "BACKGROUND_DEVICE_OFFLINE"
+    assert room.person.job(parked) == parked
+
     computer.connect()
-    back = room.person.command(
-        "resume", parked, interruptId=parked["pendingAction"]["interruptId"]
-    )
+    back = room.person.command("resume", parked, **resume)
     assert back.status_code == 202, back.text
     ended = room.person.follow(parked, "finished", "needs_review")
     assert ended["status"] == "completed"

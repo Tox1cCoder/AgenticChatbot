@@ -5,12 +5,34 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 from app.api.device_runtime import DeviceRuntimeGateway
 from app.core.config import settings
 from app.services import client_runtime_store as runtime_store_module
 from app.services.client_device_service import ClientDeviceService
 from app.services.client_runtime_store import DeviceSessionRecord, InMemoryClientRuntimeStore
+
+
+def test_configured_runtime_store_retries_redis_after_a_startup_failure(monkeypatch):
+    shared = object()
+    attempts = []
+
+    def connect(url):
+        attempts.append(url)
+        if len(attempts) == 1:
+            raise RedisConnectionError("Redis is starting")
+        return shared
+
+    monkeypatch.setattr(runtime_store_module, "_store", None)
+    monkeypatch.setattr(settings, "redis_url", "redis://127.0.0.1:6379/0")
+    monkeypatch.setattr(runtime_store_module, "RedisClientRuntimeStore", connect)
+
+    with pytest.raises(RedisConnectionError, match="Redis is starting"):
+        runtime_store_module.get_client_runtime_store()
+
+    assert runtime_store_module.get_client_runtime_store() is shared
+    assert len(attempts) == 2
 
 
 class _Socket:

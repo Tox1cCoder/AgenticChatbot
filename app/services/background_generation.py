@@ -16,6 +16,7 @@ from functools import partial
 from typing import Any
 from uuid import UUID
 
+from app.ai.client_runtime_tools import get_active_client_runtime_session
 from app.ai.utils import build_interrupt_resume_payload
 from app.ai.workflow.contracts import WorkflowRoutingException
 from app.ai.workflow.execution_budget import ExecutionBudgetLimits
@@ -256,8 +257,21 @@ class BackgroundGenerationService:
         asked = []
 
         def seal(parked: ParkedJob) -> str:
+            answer = _answer(parked, request.decisions)
+            if (
+                parked.asked is None
+                and parked.device_id
+                and get_active_client_runtime_session(
+                    user_id=str(user_id), device_id=parked.device_id
+                ) is None
+            ):
+                raise CustomHTTPException(
+                    status_code=409,
+                    detail="Your device is still disconnected. Reconnect it before resuming.",
+                    error_code="BACKGROUND_DEVICE_OFFLINE",
+                )
             asked.append(parked.asked)
-            return _answer(parked, request.decisions).seal()
+            return answer.seal()
 
         outcome = await self._control(
             command,

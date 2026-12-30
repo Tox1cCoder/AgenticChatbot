@@ -733,10 +733,11 @@ async def _waiting_for_a_device(chat, monkeypatch) -> tuple[UUID, Script, list]:
     device_id = _device(chat)
     sessions: list = [None]
     monkeypatch.setattr(settings, "enable_client_runtime_bridge", True)
-    monkeypatch.setattr(
-        "app.services.background_turn.get_active_client_runtime_session",
-        lambda **_: sessions[-1],
-    )
+    for service in ("background_turn", "background_generation"):
+        monkeypatch.setattr(
+            f"app.services.{service}.get_active_client_runtime_session",
+            lambda **_: sessions[-1],
+        )
     generation_id = await _accepted(chat, deviceId=device_id)
     script = Script()
     await _run(chat, generation_id, script)
@@ -746,9 +747,20 @@ async def _waiting_for_a_device(chat, monkeypatch) -> tuple[UUID, Script, list]:
 
 async def test_a_turn_that_waited_for_its_device_starts_when_told_to(chat, monkeypatch):
     generation_id, script, sessions = await _waiting_for_a_device(chat, monkeypatch)
+    request = resume_request(chat, generation_id, None)
+    service = commands(chat)
+    with pytest.raises(CustomHTTPException) as offline:
+        await service.resume(user_id=chat.owner_id, generation_id=generation_id, request=request)
+    assert (offline.value.status_code, offline.value.error_code) == (
+        409,
+        "BACKGROUND_DEVICE_OFFLINE",
+    )
+    assert _commands(chat, generation_id) == []
     sessions.append(SimpleNamespace(session_id="s", tool_catalog_version=1))
 
-    snapshot = await resume(chat, generation_id, None)
+    snapshot = await service.resume(
+        user_id=chat.owner_id, generation_id=generation_id, request=request
+    )
     assert snapshot.status is GenerationStatus.RUNNING
     assert "waiting_for_device" not in _reply(chat).message_metadata
 

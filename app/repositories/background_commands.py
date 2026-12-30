@@ -114,6 +114,7 @@ class ParkedJob:
     epoch: int
     #: The approval request, when that is what the job waits for.
     asked: HITLInterrupt | None = None
+    device_id: str | None = None
 
 
 #: Checks an answer against the pause and returns it in the form that is stored.
@@ -421,6 +422,7 @@ def _parked(held: LockedJob, asked: HITLInterrupt | None) -> ParkedJob:
         interrupt_ids=tuple(held.work.pending_interrupt_ids or ()),
         epoch=held.generation.execution_epoch,
         asked=asked,
+        device_id=held.work.options.get("device_id"),
     )
 
 

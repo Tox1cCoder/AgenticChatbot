@@ -2,7 +2,7 @@
 
 Supports two backends:
 - Redis for production-safe multi-worker / multi-instance coordination
-- In-memory fallback for local development and tests when Redis is unavailable
+- In-memory storage for local development without configured Redis and for tests
 """
 
 from __future__ import annotations
@@ -892,7 +892,7 @@ _store_lock = threading.Lock()
 
 
 def get_client_runtime_store() -> BaseClientRuntimeStore:
-    """Return the shared runtime store, falling back to in-memory if Redis is unavailable."""
+    """Use the configured shared store so workers can see device sessions."""
     global _store
     if _store is not None:
         return _store
@@ -903,16 +903,10 @@ def get_client_runtime_store() -> BaseClientRuntimeStore:
 
         redis_url = _runtime_redis_url()
         if redis_url:
-            try:
-                _store = RedisClientRuntimeStore(redis_url)
-                logger.info("Client runtime store initialized with Redis backend")
-                return _store
-            except Exception as exc:
-                logger.warning(
-                    "Client runtime store falling back to in-memory backend because Redis "
-                    "is unavailable: %s",
-                    exc,
-                )
+            # Leave the store unset if Redis is starting. The next attempt can connect.
+            _store = RedisClientRuntimeStore(redis_url)
+            logger.info("Client runtime store initialized with Redis backend")
+            return _store
 
         _store = InMemoryClientRuntimeStore()
         logger.info("Client runtime store initialized with in-memory backend")
