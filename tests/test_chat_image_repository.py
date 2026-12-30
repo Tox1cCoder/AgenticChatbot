@@ -87,11 +87,12 @@ def _live_rows(factory) -> int:
         ).scalar_one()
 
 
-def test_create_persists_a_new_row(owned_factory):
+def test_insert_persists_a_new_row(owned_factory):
     factory, user_id, conversation_id = owned_factory
     data = _row(user_id, conversation_id)
 
-    record = ChatImageRepository(factory).create(data)
+    with factory.begin() as db:
+        record = ChatImageRepository.insert_in_session(db, data)
 
     assert record.id == data["id"]
     assert record.created_at is not None
@@ -99,16 +100,14 @@ def test_create_persists_a_new_row(owned_factory):
 
 
 def test_a_concurrent_duplicate_returns_the_row_that_won(owned_factory):
-    """Two workers both miss the read-side check; the second insert must not fail.
-
-    The storage service checks ``get_by_user_and_sha`` first, so reaching
-    ``create`` with a duplicate means another worker inserted in between.
-    """
+    """An ownership conflict returns the same row, including its storage path."""
     factory, user_id, conversation_id = owned_factory
-    repository = ChatImageRepository(factory)
-    winner = repository.create(_row(user_id, conversation_id))
-
-    loser = repository.create(_row(user_id, conversation_id, storage_path="aa/other.png"))
+    with factory.begin() as db:
+        winner = ChatImageRepository.insert_in_session(db, _row(user_id, conversation_id))
+    with factory.begin() as db:
+        loser = ChatImageRepository.insert_in_session(
+            db, _row(user_id, conversation_id, storage_path="aa/other.png")
+        )
 
     assert loser.id == winner.id
     assert loser.storage_path == "aa/aaa.png"
@@ -117,10 +116,12 @@ def test_a_concurrent_duplicate_returns_the_row_that_won(owned_factory):
 
 def test_a_soft_deleted_row_does_not_block_a_new_one(owned_factory):
     factory, user_id, conversation_id = owned_factory
-    repository = ChatImageRepository(factory)
-    repository.create(_row(user_id, conversation_id, deleted_at=datetime.now(UTC)))
-
-    fresh = repository.create(_row(user_id, conversation_id))
+    with factory.begin() as db:
+        ChatImageRepository.insert_in_session(
+            db, _row(user_id, conversation_id, deleted_at=datetime.now(UTC))
+        )
+    with factory.begin() as db:
+        fresh = ChatImageRepository.insert_in_session(db, _row(user_id, conversation_id))
 
     assert fresh.deleted_at is None
     assert _live_rows(factory) == 1

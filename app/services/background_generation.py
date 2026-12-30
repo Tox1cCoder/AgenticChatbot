@@ -381,7 +381,7 @@ class BackgroundGenerationService:
     async def _stage(
         self, user_id: UUID, request: BackgroundSubmit, staged: list[StagedImage]
     ) -> list[dict[str, Any] | StagedImage]:
-        """Put uploads on disk, recording each as it lands so a failure can undo it.
+        """Validate uploads before committing them with the message.
 
         An upload that cannot be stored refuses the send. The interactive path
         falls back to keeping the bytes in the message; a job that another host

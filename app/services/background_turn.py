@@ -405,7 +405,7 @@ class BackgroundTurnExecutor:
     def _stage(
         self, job: BackgroundJob, staged: list[StagedImage], *, mime: str, data_b64: str, name: str
     ) -> dict[str, str]:
-        """Put a generated image on disk. Its row is written with the answer."""
+        """Prepare a generated image to save with the answer."""
         image = self._images.stage(
             conversation_id=job.conversation_id,
             user_id=job.user_id,

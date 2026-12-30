@@ -340,8 +340,7 @@ def _upload(chat: DurableChat, data: str = PNG_BASE64) -> dict:
 
 
 async def test_a_discarded_upload_leaves_the_file_to_an_identical_one(chat):
-    """The second finds the file of the first on disk. The first is refused and
-    cleans up before the second is accepted."""
+    """Refusing an upload must leave an identical upload free to commit."""
     first_staged, second_staged, first_gone = (asyncio.Event() for _ in range(3))
 
     async def refused(_submission):
@@ -404,7 +403,7 @@ async def test_cleaning_up_waits_for_an_upload_that_is_being_saved(chat):
     discarded, saved = _stage(chat, chat.owner_id), _stage(chat, chat.stranger_id)
 
     with chat.engines.sync() as session:
-        ChatImageRepository.insert_in_session(session, saved.record)
+        ChatImageStorageService.insert_staged(session, [saved])
         cleanup = asyncio.create_task(asyncio.to_thread(chat.images.discard, discarded))
         waited = await _waits_for_a_lock(chat, cleanup)
         session.commit()
@@ -413,6 +412,19 @@ async def test_cleaning_up_waits_for_an_upload_that_is_being_saved(chat):
     assert waited
     (image,) = chat.rows(ChatImage, ChatImage.user_id == chat.stranger_id)
     assert chat.images.read_bytes(image)
+
+
+def test_durable_upload_repairs_a_truncated_file_before_commit(chat):
+    upload = _stage(chat, chat.owner_id)
+    path = upload.storage_root / upload.record["storage_path"]
+    path.parent.mkdir(parents=True)
+    path.write_bytes(upload.content[:8])
+
+    with chat.engines.sync.begin() as session:
+        (row,) = ChatImageStorageService.insert_staged(session, [upload])
+
+    assert chat.images.read_bytes(row) == upload.content
+    assert _files(chat) == [path]
 
 
 async def test_two_identical_uploads_that_are_both_refused_leave_nothing(chat):

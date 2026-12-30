@@ -24,26 +24,9 @@ class ChatImageRepository:
     def __init__(self, session_factory):
         self.session_factory = session_factory
 
-    def create(self, data: dict[str, Any]) -> ChatImage:
-        """Insert a row, or return the live row that already owns this content.
-
-        ``uq_chat_images_user_sha256_live`` admits one live row per
-        ``(user_id, sha256)``. Two workers persisting the same image can both
-        miss ``get_by_user_and_sha`` and both get here; the insert skips on
-        that index instead of raising, and the loser gets the winner's row.
-        """
-        with self.session_factory() as db:
-            row = self.insert_in_session(db, data)
-            db.commit()
-            return row
-
     @classmethod
     def insert_in_session(cls, db: Session, data: dict[str, Any]) -> ChatImage:
-        """:meth:`create` in the caller's transaction, which the caller commits.
-
-        Until then no cleanup can take the content's file away.
-        """
-        cls.hold_contents(db, [data["sha256"]])
+        """Insert or return the existing live row for this owner and hash."""
         dialect = db.get_bind().dialect.name
         insert = _DIALECT_INSERTS.get(dialect)
         if insert is None:
@@ -94,27 +77,22 @@ class ChatImageRepository:
             key = int.from_bytes(bytes.fromhex(sha256[:8]), signed=True)
             db.execute(select(func.pg_advisory_xact_lock(_CONTENT_LOCK, key)))
 
-    def remove_unreferenced(self, sha256: str, remove: Callable[[], None]) -> None:
-        """Call ``remove`` unless a live row, of any user, points at these bytes.
+    def remove_unreferenced(
+        self, sha256: str, storage_path: str, remove: Callable[[], None]
+    ) -> None:
+        """Call ``remove`` unless a live row, of any user, points at the file.
 
         A row on its way in is waited for, and none can come in meanwhile.
         """
         with self.session_factory() as db:
             self.hold_contents(db, [sha256])
             statement = select(ChatImage.id).where(
-                ChatImage.sha256 == sha256, ChatImage.deleted_at.is_(None)
+                ChatImage.sha256 == sha256,
+                ChatImage.storage_path == storage_path,
+                ChatImage.deleted_at.is_(None),
             )
             if db.execute(statement.limit(1)).first() is None:
                 remove()
-
-    def get_by_user_and_sha(self, user_id: UUID, sha256: str) -> ChatImage | None:
-        """Earliest non-deleted row owned by ``user_id`` for this content hash.
-
-        Backs the storage layer's row-level idempotency: identical content
-        re-stored by the same owner (e.g. a resumed run re-persisting a
-        generated image) reuses this row instead of inserting a duplicate."""
-        with self.session_factory() as db:
-            return self._live_row(db, user_id, sha256)
 
     @staticmethod
     def _live_row(db, user_id: UUID, sha256: str) -> ChatImage | None:

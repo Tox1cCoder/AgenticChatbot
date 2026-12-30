@@ -1,52 +1,27 @@
 import base64
 import hashlib
-from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import func, select
 
+from app.models.chat_image import ChatImage
+from app.repositories.chat_image import ChatImageRepository
 from app.services.chat_image_service import ChatImageStorageService
+from tests.test_chat_image_repository import owned_factory as owned_factory
 
 
-class _Repo:
-    def __init__(self):
-        self.rows = {}
-        self.created = []
-
-    def create(self, data):
-        row = SimpleNamespace(deleted_at=None, **data)
-        self.rows[data["id"]] = row
-        self.created.append(data)
-        return row
-
-    def get_for_user(self, image_id, user_id):
-        row = self.rows.get(image_id)
-        if row and row.user_id == user_id:
-            return row
-        return None
-
-    def get_by_user_and_sha(self, user_id, sha256):
-        for row in self.rows.values():
-            if (
-                row.user_id == user_id
-                and row.sha256 == sha256
-                and getattr(row, "deleted_at", None) is None
-            ):
-                return row
-        return None
-
-
-def _svc(tmp_path, max_bytes=1024):
+def _svc(tmp_path, factory, max_bytes=1024):
     return ChatImageStorageService(
-        _Repo(), storage_root=str(tmp_path / "chat_images"), max_bytes=max_bytes
+        ChatImageRepository(factory), storage_root=tmp_path / "chat_images", max_bytes=max_bytes
     )
 
 
-def test_store_writes_file_and_returns_reference(tmp_path):
-    svc = _svc(tmp_path)
+def test_store_writes_file_and_returns_reference(tmp_path, owned_factory):
+    factory, user, conv = owned_factory
+    svc = _svc(tmp_path, factory)
     raw = b"\x89PNG\r\n\x1a\n" + b"x" * 32
     b64 = base64.b64encode(raw).decode()
-    conv, user = uuid4(), uuid4()
     ref = svc.store(
         conversation_id=conv, user_id=user, mime="image/png", data_b64=b64, name="a.png"
     )
@@ -60,8 +35,8 @@ def test_store_writes_file_and_returns_reference(tmp_path):
     assert data_url.startswith("data:image/png;base64,")
 
 
-def test_store_rejects_oversize(tmp_path):
-    svc = _svc(tmp_path)
+def test_store_rejects_oversize(tmp_path, owned_factory):
+    svc = _svc(tmp_path, owned_factory[0])
     b64 = base64.b64encode(b"y" * 2048).decode()
     with pytest.raises(ValueError):
         svc.store(
@@ -69,8 +44,8 @@ def test_store_rejects_oversize(tmp_path):
         )
 
 
-def test_store_rejects_invalid_base64(tmp_path):
-    svc = _svc(tmp_path)
+def test_store_rejects_invalid_base64(tmp_path, owned_factory):
+    svc = _svc(tmp_path, owned_factory[0])
     with pytest.raises(ValueError):
         svc.store(
             conversation_id=uuid4(),
@@ -81,38 +56,56 @@ def test_store_rejects_invalid_base64(tmp_path):
         )
 
 
-def test_load_data_url_missing_returns_none(tmp_path):
-    svc = _svc(tmp_path)
+def test_load_data_url_missing_returns_none(tmp_path, owned_factory):
+    svc = _svc(tmp_path, owned_factory[0])
     assert svc.load_data_url(uuid4(), uuid4()) is None
 
 
-def test_store_is_idempotent_per_user_and_content(tmp_path):
+def test_store_is_idempotent_per_user_and_content(tmp_path, owned_factory):
     """Re-storing identical content for the same user reuses the existing
     ownership row instead of inserting a duplicate (resume re-persist parity)."""
-    repo = _Repo()
-    svc = ChatImageStorageService(repo, storage_root=str(tmp_path / "chat_images"), max_bytes=1024)
+    factory, user, conv = owned_factory
+    svc = _svc(tmp_path, factory)
     raw = b"\x89PNG\r\n\x1a\n" + b"z" * 32
     b64 = base64.b64encode(raw).decode()
-    conv, user = uuid4(), uuid4()
 
     first = svc.store(conversation_id=conv, user_id=user, mime="image/png", data_b64=b64, name="a")
     second = svc.store(conversation_id=conv, user_id=user, mime="image/png", data_b64=b64, name="a")
 
-    assert len(repo.created) == 1
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(ChatImage)) == 1
     assert first["image_id"] == second["image_id"]
     assert first["url"] == second["url"]
 
 
-def test_store_separate_users_keep_distinct_rows(tmp_path):
+def test_retry_repairs_the_existing_ownership_rows_file(tmp_path, owned_factory):
+    factory, user, conv = owned_factory
+    svc = _svc(tmp_path, factory)
+    raw = b"\x89PNG\r\n\x1a\n" + b"complete picture"
+    upload = {
+        "conversation_id": conv,
+        "user_id": user,
+        "mime": "image/png",
+        "data_b64": base64.b64encode(raw).decode(),
+        "name": "a.png",
+    }
+    first = svc.store(**upload)
+    row = svc.repository.get_for_user(UUID(first["image_id"]), upload["user_id"])
+    (svc.storage_root / row.storage_path).write_bytes(raw[:8])
+
+    assert svc.store(**upload) == first
+    assert svc.read_bytes(row) == raw
+
+
+def test_store_separate_users_keep_distinct_rows(tmp_path, owned_factory):
     """Dedup is scoped to the owner: two users storing identical content each
     keep their own ownership row."""
-    repo = _Repo()
-    svc = ChatImageStorageService(repo, storage_root=str(tmp_path / "chat_images"), max_bytes=1024)
+    factory, user, conv = owned_factory
+    svc = _svc(tmp_path, factory)
     raw = b"\x89PNG\r\n\x1a\n" + b"q" * 32
     b64 = base64.b64encode(raw).decode()
-    conv = uuid4()
-
-    svc.store(conversation_id=conv, user_id=uuid4(), mime="image/png", data_b64=b64, name="a")
+    svc.store(conversation_id=conv, user_id=user, mime="image/png", data_b64=b64, name="a")
     svc.store(conversation_id=conv, user_id=uuid4(), mime="image/png", data_b64=b64, name="a")
 
-    assert len(repo.created) == 2
+    with factory() as db:
+        assert db.scalar(select(func.count()).select_from(ChatImage)) == 2

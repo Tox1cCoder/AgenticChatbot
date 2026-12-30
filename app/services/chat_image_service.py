@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -28,12 +30,12 @@ _EXT_BY_MIME = {
 
 @dataclass(frozen=True)
 class StagedImage:
-    """An upload whose bytes are on disk and whose row is not committed yet."""
+    """Validated bytes and metadata for an image awaiting its transaction."""
 
     name: str
     sha256: str
     record: dict[str, Any]
-    path: Path
+    storage_root: Path
     content: bytes = field(repr=False)
 
 
@@ -59,99 +61,82 @@ class ChatImageStorageService:
         data_b64: str,
         name: str,
     ) -> dict[str, str]:
-        raw = self._decode_within_cap(data_b64)
-        sha = hashlib.sha256(raw).hexdigest()
-        content_type = mime if mime.startswith("image/") else "image/png"
-
-        # Idempotent at the ownership-row level on (user_id, sha256): a resumed
-        # run (or any retry) that re-persists identical content reuses the
-        # existing row instead of inserting a duplicate. The bytes are already
-        # content-addressed on disk, so this keeps the DB row model consistent
-        # with the deduplicated files. Scoped to the owner so the per-user read
-        # endpoint's ownership guarantees are preserved.
-        #
-        # This read is the fast path, not the guarantee: two concurrent persists
-        # can both miss it. The partial unique index
-        # ``uq_chat_images_user_sha256_live`` backs it, and the repository's
-        # insert returns the winning row instead of raising on it.
-        existing = self._existing_reference_for(user_id=user_id, sha=sha, name=name)
-        if existing is not None:
-            return existing
-
-        rel_path = self._write_content_addressed(sha, content_type, raw)
-        record = self.repository.create(
-            self._row(conversation_id, user_id, sha, content_type, rel_path, len(raw))
+        image = self.stage(
+            conversation_id=conversation_id, user_id=user_id, mime=mime, data_b64=data_b64,
+            name=name,
         )
-        # Again, now that the row is visible: :meth:`discard` may have removed
-        # the file before this row was inserted.
-        self._write_content_addressed(sha, content_type, raw)
-        # ``record`` may be a concurrent winner's row, so describe that row.
-        return self.reference(record, name=name, sha=sha)
+        try:
+            with self.repository.session_factory() as session, session.begin():
+                (record,) = self.insert_staged(session, [image])
+                reference = self.reference(record, name=image.name, sha=image.sha256)
+        except BaseException:
+            self.discard(image)
+            raise
+        return reference
 
     def stage(
         self, *, conversation_id: UUID, user_id: UUID, mime: str, data_b64: str, name: str
     ) -> StagedImage:
-        """Write an upload's bytes now, for a row that :meth:`insert_staged` inserts.
-
-        Raises ``ValueError`` for bytes that cannot be stored. The caller owes a
-        :meth:`discard` if its transaction does not commit.
-        """
-        raw = self._decode_within_cap(data_b64)
+        """Validate bytes before opening the image transaction."""
+        payload = data_b64.split(",", 1)[1] if data_b64.startswith("data:") else data_b64
+        try:
+            raw = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError) as err:
+            raise ValueError("invalid base64 image data") from err
+        if len(raw) > self.max_bytes:
+            raise ValueError(f"chat image {len(raw)} bytes exceeds cap {self.max_bytes}")
         sha = hashlib.sha256(raw).hexdigest()
         content_type = mime if mime.startswith("image/") else "image/png"
-        rel_path = self._write_content_addressed(sha, content_type, raw)
+        ext = _EXT_BY_MIME.get(content_type, "bin")
         return StagedImage(
             name=name,
             sha256=sha,
-            record=self._row(conversation_id, user_id, sha, content_type, rel_path, len(raw)),
-            path=self.storage_root / rel_path,
+            record={
+                "id": uuid4(),
+                "conversation_id": conversation_id,
+                "user_id": user_id,
+                "sha256": sha,
+                "size_bytes": len(raw),
+                "content_type": content_type,
+                "storage_path": f"{sha[:2]}/{sha}.{ext}",
+            },
+            storage_root=self.storage_root,
             content=raw,
         )
 
     @staticmethod
     def insert_staged(session: Session, images: Sequence[StagedImage]) -> list[ChatImage]:
-        """Insert the rows of staged uploads in the caller's transaction, in order.
-
-        Files are shared by content: since an upload was staged, :meth:`discard` may
-        have removed its file on behalf of another one. It is put back here, and the
-        content stays held until the transaction ends, so a committed row always
-        has its file.
-        """
+        """Save bytes under the same lock as their ownership rows."""
         ChatImageRepository.hold_contents(session, [image.sha256 for image in images])
         rows = []
         for image in images:
-            rows.append(ChatImageRepository.insert_in_session(session, image.record))
-            _write_missing(image.path, image.content)
+            row = ChatImageRepository.insert_in_session(session, image.record)
+            rows.append(row)
+            path = image.storage_root / row.storage_path
+            try:
+                with path.open("rb") as existing:
+                    if existing.read(len(image.content) + 1) == image.content:
+                        continue
+            except FileNotFoundError:
+                pass
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(dir=path.parent, prefix=".upload-") as upload_dir:
+                temporary_path = Path(upload_dir) / path.name
+                with temporary_path.open("wb") as temp:
+                    temp.write(image.content)
+                    temp.flush()
+                    os.fsync(temp.fileno())
+                temporary_path.replace(path)
         return rows
 
     def discard(self, staged: StagedImage) -> None:
-        """Remove a staged file unless a committed row refers to it.
-
-        Another upload of the same bytes may still be on its way. It needs no
-        regard here: :meth:`insert_staged` puts the file back.
-        """
-        self.repository.remove_unreferenced(
-            staged.sha256, lambda: staged.path.unlink(missing_ok=True)
-        )
-
-    @staticmethod
-    def _row(
-        conversation_id: UUID,
-        user_id: UUID,
-        sha: str,
-        content_type: str,
-        storage_path: str,
-        size: int,
-    ) -> dict[str, Any]:
-        return {
-            "id": uuid4(),
-            "conversation_id": conversation_id,
-            "user_id": user_id,
-            "sha256": sha,
-            "size_bytes": size,
-            "content_type": content_type,
-            "storage_path": storage_path,
-        }
+        """Remove a file left by a rollback if nothing committed references it."""
+        storage_path = staged.record["storage_path"]
+        path = staged.storage_root / storage_path
+        if path.is_file():
+            self.repository.remove_unreferenced(
+                staged.sha256, storage_path, lambda: path.unlink(missing_ok=True)
+            )
 
     @staticmethod
     def reference(record, *, name: str, sha: str) -> dict[str, str]:
@@ -167,14 +152,6 @@ class ChatImageStorageService:
             "content_hash": sha,
         }
 
-    def _existing_reference_for(
-        self, *, user_id: UUID, sha: str, name: str
-    ) -> dict[str, str] | None:
-        existing = self.repository.get_by_user_and_sha(user_id, sha)
-        if existing is None:
-            return None
-        return self.reference(existing, name=name, sha=sha)
-
     def load_data_url(self, image_id: UUID, user_id: UUID) -> str | None:
         record = self.repository.get_for_user(image_id, user_id)
         if record is None:
@@ -187,29 +164,3 @@ class ChatImageStorageService:
     def read_bytes(self, record) -> bytes:
         storage_path = record["storage_path"] if isinstance(record, dict) else record.storage_path
         return (self.storage_root / storage_path).read_bytes()
-
-    def _decode_within_cap(self, data_b64: str) -> bytes:
-        raw = self._decode(data_b64)
-        if len(raw) > self.max_bytes:
-            raise ValueError(f"chat image {len(raw)} bytes exceeds cap {self.max_bytes}")
-        return raw
-
-    def _decode(self, data_b64: str) -> bytes:
-        payload = data_b64.split(",", 1)[1] if data_b64.startswith("data:") else data_b64
-        try:
-            return base64.b64decode(payload, validate=True)
-        except (binascii.Error, ValueError) as err:
-            raise ValueError("invalid base64 image data") from err
-
-    def _write_content_addressed(self, sha: str, content_type: str, raw: bytes) -> str:
-        """Write the file unless it is there. Returns its relative path."""
-        ext = _EXT_BY_MIME.get(content_type, "bin")
-        rel = Path(sha[:2]) / f"{sha}.{ext}"
-        _write_missing(self.storage_root / rel, raw)
-        return str(rel).replace("\\", "/")
-
-
-def _write_missing(path: Path, content: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not path.exists():
-        path.write_bytes(content)
