@@ -725,15 +725,19 @@ async def test_a_device_that_left_before_the_call_pauses_the_turn(chat, device):
     assert len(device.received) == 1
 
 
-async def test_a_turn_resumed_while_the_device_is_still_away_waits_again(chat, device):
+async def test_a_device_that_disconnects_after_resume_pauses_again(chat, device):
     generation_id, script = await _device_turn(chat, device)
     script.before_step = _once(lambda: asyncio.ensure_future(device.disconnect()))
     await _run(chat, generation_id, script)
+    assert _pause_reason(chat, generation_id) == DEVICE_PAUSE_REASON
 
     # The device drops out again between the user's click and the worker.
+    await device.connect()
     await resume(chat, generation_id, None)
+    await device.disconnect()
     await _run(chat, generation_id, script)
     assert _pause_reason(chat, generation_id) == DEVICE_PAUSE_REASON
+    assert device.received == []
 
     await device.connect()
     await resume(chat, generation_id, None)
