@@ -4199,7 +4199,7 @@ def _usage_get(endpoint: str) -> dict[str, Any]:
 
 
 def _clear_usage_cache_after_completed_turn() -> None:
-    """Invalidate analytics only after the server completes an AI turn."""
+    """Invalidate analytics after the server saves an AI reply."""
     st.session_state.usage_cache_version = int(st.session_state.get("usage_cache_version", 0)) + 1
     _cached_usage_get_request.clear()
 
@@ -11489,6 +11489,7 @@ def _sync_background_jobs(conversation_id: str) -> None:
     changed = jobs.take_changed_replies(conversation_id)
     if changed:
         _bump_api_cache_version()
+        _clear_usage_cache_after_completed_turn()
         sync_conversation_title_from_server(conversation_id)
     for message_id in changed:
         _load_saved_message(message_id)

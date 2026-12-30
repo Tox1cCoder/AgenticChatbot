@@ -206,10 +206,19 @@ async def test_openai_failure_uses_gemini_fallback_metadata():
     async def handler(request):
         if request.model.name.startswith("openai"):
             raise ConnectionError("openai unavailable")
-        return AIMessage(content="recovered")
+        return AIMessage(
+            content="recovered",
+            usage_metadata={"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+        )
 
-    await middleware.awrap_model_call(_model_request(), handler)
-
+    result = await middleware.awrap_model_call(_model_request(), handler)
+    context = result.response_metadata["context_window"]
+    assert (context["provider"], context["model"]) == ("gemini", "gemini-3-flash-preview")
+    assert (context["input_tokens"], context["output_tokens"], context["total_tokens"]) == (
+        10,
+        5,
+        15,
+    )
     assert middleware.runtime_config.provider == "gemini"
     assert middleware.runtime_config.capabilities == fallback_capabilities
     assert middleware.runtime_config.reasoning_effort == "high"

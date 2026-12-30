@@ -25,7 +25,7 @@ from uuid import UUID
 
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
-from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp, GraphInterrupt
 from langgraph.types import Command
 
@@ -1083,6 +1083,17 @@ class SpecialistFactory:
             *self._inline_generated_images(definition, request, produced),
         ]
         metadata: dict[str, Any] = {"images": images} if images else {}
+        model_reply = next(
+            (message for message in reversed(produced) if isinstance(message, AIMessage)), None
+        )
+        if model_reply is not None:
+            context = model_reply.response_metadata.get("context_window")
+            if isinstance(context, dict):
+                metadata.update(
+                    context_window=context,
+                    provider=context.get("provider"),
+                    model=context.get("model"),
+                )
         if getattr(tool_execution, "mutation_outcome_unknown", False):
             # Travels on the response so the continuation decision can read it
             # without reaching back into middleware that has gone.

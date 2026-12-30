@@ -268,11 +268,13 @@ def test_the_page_changes_as_soon_as_the_work_ends(api):
 
 def test_an_answer_that_arrives_is_shown_once(api):
     page = _send(_open())
+    usage_version = page.session_state["usage_cache_version"]
     _finish(api)
 
     page = _run(_run(_time_passes(page)))
 
     assert _text(page).count("The report is sound.") == 1
+    assert page.session_state["usage_cache_version"] == usage_version + 1
     assert [row["id"] for row in page.session_state["messages"]] == ["u-1", "m-1"]
     assert "\nSend" in _labels(page)
     assert len(api.asked("POST", "/messages/background")) == 1

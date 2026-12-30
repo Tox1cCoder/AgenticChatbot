@@ -41,6 +41,7 @@ from app.ai.hitl_config import (
     calls_requiring_approval,
     resolve_call_identity,
 )
+from app.ai.model_context import build_context_window_usage, resolve_model_context_window
 from app.ai.provider_resilience import (
     AnswerStreamGuard,
     call_with_retry,
@@ -87,6 +88,7 @@ from app.services.tool_execution_receipt_service import (
     execution_key,
     operation_digest,
 )
+from app.usage.normalizers import normalize_provider_usage
 
 logger = logging.getLogger(__name__)
 
@@ -583,7 +585,7 @@ class RuntimeModelMiddleware(AgentMiddleware):
             )
 
         try:
-            return await call_with_retry(
+            response = await call_with_retry(
                 lambda: handler(request),
                 max_retries=self._max_retries,
                 retry_on=_retry_on,
@@ -593,6 +595,18 @@ class RuntimeModelMiddleware(AgentMiddleware):
             if guard.committed and not _is_control_flow(exc):
                 raise provider_stream_interrupted() from exc
             raise
+        config = self.runtime_config
+        message = _attempt_message(response)
+        if config is not None and message is not None:
+            context = config.context_window or resolve_model_context_window(
+                config.provider, config.model
+            ).to_dict()
+            usage = normalize_provider_usage(provider=config.provider, payload=message)
+            message.response_metadata["context_window"] = {
+                **context,
+                **build_context_window_usage(context, usage),
+            }
+        return response
 
     async def _recover(
         self,
@@ -684,8 +698,6 @@ class UsageRecordingMiddleware(AgentMiddleware):
             return await handler(request)
 
         from app.usage import begin_usage_operation, bind_usage_context, current_usage_context
-        from app.usage.normalizers import normalize_provider_usage
-
         config = self._runtime_config_provider()
         provider = getattr(config, "provider", "unknown")
         model = getattr(config, "model", "unknown")

@@ -570,6 +570,11 @@ def test_a_computer_that_left_before_the_call_is_waited_for(stack, room):
     assert ended["status"] == "completed"
     assert room.answer(ended)["content"] == "Saved."
     assert room.effects() == [room.case]
+    usage = room.person.get(f"/usage/conversations/{parked['conversationId']}")
+    assert usage["totals"]["inputTokens"] > 0
+    window = usage["latestContextWindow"]
+    assert window["input_tokens"] > 0
+    assert window["output_tokens"] > 0
 
 
 def _connected(room: Room) -> list:
