@@ -598,7 +598,7 @@ class RuntimeModelMiddleware(AgentMiddleware):
         config = self.runtime_config
         message = _attempt_message(response)
         if config is not None and message is not None:
-            context = config.context_window or resolve_model_context_window(
+            context = getattr(config, "context_window", None) or resolve_model_context_window(
                 config.provider, config.model
             ).to_dict()
             usage = normalize_provider_usage(provider=config.provider, payload=message)
