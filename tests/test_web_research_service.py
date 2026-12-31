@@ -8,6 +8,7 @@ import pytest
 
 from app.ai.research_budget import ResearchBudget
 from app.ai.web_research.contracts import (
+    PageOpenResult,
     ProviderImageCandidate,
     ProviderSource,
     ResearchRequest,
@@ -184,15 +185,14 @@ async def test_open_resolves_source_ids_in_the_same_registry() -> None:
 
         async def open(self, urls, _question, *, query_index: int):
             self.urls = list(urls)
-            return (
-                ProviderSource(
-                    provider="extract",
-                    url=urls[0],
-                    snippet="Focused release evidence.",
-                    rank=1,
-                    query_index=query_index,
-                ),
+            source = ProviderSource(
+                provider="extract",
+                url=urls[0],
+                snippet="Focused release evidence.",
+                rank=1,
+                query_index=query_index,
             )
+            return PageOpenResult(sources=(source,))
 
     text = SequenceTextProvider(
         [[ProviderSource(provider="primary", url="https://docs.test/a", rank=1, query_index=1)]]
@@ -283,7 +283,7 @@ async def test_open_rejects_private_urls_before_provider_call() -> None:
 
         async def open(self, urls, question, *, query_index: int):
             self.calls += 1
-            return ()
+            return PageOpenResult()
 
     opener = Opener()
     session = WebResearchService(resolver=ProviderResolver(openers=(opener,))).new_session(

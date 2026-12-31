@@ -8,9 +8,9 @@ import hashlib
 import inspect
 import logging
 import time
-from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from typing import Any, TypeVar
@@ -33,8 +33,12 @@ from app.core.source_figures import SourceFigureError
 from app.services.web_image_service import downscale_for_model
 
 from .contracts import (
+    EvidenceStatus,
     ImageCandidateRecord,
     ImageSearchTarget,
+    PageOpenFailure,
+    PageOpenResult,
+    PageOutcome,
     ProviderImageCandidate,
     ProviderSource,
     ResearchFailure,
@@ -68,6 +72,39 @@ class PreparedImage:
     #: Identity of the catalog entry this was prepared from, so a recomputed
     #: window can retain it without refetching.
     catalog_key: tuple[str, str]
+
+
+#: Operations that may ask a provider for one page, the first included.
+_MAX_PAGE_ATTEMPTS = 2
+#: Longest passage kept for a page, as ``SourceRecord.snippet`` allows.
+_MAX_SNIPPET_CHARS = 4000
+
+
+@dataclass
+class PageReads:
+    """What this turn asked one page, and how the last failed attempt ended."""
+
+    questions: list[str] = field(default_factory=list)
+    attempts: int = 0
+    failure: PageOutcome | None = None
+
+    def settles(self, question: str) -> bool:
+        """Whether asking again would tell nothing new."""
+        if self.failure is None:
+            return normalize_target_text(question) in self.questions
+        return not self.failure.retryable or self.attempts >= _MAX_PAGE_ATTEMPTS
+
+
+def _unread(url: str, code: str, *, retryable: bool = False) -> PageOutcome:
+    return PageOutcome(
+        requested_url=url[:4096], status="failed", error_code=code, retryable=retryable
+    )
+
+
+def _operation_status(*, found: bool, failed: bool) -> EvidenceStatus:
+    if found:
+        return "partial" if failed else "success"
+    return "failed" if failed else "empty"
 
 
 @dataclass(frozen=True)
@@ -310,7 +347,10 @@ class WebResearchSession:
         self._downloaded_image_bytes = 0
         self._omitted_image_count = 0
         self._closed = False
-        self._opened_urls: set[str] = set()
+        #: Every page a slot was spent on, by address.
+        self._pages: dict[str, PageReads] = {}
+        #: The page the user's message consists of, once it was asked for.
+        self.requested_page: PageOutcome | None = None
         self._visual_intent = "none"
         self._operation_lock = asyncio.Lock()
         #: Candidates whose pixels reached a vision-capable answer attempt. The
@@ -354,6 +394,49 @@ class WebResearchSession:
         mapping = self.source_registry.import_records(records)
         self._text_source_ids.update(mapping.values())
         return mapping
+
+    def snapshot(self) -> dict[str, Any]:
+        """The evidence and what it cost, as plain data for the checkpoint."""
+        return {
+            "operation_index": self._operation_index,
+            "sources": [
+                record.model_dump(mode="json") for record in self.source_registry.records
+            ],
+            "image_only_source_ids": sorted(self._image_only_source_ids),
+            "pages": {
+                url: {
+                    **asdict(reads),
+                    "failure": reads.failure.model_dump(mode="json") if reads.failure else None,
+                }
+                for url, reads in self._pages.items()
+            },
+            "requested_page": (
+                self.requested_page.model_dump(mode="json") if self.requested_page else None
+            ),
+        }
+
+    def restore(self, saved: Mapping[str, Any]) -> None:
+        """Go on from another process's snapshot. Source IDs stay what they were."""
+
+        def outcome(value: Any) -> PageOutcome | None:
+            return PageOutcome.model_validate(value) if value else None
+
+        self._operation_index = int(saved["operation_index"])
+        records = [SourceRecord.model_validate(record) for record in saved["sources"]]
+        self.source_registry.restore(records)
+        self._image_only_source_ids = set(saved["image_only_source_ids"])
+        self._text_source_ids = {
+            record.source_id for record in records
+        } - self._image_only_source_ids
+        self._pages = {
+            url: PageReads(
+                questions=list(reads["questions"]),
+                attempts=int(reads["attempts"]),
+                failure=outcome(reads["failure"]),
+            )
+            for url, reads in saved["pages"].items()
+        }
+        self.requested_page = outcome(saved["requested_page"])
 
     async def _search(self, request: ResearchRequest) -> WebEvidenceBundle:
         # Both image fields are optional in the model-facing tool schema. A
@@ -586,6 +669,8 @@ class WebResearchSession:
                 *image_fetch_failures,
             ),
             providers=tuple(dict.fromkeys((*text_providers, *image_providers))),
+            found=bool(text_records)
+            or any(key in self._prepared_by_key for key in self._latest_candidate_slots),
         )
 
     async def open(self, source_ids_or_urls: Sequence[str], question: str) -> WebEvidenceBundle:
@@ -603,73 +688,147 @@ class WebResearchSession:
 
     @property
     def page_opens_remaining(self) -> int:
-        return max(0, self.limits.max_page_opens - len(self._opened_urls))
+        return max(0, self.limits.max_page_opens - len(self._pages))
+
+    async def open_requested_page(self, url: str, *, timeout: float) -> None:
+        """Read the page the user's message consists of, before anything is looked up."""
+        try:
+            async with asyncio.timeout(timeout):
+                bundle = await self.open([url], "")
+            self.requested_page = bundle.pages[0]
+        except TimeoutError:
+            self.requested_page = _unread(url, "timeout")
 
     async def _open(self, source_ids_or_urls: Sequence[str], question: str) -> WebEvidenceBundle:
         self._operation_index += 1
         operation_index = self._operation_index
-        requested: list[str] = []
-        invalid_source = False
+        outcomes: dict[str, PageOutcome | None] = {}
+        room = self.page_opens_remaining
         for value in source_ids_or_urls:
-            record = self.source_registry.resolve(value)
-            if record is not None:
-                url = str(record.url)
-            else:
-                url = canonicalize_public_url(str(value or "").strip()) or ""
-                invalid_source = invalid_source or not url
-            if url and url not in self._opened_urls and url not in requested:
-                requested.append(url)
-
-        requested = requested[: self.page_opens_remaining]
-        if not requested:
-            return self._bundle(
-                operation_index,
-                failures=(
-                    ResearchFailure(
-                        operation="open",
-                        provider="server",
-                        code="invalid_source" if invalid_source else "page_open_limit",
-                        retryable=False,
-                    ),
-                ),
-            )
-
-        if not self.resolver.openers:
-            return self._bundle(
-                operation_index,
-                failures=(
-                    ResearchFailure(
-                        operation="open",
-                        provider="server",
-                        code="provider_unavailable",
-                        retryable=False,
-                    ),
-                ),
-            )
-
-        self._opened_urls.update(requested)
-        opened, failures, providers = await self._call_chain(
-            self.resolver.openers,
-            operation="open",
-            invoke=lambda provider: provider.open(requested, question, query_index=operation_index),
-        )
-        self.source_registry.admit(tuple(opened))
-        opened_ids: list[str] = []
-        for candidate in opened:
-            record = self.source_registry.resolve(candidate.url)
-            if record is None:
+            asked = str(value or "").strip()
+            record = self.source_registry.resolve(asked)
+            url = canonicalize_public_url(str(record.url) if record else asked)
+            if url is None:
+                outcomes[asked] = _unread(asked or "(empty)", "invalid_source")
                 continue
-            self.source_registry.mark_opened(record.source_id, snippet=candidate.snippet)
-            # Not admit()'s delta, which by definition excludes a page an
-            # earlier search already admitted -- and that is the usual case
-            # here, since the model opens an S# it was shown.
-            if record.source_id not in opened_ids:
-                opened_ids.append(record.source_id)
+            if url in outcomes:
+                continue
+            reads = self._pages.get(url)
+            if reads is not None and reads.settles(question):
+                outcomes[url] = self._known_outcome(url, reads)
+            elif reads is None and room == 0:
+                outcomes[url] = _unread(url, "page_open_limit")
+            else:
+                room -= reads is None
+                outcomes[url] = None
+
+        pending = [url for url, outcome in outcomes.items() if outcome is None]
+        providers: tuple[str, ...] = ()
+        if pending and not self.resolver.openers:
+            outcomes.update({url: _unread(url, "provider_unavailable") for url in pending})
+        elif pending:
+            read, providers = await self._read_pages(pending, question, operation_index)
+            outcomes.update(read)
+
+        pages = tuple(outcome for outcome in outcomes.values() if outcome is not None)
+        unread = [page for page in pages if page.status == "failed"]
         return self._bundle(
             operation_index,
-            operation_source_ids=tuple(opened_ids),
-            failures=failures,
+            operation_source_ids=tuple(
+                dict.fromkeys(page.source_id for page in pages if page.source_id)
+            ),
+            failures=tuple(
+                dict.fromkeys(
+                    ResearchFailure(
+                        operation="open",
+                        provider=providers[-1] if page.requested_url in pending and providers
+                        else "server",
+                        code=page.error_code or "provider_error",
+                        retryable=bool(page.retryable),
+                    )
+                    for page in unread
+                )
+            ),
             providers=providers,
+            pages=pages,
+            found=len(unread) < len(pages),
+        )
+
+    def _known_outcome(self, url: str, reads: PageReads) -> PageOutcome:
+        if reads.failure is not None:
+            return reads.failure.model_copy(update={"retryable": False})
+        record = self.source_registry.resolve(url)
+        return PageOutcome(
+            requested_url=url, status="reused", source_id=record.source_id if record else None
+        )
+
+    async def _read_pages(
+        self, urls: list[str], question: str, operation_index: int
+    ) -> tuple[dict[str, PageOutcome], tuple[str, ...]]:
+        """Ask the providers for ``urls``, and account for every one of them."""
+        for url in urls:
+            self._pages.setdefault(url, PageReads()).attempts += 1
+        result, failures, providers = await self._call_chain(
+            self.resolver.openers,
+            operation="open",
+            invoke=lambda provider: provider.open(urls, question, query_index=operation_index),
+        )
+        if not isinstance(result, PageOpenResult):
+            reason = failures[-1]
+            result = PageOpenResult(
+                failed=tuple(
+                    PageOpenFailure(url=url, code=reason.code, retryable=reason.retryable)
+                    for url in urls
+                )
+            )
+        found = {canonicalize_public_url(source.url): source for source in result.sources}
+        failed = {canonicalize_public_url(failure.url): failure for failure in result.failed}
+        missing = [url for url in urls if url not in found and url not in failed]
+        strangers = [url for url in found if url not in urls]
+        if len(missing) == 1 and len(strangers) == 1:
+            # One page asked for, one page returned under another address: a redirect.
+            found[missing[0]] = found[strangers[0]]
+
+        outcomes: dict[str, PageOutcome] = {}
+        for url in urls:
+            source = found.get(url)
+            reads = self._pages[url]
+            if source is not None and source.snippet:
+                outcomes[url] = self._admit_page(url, source)
+                reads.questions.append(normalize_target_text(question))
+                reads.failure = None
+                continue
+            if source is not None:
+                outcome = _unread(url, "no_content")
+            elif (failure := failed.get(url)) is not None:
+                outcome = _unread(url, failure.code, retryable=failure.retryable)
+            else:
+                outcome = _unread(url, "not_returned")
+            if outcome.retryable and reads.attempts >= _MAX_PAGE_ATTEMPTS:
+                outcome = outcome.model_copy(update={"retryable": False})
+            outcomes[url] = outcome
+            # A page that was read before stays read, whatever became of this question.
+            if not reads.questions:
+                reads.failure = outcome
+        return outcomes, providers
+
+    def _admit_page(self, url: str, source: ProviderSource) -> PageOutcome:
+        """Make a page that was read evidence, under the address it was asked for."""
+        self.source_registry.admit((source.model_copy(update={"url": url}),))
+        record = self.source_registry.resolve(url)
+        if record is None:
+            return _unread(url, "source_quota_exhausted")
+        snippet = source.snippet or ""
+        if record.status == "opened" and record.snippet and record.snippet not in snippet:
+            # Another question about a page already read. The new passages lead.
+            snippet = f"{snippet}\n\n{record.snippet}"[:_MAX_SNIPPET_CHARS]
+        self.source_registry.mark_opened(record.source_id, snippet=snippet)
+        reached = canonicalize_public_url(source.url)
+        return PageOutcome(
+            requested_url=url,
+            resolved_url=reached if reached != url else None,
+            status="opened",
+            source_id=record.source_id,
         )
 
     def _merge_candidates(
@@ -1635,19 +1794,20 @@ class WebResearchSession:
         visual_intent: VisualIntent | None = None,
         failures: tuple[ResearchFailure, ...] = (),
         providers: tuple[str, ...] = (),
+        pages: tuple[PageOutcome, ...] = (),
+        found: bool = False,
     ) -> WebEvidenceBundle:
         if visual_intent is not None and (
             self._visual_intent == "none" or visual_intent == "gallery"
         ):
             self._visual_intent = visual_intent
-        sources = self.source_registry.records
-        status = "success" if sources and not failures else "partial" if sources else "failed"
         return WebEvidenceBundle(
-            status=status,
+            status=_operation_status(found=found, failed=bool(failures)),
             mode=self.mode,
             visual_intent=self._visual_intent,
             operation_index=operation_index,
-            sources=sources,
+            sources=self.source_registry.records,
+            pages=pages,
             images=tuple(prepared.record for prepared in self.prepared_images.values()),
             operation_source_ids=operation_source_ids,
             failures=failures,

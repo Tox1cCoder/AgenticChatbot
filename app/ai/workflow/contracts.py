@@ -190,6 +190,9 @@ class OutcomeProvenance(BaseModel):
     #: The answering specialist had a web research session, so a route that
     #: requires web evidence can hold this answer to it.
     web_research_available: bool = False
+    #: The message was only a link, and the page behind it could not be read.
+    #: An honest answer to that has nothing to cite.
+    requested_page_unread: bool = False
 
 
 class ResponseOutcome(BaseModel):

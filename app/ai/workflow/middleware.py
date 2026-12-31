@@ -18,18 +18,19 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, NotRequired
 from uuid import UUID, uuid4
 
 from langchain.agents.middleware import (
     AgentMiddleware,
+    AgentState,
     ModelCallLimitMiddleware,
     ToolCallLimitMiddleware,
 )
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.runnables.config import var_child_runnable_config
 from langgraph.errors import GraphBubbleUp, GraphInterrupt
-from langgraph.types import interrupt
+from langgraph.types import Command, interrupt
 from pydantic import ValidationError
 
 from app.ai.client_runtime_tools import get_active_client_runtime_session
@@ -54,6 +55,7 @@ from app.ai.tool_context import tool_execution_context
 from app.ai.tool_effects import may_write
 from app.ai.tool_error_policy import FailureEffect
 from app.ai.tool_execution import (
+    SERVER_ONLY_WEB_TOOL_NAMES,
     TOOL_LOADING_TOOLS,
     build_rejected_tool_artifacts,
     ensure_agent_tool_map,
@@ -769,14 +771,77 @@ class RequestBudgetMiddleware(AgentMiddleware):
         return await handler(request)
 
 
-class WebEvidenceMiddleware(AgentMiddleware):
-    """Attach the latest validated web evidence for the resolved model attempt."""
+def _publish_web_progress(*, completed: bool) -> None:
+    """Tell the client about a page the server opens without a model's tool call."""
+    writer = _stream_writer()
+    if writer is not None:
+        writer({"type": "web_progress", "completed": completed})
 
-    def __init__(self, *, session: Any) -> None:
+
+def _latest_evidence(
+    current: dict[str, Any] | None, new: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """Of two snapshots of one session, the later. Parallel calls each write one."""
+    if not current or not new:
+        return new or current
+    return new if new["operation_index"] >= current["operation_index"] else current
+
+
+class _WebEvidenceState(AgentState):
+    web_evidence: NotRequired[Annotated[dict[str, Any] | None, _latest_evidence]]
+
+
+@dataclass(frozen=True)
+class RequestedPage:
+    """The page the user's message consists of, and how long reading it may take."""
+
+    url: str
+    timeout: float
+
+
+class WebEvidenceMiddleware(AgentMiddleware):
+    """Keep this turn's web evidence, and show it to each model attempt.
+
+    The session lives in one process. Its evidence goes to the checkpoint with the
+    tool result it belongs to, so a run resumed elsewhere still knows what ``S1`` is.
+    """
+
+    state_schema = _WebEvidenceState
+
+    def __init__(self, *, session: Any, requested_page: RequestedPage | None = None) -> None:
         super().__init__()
         self._session = session
+        self._requested_page = requested_page
+        self._restored = False
+
+    def _restore(self, state: Any) -> None:
+        """Take over what an earlier process gathered, before anything adds to it."""
+        saved = (state or {}).get("web_evidence")
+        if saved and not self._restored:
+            self._session.restore(saved)
+        self._restored = True
+
+    async def abefore_model(self, state: Any, runtime: Any = None) -> dict[str, Any] | None:
+        self._restore(state)
+        page = self._requested_page
+        if page is None or self._session.requested_page is not None:
+            return None
+        _publish_web_progress(completed=False)
+        await self._session.open_requested_page(page.url, timeout=page.timeout)
+        _publish_web_progress(completed=True)
+        return {"web_evidence": self._session.snapshot()}
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        self._restore(getattr(request, "state", None))
+        answer = await handler(request)
+        if request.tool_call["name"] not in SERVER_ONLY_WEB_TOOL_NAMES or not isinstance(
+            answer, ToolMessage
+        ):
+            return answer
+        return Command(update={"messages": [answer], "web_evidence": self._session.snapshot()})
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        self._restore(getattr(request, "state", None))
         messages = inject_latest_web_evidence(list(request.messages), self._session)
         return await handler(request.override(messages=messages))
 
@@ -1595,6 +1660,7 @@ def build_specialist_middleware(
     worker_tool_scope: WorkerToolScopeMiddleware | None = None,
     preflight: PreflightCallable | None = None,
     web_research_session: Any = None,
+    requested_page: RequestedPage | None = None,
     answer_visibility: AnswerVisibilityMiddleware | None = None,
     usage_transform: Callable[[Any, Any], Any] | None = None,
     loaded_tools: LoadedToolsMiddleware | None = None,
@@ -1634,7 +1700,9 @@ def build_specialist_middleware(
     if loaded_tools is not None:
         stack.append(loaded_tools)
     if web_research_session is not None:
-        stack.append(WebEvidenceMiddleware(session=web_research_session))
+        stack.append(
+            WebEvidenceMiddleware(session=web_research_session, requested_page=requested_page)
+        )
 
     if budget is not None:
         stack.append(budget)

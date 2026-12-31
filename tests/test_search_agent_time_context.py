@@ -135,7 +135,7 @@ def test_the_search_prompt_states_the_product_tool_contract():
     assert "Express the user's goal as a concrete objective." in prompt
     assert 'freshness="recent"' in prompt
     assert 'freshness="as_of"' in prompt
-    assert "Search first. Open promising URLs" in prompt
+    assert "Start with the addresses the user gave" in prompt
     assert "Every web_open call must include the exact question to extract." in prompt
     assert "do not repeat an unchanged query" in prompt
 

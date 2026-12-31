@@ -1,5 +1,16 @@
-import pytest
+from types import SimpleNamespace
+from uuid import uuid4
 
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import START, MessagesState, StateGraph
+
+from app.ai.web_research.contracts import PageOpenResult, ProviderSource
+from app.ai.web_research.providers import ProviderFailure, ProviderResolver
+from app.ai.web_research.service import WebResearchService
+from app.ai.web_tools import create_web_open_tool, create_web_search_tool
+from app.ai.workflow.finalization import OutputValidator
 from app.services.event_streaming.events import (
     ANSWER_ATTEMPT_KEY,
     ANSWER_VISIBILITY_KEY,
@@ -12,6 +23,16 @@ from app.services.event_streaming.graph_public_projection import (
     flush_answer_text,
     publishes_answer_at_terminal,
 )
+from app.services.event_streaming.langchain_v3 import V3ProtocolTranslator
+from tests.test_specialist_subgraph_execution import _factory, _request, scripted_model
+
+pytestmark = pytest.mark.usefixtures("no_tracing")
+
+
+@pytest.fixture
+def no_tracing(monkeypatch):
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
 
 
 def _projector() -> GraphPublicStreamProjector:
@@ -622,3 +643,223 @@ def test_fallback_progress_does_not_depend_on_the_language_of_the_question(user_
         return next(e.data["text"] for e in events if e.type == "answer_preview")
 
     assert progress(user_text) == progress("price of gold")
+
+
+# ----------------------------------------------------------------------
+# a message that is only a link: that page is opened before anything else
+# ----------------------------------------------------------------------
+
+PAGE = "https://forum.test/thread?id=7"
+_NO_APPROVAL = {"master_enabled": True}
+
+
+class _Web:
+    """Search returns an unrelated article. The opener returns the page, or a failure."""
+
+    name = "tavily"
+    health_key = "tavily:test"
+
+    def __init__(self, failure: str | None = None) -> None:
+        self.failure = failure
+        self.calls: list[tuple[str, object]] = []
+
+    async def search(self, request, *, query_index):
+        self.calls.append(("search", request.query))
+        source = ProviderSource(
+            provider="tavily",
+            url="https://news.test/other",
+            snippet="An unrelated article",
+            rank=1,
+            query_index=query_index,
+        )
+        return (source,)
+
+    async def open(self, urls, question, *, query_index):
+        self.calls.append(("open", list(urls)))
+        if self.failure:
+            raise ProviderFailure(self.failure, provider="tavily", retryable=False)
+        return PageOpenResult(
+            sources=tuple(
+                ProviderSource(
+                    provider="tavily",
+                    url=url,
+                    snippet="The thread asks for a book.",
+                    rank=1,
+                    query_index=query_index,
+                )
+                for url in urls
+            )
+        )
+
+
+class _WebService(WebResearchService):
+    """The real service, whose sessions reach the scripted provider."""
+
+    def __init__(self, web: _Web) -> None:
+        super().__init__()
+        self._web = web
+
+    def new_session(self, *args, **kwargs):
+        kwargs["resolver"] = ProviderResolver(text=(self._web,), openers=(self._web,))
+        return super().new_session(*args, **kwargs)
+
+
+def _agent(web: _Web, *answers, tools=None):
+    model = scripted_model(list(answers))
+    offered = [create_web_search_tool(), create_web_open_tool()] if tools is None else tools
+    return model, _factory(model, tools=offered, web_research_service=_WebService(web))
+
+
+def _link_request(text: str = PAGE, **state):
+    decision = SimpleNamespace(requires_web=True, research_mode="quick")
+    return _request(
+        messages=[HumanMessage(content=text)],
+        hitl_policy=_NO_APPROVAL,
+        state={"routing_decision": decision, **state},
+        # The search budget of a conversation outlives a test.
+        user_id=str(uuid4()),
+        conversation_id=str(uuid4()),
+    )
+
+
+def _seen(model, call: int = 0) -> str:
+    return " ".join(str(message.content) for message in model.model_inputs[call])
+
+
+async def test_a_link_is_opened_before_the_model_is_asked_and_is_cited():
+    web = _Web()
+    model, factory = _agent(web, AIMessage(content="It asks for a book [[source:S1]]."))
+
+    outcome = await factory.invoke(_link_request(f"  {PAGE}&utm_source=mail#top\n"))
+
+    assert web.calls == [("open", [PAGE])]
+    assert "The thread asks for a book." in _seen(model)
+    assert [source["url"] for source in outcome.provenance.web_sources] == [PAGE]
+    assert PAGE in outcome.response.message.content
+    produced = outcome.provenance.private_messages
+    assert not any(isinstance(message, ToolMessage) for message in produced)
+
+
+async def test_the_page_stays_the_source_when_the_model_also_searches():
+    web = _Web()
+    search = {"query": "fantasy books", "objective": "find more"}
+    model, factory = _agent(
+        web,
+        AIMessage(content="", tool_calls=[{"id": "c1", "name": "web_search", "args": search}]),
+        AIMessage(content="It asks for a book [[source:S1]]. Elsewhere [[source:S2]]."),
+    )
+
+    outcome = await factory.invoke(_link_request())
+
+    assert [call[0] for call in web.calls] == ["open", "search"]
+    urls = [source["url"] for source in outcome.provenance.web_sources]
+    assert urls == [PAGE, "https://news.test/other"]
+
+
+async def test_a_page_that_cannot_be_read_is_admitted_and_may_be_the_whole_answer():
+    web = _Web(failure="timeout")
+    model, factory = _agent(web, AIMessage(content="I could not open that page: it timed out."))
+    request = _link_request()
+
+    outcome = await factory.invoke(request)
+
+    assert PAGE in _seen(model)
+    assert "(timeout)" in _seen(model)
+    assert model.call_count == 1
+    published = await OutputValidator().validate(outcome, request.state)
+    assert published.response.message.content == "I could not open that page: it timed out."
+
+
+@pytest.mark.parametrize(
+    ("text", "state"),
+    [
+        (f"What does {PAGE} say?", {}),
+        ("https://127.0.0.1/admin", {}),
+        (PAGE, {"execution_epoch": 1}),
+    ],
+)
+async def test_nothing_is_opened_without_a_bare_public_link_in_the_first_epoch(text, state):
+    web = _Web()
+    _, factory = _agent(web, AIMessage(content="Hello."))
+
+    await factory.invoke(_link_request(text, **state))
+
+    assert web.calls == []
+
+
+async def test_a_client_only_turn_never_calls_a_server_provider():
+    """Its agent is offered no server web tool, whatever the message is."""
+    web = _Web()
+    _, factory = _agent(web, AIMessage(content="I have no web access here."), tools=[])
+
+    await factory.invoke(_link_request())
+
+    assert web.calls == []
+
+
+async def test_a_page_is_not_opened_past_an_approval_rule(monkeypatch):
+    web = _Web()
+    _, factory = _agent(web, AIMessage(content="Hello."))
+    monkeypatch.setattr(
+        "app.ai.workflow.specialists.calls_requiring_approval", lambda calls, **_: {calls[0]["id"]}
+    )
+
+    await factory.invoke(_link_request())
+
+    assert web.calls == []
+
+
+async def test_reading_a_link_is_announced_once_and_lets_the_draft_show():
+    writer = [{"type": "web_progress", "completed": done} for done in (False, True)]
+    translator = V3ProtocolTranslator()
+    raw = [
+        {"type": "event", "method": "custom", "params": {"namespace": [], "data": data}}
+        for data in writer
+    ]
+    context = StreamProjectionContext(user_text=PAGE)
+    events = [event for item in raw for event in translator.translate(item)]
+
+    public = _public([*events, _delta("The thread", "draft", "a1")], context)
+
+    assert [(event.type, event.data.get("phase")) for event in public] == [
+        ("answer_preview", "progress"),
+        ("answer_preview", None),
+    ]
+    assert public[1].data["text"] == "The thread"
+
+
+async def test_a_run_resumed_elsewhere_keeps_the_page_and_the_numbering():
+    """The first process dies between a search and the next model call."""
+    web = _Web()
+    search = {"query": "fantasy books", "objective": "find more"}
+    lost = AIMessage(
+        content="", tool_calls=[{"id": "c1", "name": "web_search", "args": search}]
+    )
+    config = {"configurable": {"thread_id": "t"}}
+    saver = InMemorySaver()
+
+    request = _link_request()
+
+    async def run(model_factory, payload):
+        _, factory = model_factory
+
+        async def chat_agent(state):
+            outcome = await factory.invoke(request)
+            return {"messages": [AIMessage(content=outcome.response.message.content)]}
+
+        builder = StateGraph(MessagesState)
+        builder.add_node("chat_agent", chat_agent)
+        builder.add_edge(START, "chat_agent")
+        graph = builder.compile(checkpointer=saver)
+        return await graph.ainvoke(payload, config=config, durability="sync")
+
+    with pytest.raises(AssertionError, match="exhausted"):
+        await run(_agent(web, lost), {"messages": [HumanMessage(content=PAGE)]})
+    assert [call[0] for call in web.calls] == ["open", "search"]
+
+    model, factory = _agent(web, AIMessage(content="A [[source:S1]] and B [[source:S2]]."))
+    result = await run((model, factory), None)
+
+    assert [call[0] for call in web.calls] == ["open", "search"], "nothing is looked up twice"
+    answer = result["messages"][-1].content
+    assert answer.index(PAGE) < answer.index("https://news.test/other")

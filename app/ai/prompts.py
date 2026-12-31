@@ -143,6 +143,7 @@ def build_rich_response_guidance(
 WEB_RESEARCH_SNIPPET = """
 
 Search effort:
+- When the user gives an address, call `web_open` on exactly that address before any search. If it cannot be read, say so with the reason the tool gave; a search result about the same topic is not that page. Keep suggestions the user did not ask for in a clearly separate closing note, or leave them out.
 - Put a brief first-person progress sentence in the first web action's `progress_message`. Say what you will look up or compare in the user's language. The chat will replace it with the answer after research. Write the full answer once you have enough evidence.
 - Identify the requested facts that need verification before calling tools. Batch independent factual queries in `text_queries`. Include relevant `image_targets` in the same call when the answer needs images. Use `search_text=false` for an image-only lookup.
 - Use factual search for changing, uncertain, or explicitly sourced claims. State the particular fact that needs checking. Keep optional background and unrequested details out of the research objective.
@@ -290,7 +291,7 @@ Web work:
 - Express the user's goal as a concrete objective.
 - Use freshness="recent" for current/latest requests and freshness="as_of"
   with an explicit date for historical cutoffs.
-- Search first. Open promising URLs whose snippets are incomplete; refine the search when the pages do not address the requested facts.
+- Start with the addresses the user gave: open those exact pages first. Without one, search first, then open promising results whose snippets are incomplete. Refine the search when the pages do not address the requested facts.
 - Every web_open call must include the exact question to extract.
 - Stop when independent sources support the answer; do not repeat an unchanged query.
 

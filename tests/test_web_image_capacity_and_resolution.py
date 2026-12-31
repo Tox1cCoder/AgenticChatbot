@@ -17,6 +17,7 @@ import pytest
 
 from app.ai.research_budget import ResearchBudget
 from app.ai.web_research.contracts import (
+    PageOpenResult,
     ProviderImageCandidate,
     ProviderSource,
     ResearchRequest,
@@ -725,7 +726,7 @@ async def test_a_deliberate_open_still_fits_once_the_catalog_is_full() -> None:
         health_key = "tavily:test"
 
         async def open(self, urls, question, *, query_index: int):
-            return tuple(
+            return PageOpenResult(sources=tuple(
                 ProviderSource(
                     provider="tavily",
                     url=url,
@@ -735,7 +736,7 @@ async def test_a_deliberate_open_still_fits_once_the_catalog_is_full() -> None:
                     query_index=query_index,
                 )
                 for rank, url in enumerate(urls, start=1)
-            )
+            ))
 
     service = WebResearchService(
         resolver=ProviderResolver(

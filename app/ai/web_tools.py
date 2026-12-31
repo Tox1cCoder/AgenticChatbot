@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any, Literal
+import re
+from typing import Annotated, Any, Literal
 
 from langchain_core.tools import StructuredTool
-from pydantic import AnyHttpUrl, BaseModel, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator, model_validator
 
 from .tool_context import get_tool_context
 from .tool_scope import is_client_only_scope
-from .web_query_contract import WebSearchRequest
+from .web_query_contract import WEB_QUERY_MAX_CHARS, WebSearchRequest
 from .web_research.contracts import (
     MAX_IMAGE_TARGETS,
     MIN_IMAGE_TARGETS,
@@ -19,11 +20,15 @@ from .web_research.contracts import (
     ResearchRequest,
     TextQuery,
     validate_image_request,
+    validate_text_queries,
 )
+from .web_research.source_registry import canonicalize_public_url
 
 logger = logging.getLogger(__name__)
 
 WEB_SEARCH_DESCRIPTION = (
+    "Find pages you do not know yet. For an address the user gave, use web_open on it "
+    "instead. "
     "Retrieve text evidence and images together in one call. Plan the answer's "
     "factual questions and visual subjects before retrieval. State a concrete query "
     "and objective. "
@@ -71,11 +76,14 @@ WEB_SEARCH_DESCRIPTION = (
 )
 
 WEB_OPEN_DESCRIPTION = (
-    "Read specific sources to answer one exact question. Pass S# IDs returned by "
-    "web_search, or public page URLs, plus the question to extract. Returns "
-    "bounded source-addressed evidence. Open only pages whose search snippets "
-    "were insufficient. Check page_opens_remaining in the last web result. "
-    "Prioritize that many URLs and skip web_open when it is zero."
+    "Read specific pages to answer one exact question. When the user gives an "
+    "address, open that exact address first, before any search. Otherwise open a "
+    "search result whose snippet was insufficient, by its S# ID. pages reports "
+    "each requested page: opened, reused from this turn, or failed with an "
+    "error_code. Evidence is listed under sources. If a page the user asked for "
+    "failed, say so and why; do not present other pages as its content. "
+    "page_opens_remaining says how many new pages this turn can still open. "
+    "Asking another question about a page already opened is free."
 )
 
 
@@ -88,9 +96,14 @@ _PROGRESS_MESSAGE_DESCRIPTION = (
 
 class ProductWebSearchInput(WebSearchRequest):
     progress_message: str | None = Field(default=None, description=_PROGRESS_MESSAGE_DESCRIPTION)
-    mode: Literal["quick", "agentic"] = Field(
-        default="quick",
-        description="Requested depth; server policy owns the actual turn mode.",
+    query: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=WEB_QUERY_MAX_CHARS,
+        description=(
+            "The search query, written as you would type it into a search engine. "
+            "Omit it when text_queries or an image-only lookup says what to find."
+        ),
     )
     search_text: bool = Field(
         default=True,
@@ -138,17 +151,20 @@ class ProductWebSearchInput(WebSearchRequest):
         ),
     )
 
-    @field_validator("image_query", mode="before")
+    @field_validator("query", "image_query", mode="before")
     @classmethod
-    def blank_image_query_is_absent(cls, value: Any) -> Any:
+    def blank_query_is_absent(cls, value: Any) -> Any:
         # Some models fill every optional string; "" would fail min_length and
-        # cost a tool round for a value that means "no single image query".
+        # cost a tool round for a value that means "no such query".
         if isinstance(value, str) and not value.strip():
             return None
         return value
 
     @model_validator(mode="after")
-    def validate_images(self) -> ProductWebSearchInput:
+    def validate_subject(self) -> ProductWebSearchInput:
+        if self.search_text and not (self.query or self.text_queries):
+            raise ValueError("a text search needs query or text_queries")
+        validate_text_queries(self.text_queries, search_text=self.search_text)
         validate_image_request(
             self.image_targets,
             self.image_query,
@@ -158,12 +174,26 @@ class ProductWebSearchInput(WebSearchRequest):
         return self
 
 
+_SOURCE_ID = re.compile(r"S[1-9][0-9]*")
+
+
+def _page_reference(value: str) -> str:
+    if _SOURCE_ID.fullmatch(value) or canonicalize_public_url(value):
+        return value
+    raise ValueError("use an S# from web_search, or the full public http(s) address of a page")
+
+
+PageReference = Annotated[
+    str, Field(min_length=1, max_length=2048), AfterValidator(_page_reference)
+]
+
+
 class WebOpenInput(BaseModel):
     progress_message: str | None = Field(default=None, description=_PROGRESS_MESSAGE_DESCRIPTION)
-    urls: list[str | AnyHttpUrl] = Field(
+    urls: list[PageReference] = Field(
         min_length=1,
         max_length=10,
-        description="S# source IDs or public pages to read.",
+        description="S# source IDs or full http(s) addresses of the pages to read.",
     )
     question: str = Field(
         min_length=3,
@@ -174,8 +204,8 @@ class WebOpenInput(BaseModel):
 
 def create_web_search_tool(*, tool_scope: str | None = None) -> StructuredTool:
     async def search(
-        query: str,
         objective: str,
+        query: str | None = None,
         freshness: str = "timeless",
         topic: str = "general",
         start_date: Any = None,
@@ -183,7 +213,6 @@ def create_web_search_tool(*, tool_scope: str | None = None) -> StructuredTool:
         locale: str | None = None,
         include_domains: list[str] | None = None,
         max_results: int = 5,
-        mode: str = "quick",
         search_text: bool = True,
         text_queries: Any = (),
         visual_intent: str = "none",
@@ -198,7 +227,7 @@ def create_web_search_tool(*, tool_scope: str | None = None) -> StructuredTool:
         if session is None:
             return _unavailable("web_search")
         request = ResearchRequest(
-            query=query,
+            query=query or _subject(objective, text_queries, image_query, image_targets),
             objective=objective,
             mode=session.mode,
             freshness=freshness,
@@ -227,9 +256,16 @@ def create_web_search_tool(*, tool_scope: str | None = None) -> StructuredTool:
     )
 
 
+def _subject(objective: str, text_queries: Any, image_query: str | None, targets: Any) -> str:
+    """What a search without a primary query is about, as its record and budget name it."""
+    parts = [*(text_queries or ()), image_query or "", *(target.query for target in targets or ())]
+    subject = "; ".join(part for part in parts if part)[:WEB_QUERY_MAX_CHARS]
+    return subject if len(subject) >= 3 else objective[:WEB_QUERY_MAX_CHARS]
+
+
 def create_web_open_tool(*, tool_scope: str | None = None) -> StructuredTool:
     async def open_sources(
-        urls: list[Any], question: str, progress_message: str | None = None
+        urls: list[str], question: str, progress_message: str | None = None
     ) -> str:
         denied = _denied_in_client_only("web_open", tool_scope)
         if denied is not None:
@@ -237,7 +273,7 @@ def create_web_open_tool(*, tool_scope: str | None = None) -> StructuredTool:
         session = get_tool_context().web_research_session
         if session is None:
             return _unavailable("web_open")
-        bundle = await session.open([str(value) for value in urls], question)
+        bundle = await session.open(urls, question)
         log_web_tool_call("web_open", outcome=bundle.status)
         return _project(bundle, session)
 
@@ -257,6 +293,14 @@ _SOURCE_EXCERPT_CHARS = 3000
 _TOTAL_EXCERPT_CHARS = 12000
 
 
+_RESULT_STATUS = {
+    "success": "success",
+    "partial": "partial",
+    "empty": "no_results",
+    "failed": "error",
+}
+
+
 def _project(bundle: Any, session: Any) -> str:
     """Expose public source evidence; candidate metadata remains session-private."""
 
@@ -272,8 +316,11 @@ def _project(bundle: Any, session: Any) -> str:
         )
         excerpt_limits[source.source_id] = limit
         excerpt_room -= limit
+    pages = [page.model_dump(exclude_none=True) for page in bundle.pages]
     payload = {
         "status": bundle.status,
+        "result_status": _RESULT_STATUS[bundle.status],
+        **({"pages": pages} if pages else {}),
         "mode": bundle.mode,
         "operation_index": bundle.operation_index,
         "searches_used": max(0, int(session.budget.search_calls)),

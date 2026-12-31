@@ -5,7 +5,7 @@ from __future__ import annotations
 import ipaddress
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from .contracts import ProviderSource, SourceRecord
 
@@ -50,7 +50,8 @@ def canonicalize_public_url(url: str) -> str | None:
     if ":" in host:
         host = f"[{host}]"
     netloc = host if port is None or default_port else f"{host}:{port}"
-    path = parsed.path or "/"
+    # Escaped, so that an address and the escaped form pydantic gives it are one key.
+    path = quote(parsed.path or "/", safe="/%:@!$&'()*+,;=~")
     if path != "/":
         path = path.rstrip("/") or "/"
     query = urlencode(
@@ -145,8 +146,16 @@ class SourceRegistry:
                 "snippet": snippet if snippet is not None else record.snippet,
             }
         )
-        self._by_url[str(record.url)] = updated
+        key = next(url for url, known in self._by_url.items() if known is record)
+        self._by_url[key] = updated
         return updated
+
+    def restore(self, records: Iterable[SourceRecord]) -> None:
+        """Take over another registry's records, with the IDs they already have."""
+        self._by_url = OrderedDict(
+            (canonicalize_public_url(str(record.url)) or str(record.url), record)
+            for record in records
+        )
 
     def import_records(self, records: Iterable[SourceRecord]) -> dict[str, str]:
         mapping: dict[str, str] = {}
@@ -166,6 +175,8 @@ class SourceRegistry:
             )
             imported = self.resolve(str(record.url))
             if imported is not None:
+                if record.status == "opened" and imported.status != "opened":
+                    self.mark_opened(imported.source_id)
                 mapping[record.source_id] = imported.source_id
         return mapping
 

@@ -18,7 +18,13 @@ from app.ai.web_query_contract import (
     tavily_search_args,
 )
 
-from .contracts import ProviderImageCandidate, ProviderSource, ResearchRequest
+from .contracts import (
+    PageOpenFailure,
+    PageOpenResult,
+    ProviderImageCandidate,
+    ProviderSource,
+    ResearchRequest,
+)
 from .source_registry import canonicalize_public_url
 
 logger = logging.getLogger(__name__)
@@ -70,7 +76,7 @@ class PageOpenProvider(Protocol):
 
     async def open(
         self, urls: Sequence[str], question: str, *, query_index: int
-    ) -> tuple[ProviderSource, ...]: ...
+    ) -> PageOpenResult: ...
 
 
 class ProviderResolver:
@@ -316,6 +322,17 @@ def _deduplicate_candidates(
     return tuple(unique)
 
 
+def _page_failure(raw: dict[str, Any]) -> PageOpenFailure:
+    """A failed page with a code of ours. The provider's own words stay here."""
+    said = str(raw.get("error") or "").lower()
+    timed_out = "timeout" in said or "timed out" in said
+    return PageOpenFailure(
+        url=str(raw["url"])[:4096],
+        code="timeout" if timed_out else "fetch_failed",
+        retryable=timed_out,
+    )
+
+
 class TavilyPageOpenProvider:
     name = "tavily"
 
@@ -325,17 +342,12 @@ class TavilyPageOpenProvider:
 
     async def open(
         self, urls: Sequence[str], question: str, *, query_index: int
-    ) -> tuple[ProviderSource, ...]:
-        payload = await _payload(
-            self.tool,
-            {
-                "urls": list(urls),
-                "query": question,
-                "chunks_per_source": 3,
-                "include_images": False,
-            },
-            provider=self.name,
-        )
+    ) -> PageOpenResult:
+        args: dict[str, Any] = {"urls": list(urls), "include_images": False}
+        if question:
+            # Only the passages that answer it. Without a question, the page.
+            args |= {"query": question, "chunks_per_source": 3}
+        payload = await _payload(self.tool, args, provider=self.name)
         records: list[ProviderSource] = []
         for rank, raw in enumerate(payload.get("results") or (), start=1):
             if not isinstance(raw, dict) or not raw.get("url"):
@@ -351,7 +363,14 @@ class TavilyPageOpenProvider:
                     query_index=query_index,
                 )
             )
-        return tuple(records)
+        return PageOpenResult(
+            sources=tuple(records),
+            failed=tuple(
+                _page_failure(raw)
+                for raw in payload.get("failed_results") or ()
+                if isinstance(raw, dict) and raw.get("url")
+            ),
+        )
 
 
 __all__ = [

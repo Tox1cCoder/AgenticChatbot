@@ -90,6 +90,7 @@ def test_tavily_error_payload_is_compact_json():
 
     assert payload == {
         "error": "missing key",
+        "error_type": "invalid_request",
         "provider": "tavily",
         "operation": "search",
         "retryable": False,
@@ -597,3 +598,32 @@ def test_absent_domains_are_not_sent_as_an_empty_filter(monkeypatch):
     tavily_server.tavily_search("packaging guidance", include_domains=[])
 
     assert "include_domains" not in client.calls[0]
+
+
+@pytest.mark.parametrize(
+    ("exc", "error_type"),
+    [
+        (tavily_errors.TimeoutError(10), "timeout"),
+        (tavily_errors.UsageLimitExceededError("spent"), "rate_limit"),
+        (RuntimeError("private detail"), "provider_error"),
+    ],
+)
+def test_the_kind_of_failure_is_in_the_payload(monkeypatch, exc, error_type):
+    class Failing:
+        def extract(self, **_kwargs):
+            raise exc
+
+    monkeypatch.setattr(tavily_server, "_make_client", Failing)
+
+    payload = json.loads(tavily_server.tavily_extract("https://docs.test/a"))
+
+    assert payload["error_type"] == error_type
+
+
+def test_results_that_differ_by_a_meaningful_parameter_stay_apart():
+    urls = ["https://docs.test/t?id=1", "https://docs.test/t?id=2", "https://docs.test/t/?id=1"]
+    response = {"results": [{"url": url, "content": url} for url in urls]}
+
+    results = tavily_server._normalize_search_response(query="q", response=response)["results"]
+
+    assert [result["url"] for result in results] == urls[:2]

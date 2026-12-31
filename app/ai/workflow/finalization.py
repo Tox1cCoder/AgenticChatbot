@@ -191,7 +191,7 @@ class WebEvidencePolicy:
         content = outcome.response.message.content or ""
         cited = set(_MARKDOWN_LINK_PATTERN.findall(content))
         cited |= _visual_citation_urls(outcome.provenance.rich_items, content)
-        if known.intersection(cited):
+        if known.intersection(cited) or outcome.provenance.requested_page_unread:
             return
         raise OutputValidationError(
             "missing_web_citation",

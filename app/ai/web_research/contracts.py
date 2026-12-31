@@ -107,6 +107,15 @@ def validate_image_request(
             raise ValueError(f"image_targets contains a duplicate {field}")
 
 
+def validate_text_queries(queries: tuple[str, ...], *, search_text: bool) -> None:
+    """Shared by the research contract and the model-facing tool schema."""
+
+    if queries and not search_text:
+        raise ValueError("text_queries requires search_text=true")
+    if len({normalize_target_text(query) for query in queries}) != len(queries):
+        raise ValueError("text_queries must be distinct")
+
+
 class ResearchRequest(FrozenModel):
     query: str = Field(min_length=3, max_length=400)
     objective: str = Field(min_length=3, max_length=500)
@@ -129,12 +138,7 @@ class ResearchRequest(FrozenModel):
 
     @model_validator(mode="after")
     def validate_images(self) -> ResearchRequest:
-        if self.text_queries and not self.search_text:
-            raise ValueError("text_queries requires search_text=true")
-        if len({normalize_target_text(query) for query in self.text_queries}) != len(
-            self.text_queries
-        ):
-            raise ValueError("text_queries must be distinct")
+        validate_text_queries(self.text_queries, search_text=self.search_text)
         validate_image_request(
             self.image_targets,
             self.image_query,
@@ -214,7 +218,36 @@ class ResearchFailure(FrozenModel):
     source_id: str | None = Field(default=None, pattern=r"^S[1-9][0-9]*$")
 
 
+class PageOpenFailure(FrozenModel):
+    """One page a provider answered for without its content."""
+
+    url: str = Field(min_length=1, max_length=4096)
+    code: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9_]+$")
+    retryable: bool = False
+
+
+class PageOpenResult(FrozenModel):
+    """What a provider returned for one batch of pages: the read and the unread."""
+
+    sources: tuple[ProviderSource, ...] = ()
+    failed: tuple[PageOpenFailure, ...] = ()
+
+
+class PageOutcome(FrozenModel):
+    """What became of one page an open operation was asked for."""
+
+    requested_url: str = Field(min_length=1, max_length=4096)
+    #: Where the provider ended up, when that is another address.
+    resolved_url: str | None = Field(default=None, max_length=4096)
+    status: Literal["opened", "failed", "reused"]
+    source_id: str | None = Field(default=None, pattern=r"^S[1-9][0-9]*$")
+    error_code: str | None = Field(default=None, max_length=64, pattern=r"^[a-z0-9_]+$")
+    retryable: bool | None = None
+
+
 class WebEvidenceBundle(FrozenModel):
+    #: How *this* operation went. ``sources`` is the whole turn's evidence, so
+    #: it says nothing about the operation.
     status: EvidenceStatus
     mode: ResearchMode
     visual_intent: VisualIntent
@@ -229,6 +262,8 @@ class WebEvidenceBundle(FrozenModel):
     #: ``query_index``, because an opened page belongs to the operation that
     #: opened it even though it was admitted by an earlier search.
     operation_source_ids: tuple[str, ...] = ()
+    #: One entry per distinct page an open operation was asked for, in order.
+    pages: tuple[PageOutcome, ...] = ()
     omitted_source_count: int = Field(default=0, ge=0)
     omitted_image_count: int = Field(default=0, ge=0)
 
@@ -265,6 +300,9 @@ __all__ = [
     "ImageSearchTarget",
     "MAX_IMAGE_TARGETS",
     "MIN_IMAGE_TARGETS",
+    "PageOpenFailure",
+    "PageOpenResult",
+    "PageOutcome",
     "ProviderImageCandidate",
     "ProviderSource",
     "ResearchFailure",
@@ -279,4 +317,5 @@ __all__ = [
     "normalize_target_text",
     "source_capacity",
     "validate_image_request",
+    "validate_text_queries",
 ]

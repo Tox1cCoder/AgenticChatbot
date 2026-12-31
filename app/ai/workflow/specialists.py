@@ -31,7 +31,7 @@ from langgraph.types import Command
 
 from app.ai.agents.canvas_agent import _build_previous_artifact_message, finalize_canvas_response
 from app.ai.answer_visual_tools import CREATE_ANSWER_VISUAL_TOOL_NAME, create_answer_visual_tool
-from app.ai.hitl_config import policy_from_context
+from app.ai.hitl_config import calls_requiring_approval, policy_from_context
 from app.ai.image_generation import current_media_delivery_service
 from app.ai.research_budget import get_research_budget
 from app.ai.schemas import AgentMessage, AgentResponse, AgentType, MessageRole
@@ -40,9 +40,15 @@ from app.ai.source_figure_tools import (
     create_compose_source_figure_tool,
 )
 from app.ai.tool_context import rich_response_capable_from_context
+from app.ai.tool_execution_policy import (
+    AmbiguousToolExecutionPolicyError,
+    ToolExecutionPolicyValidationError,
+    resolve_tool_execution_policy,
+)
 from app.ai.utils import coerce_response_text, extract_inline_images_from_content
 from app.ai.web_research.contracts import ResearchScope
 from app.ai.web_research.grounding import GroundingParser, GroundingResolution
+from app.ai.web_research.policy import bare_public_url
 from app.ai.web_research.providers import (
     BraveImageSearchProvider,
     ProviderResolver,
@@ -74,6 +80,7 @@ from app.ai.workflow.middleware import (
     TOP_LEVEL_DISPATCH_ID,
     AnswerVisibilityMiddleware,
     EvidenceStatus,
+    RequestedPage,
     SpecialistToolScope,
     ToolApprovalMiddleware,
     ToolExecutionMiddleware,
@@ -508,6 +515,7 @@ class SpecialistFactory:
                 if (
                     web_research_session is not None
                     and web_research_session.answer_sources
+                    and not _requested_page_unread(web_research_session)
                     and not grounding.source_ids
                     and not placed_descriptor_citations(
                         _turn_artifacts(build.tool_execution, produced), grounding.text
@@ -989,6 +997,11 @@ class SpecialistFactory:
             worker_tool_scope=worker_scope,
             preflight=_preflight_for(definition, request),
             web_research_session=web_research_session,
+            requested_page=(
+                await _requested_page(request, tools, hitl_policy)
+                if web_research_session is not None
+                else None
+            ),
             answer_visibility=AnswerVisibilityMiddleware(
                 private=bool(request.extras.get("worker")),
                 evidence=_evidence_status(request, web_research_session),
@@ -1157,6 +1170,7 @@ class SpecialistFactory:
                 rich_items=admitted_items,
                 private_messages=tuple(produced),
                 web_research_available=web_research_session is not None,
+                requested_page_unread=_requested_page_unread(web_research_session),
             ),
         )
 
@@ -1243,6 +1257,51 @@ def _budget_accountant(settings: Any, request: SpecialistRequest) -> ExecutionBu
         allowance=request.extras.get("allowance"),
         turn=current_turn_budget(),
     )
+
+
+async def _requested_page(
+    request: SpecialistRequest, tools: list[Any], hitl_policy: dict[str, Any]
+) -> RequestedPage | None:
+    """The page to open before the first model call, when the message is only a link.
+
+    It is the read ``web_open`` would do, so it needs that tool in this agent's own
+    offer (a client-only turn has none), no approval asked for it, and its time limit.
+    A later epoch of the turn carries what the first one read.
+    """
+    tool = next((tool for tool in tools if getattr(tool, "name", None) == "web_open"), None)
+    asked = next((m for m in reversed(request.messages) if isinstance(m, HumanMessage)), None)
+    if (
+        tool is None
+        or asked is None
+        or request.extras.get("worker")
+        or request.state.get("execution_epoch")
+    ):
+        return None
+    url = bare_public_url(coerce_response_text(asked.content))
+    if url is None:
+        return None
+    call = {"id": "requested-page", "name": tool.name, "args": {"urls": [url]}}
+    if calls_requiring_approval(
+        [call],
+        policy=hitl_policy,
+        tool_map={tool.name: tool},
+        mcp_manager=await _mcp_manager(),
+    ):
+        return None
+    try:
+        policy = resolve_tool_execution_policy(
+            tool, exposed_tool_name=tool.name, invocation_kind="native_async"
+        )
+    except (AmbiguousToolExecutionPolicyError, ToolExecutionPolicyValidationError):
+        # The tool is refused for the same reason, and says so when it is called.
+        logger.exception("No valid execution policy for %s", tool.name)
+        return None
+    return RequestedPage(url=url, timeout=policy.timeout_seconds)
+
+
+def _requested_page_unread(web_research_session: Any) -> bool:
+    page = getattr(web_research_session, "requested_page", None)
+    return page is not None and page.status == "failed"
 
 
 def _evidence_status(

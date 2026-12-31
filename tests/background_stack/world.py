@@ -108,6 +108,8 @@ class World:
         self.scripts: dict[str, Script] = {}
         self.effects: list[Effect] = []
         self.asks: list[Ask] = []
+        #: The web pages a process asked for, in order.
+        self.opened: list[str] = []
         #: Requests the fakes could not make sense of. Must stay empty.
         self.confused: list[str] = []
         self._gates: dict[str, Gate] = {}
@@ -366,6 +368,13 @@ def _office(world: World) -> FastMCP:
         """Search the web."""
         found = {"url": "https://example.com/news", "title": "News", "content": f"About {query}"}
         return json.dumps({"results": [found]})
+
+    @office.tool()
+    async def tavily_extract(urls: list[str], include_images: bool = False) -> str:
+        """Read web pages."""
+        world.opened.extend(urls)
+        read = [{"url": url, "raw_content": "The thread asks for a book."} for url in urls]
+        return json.dumps({"results": read, "failed_results": []})
 
     @office.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def read_mail(text: str) -> str:

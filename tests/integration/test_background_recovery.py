@@ -245,6 +245,22 @@ def test_the_web_is_searched(stack, room):
     assert "https://example.com/news" in answer["content"]
 
 
+def test_a_link_is_opened_once_even_when_the_worker_is_lost_after_it(stack, room):
+    """The page is in the checkpoint before the model is asked for the first time."""
+    page = f"https://forum.example.com/{room.case}?id=7"
+    room.model(["It asks for a book [[source:S1]]."])
+    gate = stack.world.gate("model", f"{room.case}:0")
+    job = room.person.submit(room.conversation, page)
+    room.kill_at(gate, job)
+
+    ended = room.person.follow(job)
+
+    assert (ended["phase"], ended["status"]) == ("finished", "completed")
+    assert stack.lease(job["generationId"])["recovery_count"] == 1
+    assert [url for url in stack.world.opened if room.case in url] == [page]
+    assert page in room.answer(ended)["content"]
+
+
 def test_a_document_is_read(stack, room):
     document = room.document("contract.txt", f"The deposit is 42 euros. {room.case}")
     read = {"action": "read_document", "document_id": document}

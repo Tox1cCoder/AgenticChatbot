@@ -224,6 +224,13 @@ class V3ProtocolTranslator:
                     namespace=namespace,
                     data={"operation": "replace", "text": draft},
                 )
+        elif event_type == "web_progress":
+            yield make_event(
+                "answer_preview",
+                sequence=self._next(),
+                namespace=namespace,
+                data={"phase": "progress", "completed": data.get("completed") is True},
+            )
         elif event_type == "provider_retry":
             yield from self._translate_provider_retry(data, namespace)
         # Any other producer on this shared channel is not ours to publish.

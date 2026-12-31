@@ -10,6 +10,7 @@ import pytest
 from app.ai.research_budget import ResearchBudget
 from app.ai.tool_context import get_tool_context, tool_execution_context
 from app.ai.web_research.contracts import (
+    PageOpenResult,
     ProviderImageCandidate,
     ProviderSource,
     ResearchRequest,
@@ -77,7 +78,7 @@ class _Opener:
     health_key = "tavily:test"
 
     async def open(self, urls, question, *, query_index: int):
-        return tuple(
+        return PageOpenResult(sources=tuple(
             ProviderSource(
                 provider="tavily",
                 url=url,
@@ -87,7 +88,7 @@ class _Opener:
                 query_index=query_index,
             )
             for rank, url in enumerate(urls, start=1)
-        )
+        ))
 
 
 def _real_session():
@@ -387,6 +388,7 @@ async def test_web_search_uses_the_exact_session_from_tool_context() -> None:
         ),
         images=(SimpleNamespace(candidate_id="I1", delivery_url="/web-images/private"),),
         failures=(),
+        pages=(),
         reused=False,
         omitted_source_count=0,
         omitted_image_count=0,
@@ -441,6 +443,7 @@ async def test_web_open_uses_the_same_turn_session() -> None:
         sources=(),
         images=(),
         failures=(),
+        pages=(),
         reused=False,
         omitted_source_count=0,
         omitted_image_count=0,
@@ -486,6 +489,7 @@ def _bundle_with_image():
         sources=(),
         images=(SimpleNamespace(candidate_id="I1", delivery_url="/web-images/private"),),
         failures=(),
+        pages=(),
         reused=False,
         omitted_source_count=0,
         omitted_image_count=0,

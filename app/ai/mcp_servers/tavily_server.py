@@ -11,7 +11,7 @@ sys.path.insert(0, str(project_root))
 import contextlib  # noqa: E402
 from datetime import date  # noqa: E402
 from typing import Any  # noqa: E402
-from urllib.parse import urlsplit, urlunsplit  # noqa: E402
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit  # noqa: E402
 
 import requests  # noqa: E402
 from mcp.server.fastmcp import FastMCP  # noqa: E402
@@ -39,14 +39,27 @@ def _json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, indent=2)
 
 
-def _error(message: str, *, operation: str, retryable: bool = False) -> str:
+def _error(
+    message: str,
+    *,
+    operation: str,
+    error_type: str = "invalid_request",
+    retryable: bool = False,
+) -> str:
     return _json(
         {
             "error": _sanitize_error_message(message),
+            "error_type": error_type,
             "provider": "tavily",
             "operation": operation,
             "retryable": retryable,
         }
+    )
+
+
+def _unavailable(operation: str) -> str:
+    return _error(
+        "Tavily client unavailable.", operation=operation, error_type="provider_unavailable"
     )
 
 
@@ -271,12 +284,17 @@ def tavily_search(
     try:
         client = _make_client()
     except Exception:
-        return _error("Tavily client unavailable.", operation=operation)
+        return _unavailable(operation)
     try:
         response = client.search(**params)
     except Exception as exc:
         error_code, retryable = _classify_tavily_error(exc)
-        return _error(f"Tavily search {error_code}.", operation=operation, retryable=retryable)
+        return _error(
+            f"Tavily search {error_code}.",
+            operation=operation,
+            error_type=error_code,
+            retryable=retryable,
+        )
     return _json(_normalize_search_response(query=cleaned_query, response=response))
 
 
@@ -299,16 +317,20 @@ def _classify_tavily_error(exc: Exception) -> tuple[str, bool]:
     return "provider_error", False
 
 
-def _canonical_result_key(url: str) -> str | None:
+def _result_key(url: str) -> str | None:
+    """One address per page. The app's source registry has the full rule."""
     try:
         parsed = urlsplit(str(url or "").strip())
         host = str(parsed.hostname or "").lower()
     except (UnicodeError, ValueError):
         return None
-    path = parsed.path or "/"
-    if path != "/":
-        path = path.rstrip("/")
-    return urlunsplit((parsed.scheme.lower(), host, path, "", ""))
+    path = parsed.path.rstrip("/") or "/"
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if not key.lower().startswith("utm_")
+    ]
+    return urlunsplit((parsed.scheme.lower(), host, path, urlencode(query), ""))
 
 
 def _merge_content_chunks(existing: str, duplicate: str) -> str:
@@ -341,7 +363,7 @@ def _normalize_search_response(*, query: str, response: Any) -> dict[str, Any]:
             item["favicon"] = result.get("favicon")
         if "published_date" in result:
             item["published_date"] = result["published_date"]
-        canonical_key = _canonical_result_key(item["url"])
+        canonical_key = _result_key(item["url"])
         if canonical_key is None:
             continue
         if existing := results_by_key.get(canonical_key):
@@ -393,7 +415,7 @@ def tavily_extract(
     try:
         client = _make_client()
     except Exception:
-        return _error("Tavily client unavailable.", operation=operation)
+        return _unavailable(operation)
 
     params: dict[str, Any] = {
         "urls": cleaned_urls,
@@ -423,6 +445,7 @@ def tavily_extract(
         return _error(
             f"Tavily extract {error_code}.",
             operation=operation,
+            error_type=error_code,
             retryable=retryable,
         )
     return _json(_normalize_extract_response(urls=cleaned_urls, response=response))
@@ -466,7 +489,7 @@ def tavily_map(
     try:
         client = _make_client()
     except Exception:
-        return _error("Tavily client unavailable.", operation=operation)
+        return _unavailable(operation)
 
     params: dict[str, Any] = {
         "url": str(url).strip(),
@@ -497,7 +520,12 @@ def tavily_map(
         response = client.map(**params)
     except Exception as exc:
         error_code, retryable = _classify_tavily_error(exc)
-        return _error(f"Tavily map {error_code}.", operation=operation, retryable=retryable)
+        return _error(
+            f"Tavily map {error_code}.",
+            operation=operation,
+            error_type=error_code,
+            retryable=retryable,
+        )
     return _json(_normalize_site_response(operation=operation, response=response))
 
 
@@ -524,7 +552,7 @@ def tavily_crawl(
     try:
         client = _make_client()
     except Exception:
-        return _error("Tavily client unavailable.", operation=operation)
+        return _unavailable(operation)
 
     params: dict[str, Any] = {
         "url": str(url).strip(),
@@ -562,6 +590,7 @@ def tavily_crawl(
         return _error(
             f"Tavily crawl {error_code}.",
             operation=operation,
+            error_type=error_code,
             retryable=retryable,
         )
     return _json(_normalize_site_response(operation=operation, response=response))

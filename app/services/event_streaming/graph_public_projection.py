@@ -253,6 +253,13 @@ class GraphPublicStreamProjector:
         etype = event.type
         data = event.data or {}
 
+        if etype == "answer_preview" and data.get("phase") == "progress":
+            # The server reads the page a message consists of. No tool call says so.
+            ctx.requires_web = True
+            ctx.web_tool_completed |= bool(data.get("completed"))
+            yield from self._web_progress(None, "web_open", ctx)
+            return
+
         if etype == "answer_preview":
             # Non-streaming providers can return an entire grounded draft at once.
             if not ctx.preview_started and not ctx.suppress_tokens and not ctx.answer_streamed:
@@ -419,18 +426,26 @@ class GraphPublicStreamProjector:
             ctx.requires_web = True
             args = dict(args) if isinstance(args, dict) else {}
             progress = args.pop("progress_message", None)
-            if not ctx.web_progress_emitted and (ctx.user_text or progress):
-                ctx.web_progress_emitted = True
-                yield make_event(
-                    "answer_preview",
-                    sequence=0,
-                    data={
-                        "operation": "replace",
-                        "phase": "progress",
-                        "text": _web_progress_text(progress, tool_name),
-                    },
-                )
+            yield from self._web_progress(progress, tool_name, ctx)
         yield self._tool_start_event(tool_call_id=tool_call_id, tool_name=tool_name, args=args)
+
+    @staticmethod
+    def _web_progress(
+        supplied: Any, tool_name: str, ctx: StreamProjectionContext
+    ) -> Iterator[V3StreamEvent]:
+        """Say once per turn what is being looked up."""
+        if ctx.web_progress_emitted or not (ctx.user_text or supplied):
+            return
+        ctx.web_progress_emitted = True
+        yield make_event(
+            "answer_preview",
+            sequence=0,
+            data={
+                "operation": "replace",
+                "phase": "progress",
+                "text": _web_progress_text(supplied, tool_name),
+            },
+        )
 
     @staticmethod
     def _tool_start_event(*, tool_call_id: Any, tool_name: Any, args: Any) -> V3StreamEvent:

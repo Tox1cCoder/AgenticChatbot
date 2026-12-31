@@ -6,8 +6,14 @@ import re
 from dataclasses import dataclass
 
 from .contracts import ResearchMode, VisualIntent, image_capacity, source_capacity
+from .source_registry import canonicalize_public_url
 
 _BARE_URL = re.compile(r"\s*https?://\S+\s*", re.IGNORECASE)
+
+
+def bare_public_url(message: str) -> str | None:
+    """The page a message consists of, when it is a link the web tools may open."""
+    return canonicalize_public_url(message) if _BARE_URL.fullmatch(message or "") else None
 
 
 def enforce_web_requirement(decision: object, message: str):
@@ -50,4 +56,4 @@ class ResearchLimits:
         )
 
 
-__all__ = ["ResearchLimits", "enforce_web_requirement"]
+__all__ = ["ResearchLimits", "bare_public_url", "enforce_web_requirement"]

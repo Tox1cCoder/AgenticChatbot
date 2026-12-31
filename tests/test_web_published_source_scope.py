@@ -17,6 +17,7 @@ import pytest
 
 from app.ai.research_budget import ResearchBudget
 from app.ai.web_research.contracts import (
+    PageOpenResult,
     ProviderImageCandidate,
     ProviderSource,
     ResearchRequest,
@@ -68,7 +69,7 @@ class Opener:
     health_key = "tavily:test"
 
     async def open(self, urls, question, *, query_index: int):
-        return tuple(
+        return PageOpenResult(sources=tuple(
             ProviderSource(
                 provider="tavily",
                 url=url,
@@ -78,7 +79,7 @@ class Opener:
                 query_index=query_index,
             )
             for rank, url in enumerate(urls, start=1)
-        )
+        ))
 
 
 class ImageService:
