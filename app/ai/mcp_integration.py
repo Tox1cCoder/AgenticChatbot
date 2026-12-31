@@ -74,6 +74,8 @@ logging.getLogger("langchain_google_genai._function_utils").setLevel(logging.ERR
 # reported as backend MCP provenance.
 _SERVER_MCP_ORIGIN = "server_mcp"
 
+_BUNDLED_SERVERS = Path(__file__).resolve().parent / "mcp_servers"
+
 
 class MCPManager:
     """Manages MCP server connections and tool loading"""
@@ -233,6 +235,12 @@ class MCPManager:
         zone = settings.runtime_time_context_timezone
         return {"RUNTIME_TIME_CONTEXT_TIMEZONE": zone, **(env or {})}
 
+    def _is_bundled(self, server_name: str) -> bool:
+        """Whether the server runs a script this application ships, whatever its name is."""
+        entry = self._build_server_config().get(server_name) or {}
+        script = next(iter(entry.get("args") or []), None)
+        return script is not None and Path(script).resolve().parent == _BUNDLED_SERVERS
+
     def _get_enabled_server_names(self) -> list[str]:
         """Return names of all enabled servers from configuration."""
         self._ensure_config_loaded()
@@ -335,9 +343,13 @@ class MCPManager:
             }
 
             loaded_tools = list(await load_mcp_tools(session))
+            bundled = self._is_bundled(server_name)
             cleaned_tools = [
                 tool
-                for tool in (clone_mcp_tool(raw, server_name=server_name) for raw in loaded_tools)
+                for tool in (
+                    clone_mcp_tool(raw, server_name=server_name, bundled=bundled)
+                    for raw in loaded_tools
+                )
                 if has_usable_schema(tool.metadata["qualified_tool_id"], tool.args_schema)
             ]
 

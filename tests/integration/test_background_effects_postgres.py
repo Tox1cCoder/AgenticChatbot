@@ -24,6 +24,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 import app.ai.workflow.background_tools as background_tools
 from app.ai.client_runtime_tools import get_client_runtime_tools
 from app.ai.deferred_tool_state import get_deferred_tool_state, reset_deferred_tool_state
+from app.ai.mcp_servers.time_server import mcp as clock
 from app.ai.mcp_tool_catalog import ToolReference
 from app.ai.schemas import AgentType
 from app.ai.skills_tool import create_activate_skill_tool
@@ -186,6 +187,9 @@ def _pause_reason(chat: DurableChat, generation_id: UUID) -> str | None:
 class _Memories:
     def __init__(self, world: list[str]) -> None:
         self._world = world
+
+    def delete_for_user(self, _memory_id, _user_id, project_id=None):
+        return False
 
     def create(self, *, content, **_):
         self._world.append(content)
@@ -946,3 +950,41 @@ async def test_a_tool_found_by_search_can_be_approved_in_another_process(chat, m
     await resume(chat, generation_id)
     assert await _run(chat, generation_id, script) == "finished"
     assert world == ["hello"]
+
+
+# --- answers that prove nothing happened --------------------------------------------------
+
+
+async def test_a_memory_that_is_not_there_needs_no_review(chat):
+    """The model can list again and go on: no row was deleted, and the tool knows it."""
+    world: list[str] = []
+    script = Specialist(
+        **{
+            **_memory(chat, world),
+            "steps": [calls(("forget_memory", {"memory_id": str(uuid4())}, "call-1")), DONE],
+        }
+    )
+    generation_id = await _accepted(chat)
+    await _run(chat, generation_id, script)
+
+    assert "Memory not found" in script.shown[0]
+    assert "may or may not" not in script.shown[0]
+    assert _pause_reason(chat, generation_id) is None
+
+
+async def test_the_bundled_clock_may_refuse_a_zone_without_a_review(chat):
+    async with create_connected_server_and_client_session(clock._mcp_server) as session:
+        tools = [
+            clone_mcp_tool(tool, server_name="time", bundled=True)
+            for tool in await load_mcp_tools(session)
+        ]
+        script = Specialist(
+            steps=[calls(("get_current_time", {"timezone": "PST"}, "call-1")), DONE],
+            tools=lambda _request: tools,
+        )
+        generation_id = await _accepted(chat)
+        await _run(chat, generation_id, script)
+
+    assert "IANA" in script.shown[0]
+    assert _receipts(chat) == []
+    assert _pause_reason(chat, generation_id) is None

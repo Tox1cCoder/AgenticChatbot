@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Iterable, Iterator
 from copy import copy
 from functools import lru_cache
@@ -60,6 +61,8 @@ _MAX_REPORTED_PROBLEMS = 5
 _MAX_PROBLEM_CHARS = 500
 #: Keywords whose value is data, where ``$ref`` is not a reference.
 _DATA_KEYWORDS = frozenset({"const", "default", "enum", "example", "examples"})
+_JSON_CONTAINERS = {"object": dict, "array": list}
+_MAX_REFERENCE_DEPTH = 20
 
 
 def invalid_input(refused: InputValidationError) -> InvalidToolArgumentsError:
@@ -118,7 +121,7 @@ def prepare_mcp_arguments(schema: dict[str, Any], arguments: Any) -> dict[str, A
 @lru_cache(maxsize=1024)
 def _validator(schema_json: str) -> Any:
     """A validator for the schema, or the reason why there is none."""
-    schema = json.loads(schema_json)
+    schema = _without_foreign_patterns(json.loads(schema_json))
     if "$schema" in schema:
         named = validator_for(schema, default=None)
         if named is None:
@@ -139,6 +142,41 @@ def _validator(schema_json: str) -> Any:
         except Unresolvable:
             return "it refers to a definition it does not contain"
     return usable(schema, registry=registry)
+
+
+def _without_foreign_patterns(node: Any) -> Any:
+    """The schema without the patterns Python cannot read, which its server still checks.
+
+    JSON Schema patterns are JavaScript's. One that uses more than Python knows is no
+    reason to hide the whole tool.
+    """
+    if isinstance(node, list):
+        return [_without_foreign_patterns(item) for item in node]
+    if not isinstance(node, dict):
+        return node
+    kept = {
+        key: _without_foreign_patterns(value)
+        if key not in _DATA_KEYWORDS or isinstance(value, dict)
+        else value
+        for key, value in node.items()
+        if key != "pattern" or not isinstance(value, str) or _is_python_pattern(value)
+    }
+    named = kept.get("patternProperties")
+    if isinstance(named, dict):
+        readable = {name: rule for name, rule in named.items() if _is_python_pattern(name)}
+        if len(readable) < len(named):
+            # Which names the lost patterns allow is unknown, so no name is "additional".
+            kept["patternProperties"] = readable
+            kept.pop("additionalProperties", None)
+    return kept
+
+
+def _is_python_pattern(pattern: str) -> bool:
+    try:
+        re.compile(pattern)
+    except re.error:
+        return False
+    return True
 
 
 def _accepts(dialect: Any, schema: dict[str, Any]) -> bool:
@@ -167,11 +205,11 @@ def _with_json_text_read(schema: dict[str, Any], arguments: dict[str, Any]) -> d
         return arguments
     read: dict[str, Any] = {}
     for name, value in arguments.items():
-        field = declared.get(name)
-        wanted = {"object": dict, "array": list}.get(
-            str(field.get("type")) if isinstance(field, dict) else ""
-        )
-        if wanted is None or not isinstance(value, str):
+        if not isinstance(value, str):
+            continue
+        types = _accepted_types(declared.get(name), schema)
+        wanted = tuple(kind for each, kind in _JSON_CONTAINERS.items() if each in types)
+        if not wanted or "string" in types:
             continue
         try:
             parsed = json.loads(value)
@@ -180,6 +218,31 @@ def _with_json_text_read(schema: dict[str, Any], arguments: dict[str, Any]) -> d
         if isinstance(parsed, wanted):
             read[name] = parsed
     return {**arguments, **read}
+
+
+def _accepted_types(field: Any, root: dict[str, Any], depth: int = 0) -> frozenset[str]:
+    """The types a field takes. One that does not say takes text, like any other value."""
+    unknown = frozenset({"string"})
+    if not isinstance(field, dict) or depth > _MAX_REFERENCE_DEPTH:
+        return unknown
+    if (declared := field.get("type")) is not None:
+        return frozenset(declared if isinstance(declared, list) else [str(declared)])
+    if isinstance(reference := field.get("$ref"), str):
+        return _accepted_types(_definition(reference, root), root, depth + 1)
+    if isinstance(choices := field.get("anyOf") or field.get("oneOf"), list):
+        return frozenset().union(*(_accepted_types(each, root, depth + 1) for each in choices))
+    if isinstance(parts := field.get("allOf"), list) and parts:
+        return frozenset.intersection(
+            *(_accepted_types(each, root, depth + 1) for each in parts)
+        )
+    return unknown
+
+
+def _definition(reference: str, root: dict[str, Any]) -> Any:
+    node: Any = root
+    for part in reference.removeprefix("#").split("/")[1:]:
+        node = node.get(part) if isinstance(node, dict) else None
+    return node
 
 
 def _describe(error: ValidationError) -> str:
@@ -201,6 +264,11 @@ def _describe(error: ValidationError) -> str:
     if error.validator == "type":
         wanted = " or ".join(rule) if isinstance(rule, list) else rule
         reason = f"must be of type {wanted}"
+    elif error.validator in {"anyOf", "oneOf"} and (
+        choices := [each.validator_value for each in error.context if each.validator == "type"]
+    ):
+        names = [name for each in choices for name in (each if isinstance(each, list) else [each])]
+        reason = f"must be of type {' or '.join(dict.fromkeys(names))}"
     elif error.validator == "enum":
         reason = f"must be one of {', '.join(json.dumps(item, default=str) for item in rule)}"
     else:
@@ -422,8 +490,12 @@ def sanitize_mcp_schema(schema: Any) -> dict[str, Any]:
     return default_mcp_input_schema()
 
 
-def clone_mcp_tool(tool: Any, *, server_name: str | None = None) -> Any:
-    """Clone one MCP tool with a normalized name and sanitized args schema."""
+def clone_mcp_tool(tool: Any, *, server_name: str | None = None, bundled: bool = False) -> Any:
+    """Clone one MCP tool with a normalized name and sanitized args schema.
+
+    ``bundled`` says that the server is one this application ships, so what the tool
+    says about itself is the application's own word.
+    """
 
     cloned_tool = tool.model_copy(deep=False) if hasattr(tool, "model_copy") else copy(tool)
     cloned_tool.name = clean_mcp_tool_name(
@@ -440,5 +512,6 @@ def clone_mcp_tool(tool: Any, *, server_name: str | None = None) -> Any:
         metadata["server_name"] = server_name
         metadata["source_tool_name"] = cloned_tool.name
         metadata["qualified_tool_id"] = f"{server_name}::{cloned_tool.name}"
+        metadata["application_bundled"] = bundled
         cloned_tool.metadata = metadata
     return keep_failure_status(cloned_tool)

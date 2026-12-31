@@ -53,9 +53,12 @@ def may_write(identity: Any, tool: Any = None) -> bool:
         return getattr(tool, "name", None) not in READ_ONLY_INTERNAL_TOOLS
     if origin == "client_skill":
         return getattr(identity, "qualified_tool_id", None) not in _READ_ONLY_SKILL_TOOLS
-    # An MCP tool's own word that it only reads counts where the deployment says that
-    # this tool's word does: in a rule for its exact origin and qualified ID.
+    # An MCP tool's own word that it only reads counts where it is this application's
+    # word, or where the deployment says that it does: in a rule for the tool's exact
+    # origin and qualified ID.
     says_it_reads = metadata.get("read_only" if origin == "client_mcp" else "readOnlyHint")
-    return says_it_reads is not True or not trusts_mcp_metadata(
-        origin, getattr(identity, "qualified_tool_id", None)
-    )
+    if says_it_reads is not True:
+        return True
+    if origin == "server_mcp" and metadata.get("application_bundled") is True:
+        return False
+    return not trusts_mcp_metadata(origin, getattr(identity, "qualified_tool_id", None))

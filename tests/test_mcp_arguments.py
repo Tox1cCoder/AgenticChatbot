@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import socket
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import pytest
 from langchain_core.tools import StructuredTool
 
 from app.ai import mcp_integration
+from app.ai.hitl_config import resolve_call_identity
+from app.ai.tool_effects import may_write
 from app.core.mcp_adapter_utils import (
     InvalidToolArgumentsError,
     mcp_schema_problem,
@@ -176,23 +179,24 @@ _LOADED = [
 ]
 
 
+class _Transport:
+    def __init__(self, _connections):
+        pass
+
+    @asynccontextmanager
+    async def session(self, _server_name):
+        yield object()
+
+
 async def test_a_server_tool_with_an_unusable_schema_is_not_offered(monkeypatch, tmp_path, caplog):
     config = tmp_path / "mcp.json"
     server = {"transport": "http", "url": "https://mcp.example.invalid/mcp", "enabled": True}
     config.write_text(json.dumps({"servers": {"remote": server}}))
 
-    class Transport:
-        def __init__(self, _connections):
-            pass
-
-        @asynccontextmanager
-        async def session(self, _server_name):
-            yield object()
-
     async def load(_session):
         return list(_LOADED)
 
-    monkeypatch.setattr(mcp_integration, "MultiServerMCPClient", Transport)
+    monkeypatch.setattr(mcp_integration, "MultiServerMCPClient", _Transport)
     monkeypatch.setattr(mcp_integration, "load_mcp_tools", load)
     manager = mcp_integration.MCPManager(str(config))
     try:
@@ -208,3 +212,128 @@ def test_a_device_tool_with_an_unusable_schema_is_not_offered(caplog):
     records = LocalMCPManager._tool_records_from_loaded_tools("local", _LOADED)
 
     assert [record.name for record in records] == ["look_up"]
+
+
+# --- schemas and arguments that other languages and frameworks write -----------------------
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [r"^\p{L}+$", r"^(?<year>\d+)$", r"^[\u{1F600}]$", r"^[^]*$", r"(?<!a+)b"],
+    ids=["unicode_class", "named_group", "code_point", "any_character", "lookbehind"],
+)
+def test_a_pattern_only_javascript_understands_is_left_to_the_server(pattern):
+    schema = {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "pattern": pattern},
+            "labels": {
+                "type": "object",
+                "patternProperties": {pattern: {"type": "string"}},
+                "additionalProperties": False,
+            },
+            "count": {"type": "integer"},
+        },
+    }
+
+    assert mcp_schema_problem(schema) is None
+    arguments = {"name": "x", "labels": {"y": "z"}}
+    assert prepare_mcp_arguments(schema, arguments) == arguments
+    assert "count: must be of type integer" in _refusal({"count": "x"}, schema)
+
+
+def test_a_pattern_that_can_be_checked_still_is():
+    schema = {
+        "type": "object",
+        "properties": {
+            "code": {"type": "string", "pattern": r"^\d+$"},
+            "pattern": {"type": "string"},
+        },
+    }
+
+    assert "code" in _refusal({"code": "x"}, schema)
+    assert "pattern: must be of type string" in _refusal({"pattern": 1}, schema)
+
+
+_ROW = {"type": "object", "properties": {"id": {"type": "integer"}}}
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"anyOf": [{"type": "object"}, {"type": "null"}]},
+        {"type": ["object", "null"]},
+        {"$ref": "#/$defs/row"},
+        {"anyOf": [{"$ref": "#/$defs/row"}, {"type": "null"}]},
+        {"allOf": [{"$ref": "#/$defs/row"}]},
+    ],
+    ids=["any_of", "type_list", "reference", "optional_reference", "all_of"],
+)
+def test_an_optional_object_may_arrive_as_json_text_too(field):
+    schema = {"type": "object", "properties": {"row": field}, "$defs": {"row": _ROW}}
+
+    assert prepare_mcp_arguments(schema, {"row": '{"id": 1}'}) == {"row": {"id": 1}}
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"anyOf": [{"type": "object"}, {"type": "string"}]},
+        {"type": ["array", "string"]},
+        {"description": "anything"},
+    ],
+    ids=["any_of", "type_list", "undeclared"],
+)
+def test_text_stays_text_where_text_is_allowed(field):
+    schema = {"type": "object", "properties": {"value": field}}
+    arguments = {"value": '{"id": 1}'}
+
+    assert prepare_mcp_arguments(schema, arguments) == arguments
+
+
+def test_a_definition_that_refers_to_itself_is_refused():
+    schema = {"type": "object", "properties": {"value": {"$ref": "#/properties/value"}}}
+
+    assert "refers to itself" in _refusal({"value": "{}"}, schema)
+
+
+def test_a_refused_choice_names_what_is_accepted():
+    field = {"anyOf": [{"type": "object"}, {"type": "null"}]}
+    schema = {"type": "object", "properties": {"row": field}}
+
+    assert "row: must be of type object or null" in _refusal({"row": 5}, schema)
+
+
+@pytest.mark.parametrize("server_script", ["bundled", "own"])
+async def test_only_a_server_this_application_ships_vouches_for_its_reads(
+    monkeypatch, tmp_path, server_script
+):
+    """The mark is the application's. A server of the same name cannot set it."""
+    scripts = {
+        "bundled": str(Path(mcp_integration.__file__).parent / "mcp_servers" / "time_server.py"),
+        "own": str(tmp_path / "time_server.py"),
+    }
+    server = {"transport": "stdio", "command": "python", "args": [scripts[server_script]]}
+    config = tmp_path / "mcp.json"
+    config.write_text(json.dumps({"servers": {"time": server}}))
+    claimed = _loaded("get_current_time", {"type": "object", "properties": {}})
+    claimed.metadata = {"readOnlyHint": True, "application_bundled": True}
+    changing = _loaded("set_clock", {"type": "object", "properties": {}})
+
+    async def load(_session):
+        return [claimed, changing]
+
+    monkeypatch.setattr(mcp_integration, "MultiServerMCPClient", _Transport)
+    monkeypatch.setattr(mcp_integration, "load_mcp_tools", load)
+    manager = mcp_integration.MCPManager(str(config))
+    try:
+        reading, writing = await manager.get_server_tools("time")
+    finally:
+        await manager.cleanup()
+
+    def writes(tool):
+        call = {"id": "1", "name": tool.name, "args": {}}
+        return may_write(resolve_call_identity(call, tool_map={tool.name: tool}), tool)
+
+    assert writes(reading) is (server_script == "own")
+    assert writes(writing) is True

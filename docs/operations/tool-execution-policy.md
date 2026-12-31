@@ -67,8 +67,9 @@ attempt budgets, cancellation capability, or outer-timeout enforcement.
 
 A background turn may repeat a call after its worker died. So it records every call that may
 write, and never sends one twice. This application's own reading tools and the reading of
-skill files are known. Any MCP tool, on the server or on a device, counts as a write, even if
-its server marks it read-only. A read-only mark (`readOnlyHint`, or `read_only` in a device's
+skill files are known. So are the reads of the MCP servers it ships and runs itself, which are
+recognised by their script and not by their name. Any other MCP tool, on the server or on a
+device, counts as a write, even if its server marks it read-only. A read-only mark (`readOnlyHint`, or `read_only` in a device's
 catalog) counts only under a rule for that exact tool:
 
 ```dotenv
@@ -113,8 +114,9 @@ server makes the same check when it writes. A call on a widget is also refused w
 store cannot say which conversation owns it.
 
 The bundled clock and calculator, `widget_get_state` and `session_list_widgets` mark themselves
-as read-only. As for any MCP tool, the mark counts only under a rule of its own, for example
-`{"clock":{"match":{"tool_origin":"server_mcp","qualified_tool_id":"time::get_current_time"},"trust_mcp_metadata":true}}`.
+as read-only, and need no rule on the server. On a device they are ordinary device tools, and
+the mark counts only under a rule of its own, for example
+`{"clock":{"match":{"tool_origin":"client_mcp","qualified_tool_id":"time::get_current_time"},"trust_mcp_metadata":true}}`.
 The clock answers in `RUNTIME_TIME_CONTEXT_TIMEZONE` when no zone is asked for, and an unknown
 zone is an error.
 
