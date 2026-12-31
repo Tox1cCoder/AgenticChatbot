@@ -342,6 +342,28 @@ def test_mcp_migration_preserves_custom_server_and_encrypts_credentials(tmp_path
     assert repeated.status == "already_v2"
 
 
+def test_mcp_migration_drops_a_bundled_server_that_is_no_longer_shipped(tmp_path):
+    """Its script is gone, so as a custom server it could only ever fail to start."""
+    store = _store(tmp_path, "device-a")
+    legacy_path = tmp_path / "legacy.json"
+    bundled = {
+        "transport": "stdio",
+        "command": "python",
+        "args": ["app/ai/mcp_servers/tavily_server.py"],
+        "enabled": True,
+    }
+    official = {"transport": "http", "url": "https://mcp.tavily.test/mcp", "enabled": True}
+    legacy_path.write_text(
+        json.dumps({"mcpServers": {"tavily": bundled, "tavily-official": official}}),
+        encoding="utf-8",
+    )
+
+    result = migrate_legacy_mcp_profile(store.scope, legacy_path=legacy_path, store=store)
+
+    assert result.migrated_servers == ("tavily-official",)
+    assert list(store.load_profile().custom_servers) == ["tavily-official"]
+
+
 def test_mcp_migration_stops_on_modified_bundled_name_collision(tmp_path):
     store = _store(tmp_path, "device-a")
     legacy_path = tmp_path / "legacy.json"

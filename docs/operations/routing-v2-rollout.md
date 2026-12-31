@@ -289,16 +289,17 @@ into an unbounded label space. `tests/test_web_tools.py` asserts this directly.
 
 ### Verify provider trace ancestry
 
-A conversation-owned Tavily or Brave call must appear beneath the product tool
-that made it. It is a child, not a sibling and not a root:
+A conversation-owned Brave call must appear beneath the product tool that made it.
+It is a child, not a sibling and not a root. Tavily is called through its SDK and has no
+run of its own: its results and failures are in the output of `web_search` and `web_open`.
 
-1. Start one chat turn that calls `web_search`, `web_open`, and `image_search`.
+1. Start one chat turn that calls `web_search` with an image query.
 2. Open the conversation trace in LangSmith.
-3. Check each `tavily_search`, `tavily_extract`, and `brave_image_search` run
+3. Check each `brave_image_search` run
    sits **directly beneath its product tool run**. A provider run that is a
    sibling of its product tool — same parent, one level too high — means
    someone started passing an explicit `config` to a nested `ainvoke`.
-4. Query the same window for root runs with those three names. Expect zero
+4. Query the same window for root runs with that name. Expect zero
    conversation-owned roots. Diagnostic roots are acceptable only when tagged
    `diagnostic`.
 5. **Exclude local test traffic from that window.** The test suite inherits

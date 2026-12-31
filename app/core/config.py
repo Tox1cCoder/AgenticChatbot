@@ -359,21 +359,9 @@ class Settings(BaseSettings):
     )
 
     # Tavily retrieval budget/safety limits (operational, not behavior hardcoding)
-    tavily_search_default_max_results: int = Field(
-        default=5,
-        description="Default Tavily search result count.",
-    )
     tavily_search_max_results: int = Field(
         default=10,
         description="Hard cap on Tavily search results returned per call.",
-    )
-    tavily_search_default_depth: str = Field(
-        default="basic",
-        description="Default Tavily search depth: basic, fast, ultra-fast, or advanced.",
-    )
-    tavily_search_auto_parameters: bool = Field(
-        default=False,
-        description="Allow Tavily to auto-select search parameters. May increase credit use.",
     )
     tavily_extract_max_urls: int = Field(
         default=5,
@@ -391,14 +379,6 @@ class Settings(BaseSettings):
         default=20.0,
         description="Timeout sent to Tavily Extract, in seconds.",
     )
-    tavily_map_max_depth: int = Field(default=2, description="Maximum Tavily map depth.")
-    tavily_map_max_breadth: int = Field(default=20, description="Maximum Tavily map breadth.")
-    tavily_map_limit: int = Field(default=50, description="Maximum Tavily map URL count.")
-    tavily_map_timeout_seconds: float = Field(default=30.0, description="Tavily Map timeout.")
-    tavily_crawl_max_depth: int = Field(default=1, description="Maximum Tavily crawl depth.")
-    tavily_crawl_max_breadth: int = Field(default=10, description="Maximum Tavily crawl breadth.")
-    tavily_crawl_limit: int = Field(default=20, description="Maximum Tavily crawl page count.")
-    tavily_crawl_timeout_seconds: float = Field(default=45.0, description="Tavily Crawl timeout.")
 
     # Multi-Provider Configuration
     model_encryption_key: str = Field(
@@ -1935,6 +1915,13 @@ class Settings(BaseSettings):
         default=True,
         description="Short-lived rollout switch for canonical web research.",
     )
+    web_research_tavily_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether web_search and web_open may use Tavily. False keeps it off even "
+            "with TAVILY_API_KEY configured."
+        ),
+    )
     web_research_max_candidate_pool: int = Field(default=8, ge=1, le=12)
     #: Candidates one session retains across all its image searches. The
     #: active vision window is a small slice of this; the rest stay ranked
@@ -2118,15 +2105,8 @@ class Settings(BaseSettings):
         return value
 
     @field_validator(
-        "tavily_search_default_max_results",
         "tavily_search_max_results",
         "tavily_extract_max_urls",
-        "tavily_map_max_depth",
-        "tavily_map_max_breadth",
-        "tavily_map_limit",
-        "tavily_crawl_max_depth",
-        "tavily_crawl_max_breadth",
-        "tavily_crawl_limit",
         mode="before",
     )
     @classmethod
@@ -2137,16 +2117,6 @@ class Settings(BaseSettings):
         if parsed < 1:
             raise ValueError("Tavily numeric settings must be positive")
         return parsed
-
-    @field_validator("tavily_search_default_depth", mode="before")
-    @classmethod
-    def validate_tavily_search_depth(cls, v):
-        value = str(v or "basic").strip().lower()
-        if value not in {"basic", "fast", "ultra-fast", "advanced"}:
-            raise ValueError(
-                "TAVILY_SEARCH_DEFAULT_DEPTH must be basic, fast, ultra-fast, or advanced"
-            )
-        return value
 
     @field_validator("tavily_extract_default_depth", mode="before")
     @classmethod

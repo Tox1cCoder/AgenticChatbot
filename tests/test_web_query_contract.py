@@ -13,7 +13,6 @@ from zoneinfo import ZoneInfo
 import pytest
 from pydantic import ValidationError
 
-from app.ai.mcp_servers.tavily_server import TAVILY_QUERY_MAX_LENGTH
 from app.ai.web_query_contract import (
     WEB_QUERY_MAX_CHARS,
     WebQueryError,
@@ -338,9 +337,10 @@ def test_the_public_query_bound_is_the_one_the_provider_actually_accepts():
     wrapper, surfaces as a provider error after the turn's search slot has
     already been reserved -- so the corrected retry is refused for budget.
     """
-    assert WEB_QUERY_MAX_CHARS == TAVILY_QUERY_MAX_LENGTH
+    tavily_refuses_beyond = 400
+    assert tavily_refuses_beyond == WEB_QUERY_MAX_CHARS
     schema = WebSearchRequest.model_json_schema()["properties"]["query"]
-    assert schema["maxLength"] == TAVILY_QUERY_MAX_LENGTH
+    assert schema["maxLength"] == tavily_refuses_beyond
 
 
 def test_a_query_longer_than_the_provider_accepts_is_rejected_at_the_schema():

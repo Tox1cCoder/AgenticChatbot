@@ -123,8 +123,8 @@ async def test_the_refusal_payload_no_longer_claims_a_spent_budget():
     from app.ai.web_tools import create_web_search_tool
 
     class _Fake:
-        async def ainvoke(self, args: dict) -> str:
-            return json.dumps({"results": []})
+        async def search(self, **_args) -> dict:
+            return {"results": []}
 
     budget = _budget()
     session = WebResearchService().new_session(
@@ -152,8 +152,6 @@ async def test_the_refusal_payload_no_longer_claims_a_spent_budget():
 @pytest.mark.asyncio
 async def test_a_successful_search_reports_the_running_count_for_pacing():
     """The only number the model gets, and the one the prompt tells it to watch."""
-    import asyncio
-
     from app.ai.tool_context import tool_execution_context
     from app.ai.web_research.contracts import ResearchScope
     from app.ai.web_research.providers import ProviderResolver, TavilyTextSearchProvider
@@ -163,10 +161,8 @@ async def test_a_successful_search_reports_the_running_count_for_pacing():
     conversation = "99999999-9999-9999-9999-999999999999"
 
     class _Fake:
-        name = "tavily_search"
-
-        async def ainvoke(self, args: dict) -> str:
-            return json.dumps({"results": [], "total_results": 0, "answer": ""})
+        async def search(self, **_args) -> dict:
+            return {"results": []}
 
     session = WebResearchService().new_session(
         ResearchScope(
@@ -192,7 +188,6 @@ async def test_a_successful_search_reports_the_running_count_for_pacing():
     assert first["searches_used"] == 1
     assert second["searches_used"] == 2
     assert "search_limit" not in second
-    assert asyncio.iscoroutinefunction(_Fake.ainvoke)
 
 
 def test_both_web_capable_agents_carry_the_same_search_policy():

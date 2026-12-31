@@ -501,16 +501,13 @@ def test_tavily_sdk_pin_is_synchronized_across_shipping_manifests() -> None:
     ]
     requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
     environment = (ROOT / "environment.yml").read_text(encoding="utf-8").splitlines()
-    client_requirements = (
-        (ROOT / "scripts" / "client-backend-bundle" / "requirements-client.txt")
-        .read_text(encoding="utf-8")
-        .splitlines()
-    )
+    device = ROOT / "scripts" / "client-backend-bundle" / "requirements-client.txt"
 
     assert expected in dependencies
     assert expected in requirements
     assert f"      - {expected}" in environment
-    assert expected in client_requirements
+    # Web search is the server's. The device has nothing that would use the SDK.
+    assert "tavily" not in device.read_text(encoding="utf-8")
 
 
 def test_core_frozen_manifests_omit_unused_gradio_ui_dependencies() -> None:

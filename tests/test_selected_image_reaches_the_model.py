@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -13,6 +14,7 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 
 from app.ai.graph import MultiAgentWorkflow, _build_inline_rich_inventory_for_state
 from app.ai.schemas import AgentType
+from app.ai.web_research import providers
 from app.ai.web_research.service import WebResearchService
 from app.ai.web_tools import create_web_search_tool
 from app.ai.workflow.specialists import (
@@ -115,17 +117,15 @@ async def test_invalid_image_draft_is_repaired_with_the_same_validated_pixels(
     from app.core.config import settings
 
     monkeypatch.setattr(settings, "inline_rich_response_enabled", True)
-    text_tool = _ProviderTool(
-        "tavily_search",
-        {
-            "results": [
-                {
-                    "url": "https://source.test/release",
-                    "title": "Release notes",
-                    "content": "The blue interface is current.",
-                }
-            ]
-        },
+    found = {
+        "url": "https://source.test/release",
+        "title": "Release notes",
+        "content": "The blue interface is current.",
+    }
+    monkeypatch.setattr(
+        providers,
+        "tavily_client",
+        lambda _key: SimpleNamespace(search=AsyncMock(return_value={"results": [found]})),
     )
     image_tool = _ProviderTool(
         "brave_image_search",
@@ -144,7 +144,7 @@ async def test_invalid_image_draft_is_repaired_with_the_same_validated_pixels(
             ]
         },
     )
-    owner = SimpleNamespace(tools=[text_tool, image_tool], agent_config_key="chat")
+    owner = SimpleNamespace(tools=[image_tool], agent_config_key="chat")
     model = _GroundingRepairModel()
     definition = SpecialistDefinition(
         agent_id="chat_agent",
@@ -179,6 +179,7 @@ async def test_invalid_image_draft_is_repaired_with_the_same_validated_pixels(
             generation_soft_model_calls_per_epoch=3,
             generation_hard_tool_calls_per_epoch=4,
             generation_soft_tool_calls_per_epoch=3,
+            tavily_api_key="test-key",
         ),
     )
     request = SpecialistRequest(

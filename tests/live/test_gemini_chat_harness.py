@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
@@ -15,6 +14,7 @@ from app.ai.graph import create_workflow
 from app.ai.mcp_servers.widgets_server import widget_create
 from app.ai.model_factory import ModelFactory
 from app.ai.schemas import WorkflowExecutionRequest
+from app.ai.web_research import providers
 from app.ai.web_research.service import WebResearchService
 from app.ai.web_tools import create_web_search_tool
 from app.ai.workflow.inventory import build_routing_inventory
@@ -106,19 +106,16 @@ async def test_gemini_streams_model_routed_direct_answers(gemini_resolver, mode,
 async def test_gemini_routes_uses_web_evidence_and_cites_it(gemini_resolver, monkeypatch):
     source_url = "https://example.test/status"
     search = AsyncMock(
-        return_value=json.dumps(
-            {
-                "results": [
-                    {
-                        "url": source_url,
-                        "title": "Polaris demo status",
-                        "content": "The Polaris demo service is operational, with status GREEN.",
-                    }
-                ]
-            }
-        )
+        return_value={
+            "results": [
+                {
+                    "url": source_url,
+                    "title": "Polaris demo status",
+                    "content": "The Polaris demo service is operational, with status GREEN.",
+                }
+            ]
+        }
     )
-    provider = SimpleNamespace(name="tavily_search", ainvoke=search)
     workflow = create_workflow(
         qdrant_client=MagicMock(),
         embedding_service=MagicMock(),
@@ -129,8 +126,10 @@ async def test_gemini_routes_uses_web_evidence_and_cites_it(gemini_resolver, mon
     # The model, graph, web tool, and citation validator are live code. Give
     # the search provider a fixed source so the test does not depend on rankings.
     monkeypatch.setattr(settings, "web_research_enabled", True)
+    monkeypatch.setattr(settings, "tavily_api_key", "not-used")
+    monkeypatch.setattr(providers, "tavily_client", lambda _key: SimpleNamespace(search=search))
     for agent in (workflow.chat_agent, workflow.search_agent):
-        monkeypatch.setattr(agent, "tools", [provider])
+        monkeypatch.setattr(agent, "tools", [])
         monkeypatch.setattr(agent, "_init_tools", AsyncMock())
         monkeypatch.setattr(agent, "_get_tools_for_binding", lambda **_: [create_web_search_tool()])
 

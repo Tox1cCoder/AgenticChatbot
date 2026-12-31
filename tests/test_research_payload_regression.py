@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 
-from app.ai.mcp_servers import tavily_server
 from app.services.tool_result_preview import build_tool_result_preview
 
 SOURCE_URL = "https://www.sheepesports.com/en/all/articles/lol-t1-completed-2026-lck-roster/en"
@@ -40,35 +39,8 @@ def _t1_provider_response() -> dict:
     }
 
 
-def test_search_result_carries_facts_and_no_image_metadata(monkeypatch):
-    captured_params: dict = {}
-
-    class _Client:
-        def search(self, **params):
-            captured_params.update(params)
-            return _t1_provider_response()
-
-    monkeypatch.setattr(tavily_server, "_make_client", lambda: _Client())
-
-    raw = tavily_server.tavily_search("T1 League of Legends Esports team news roster 2026")
-    payload = json.loads(raw)
-
-    # Search is source retrieval: provider-generated synthesis is intentionally
-    # disabled even though this compatibility fixture still includes an answer.
-    assert captured_params.get("include_answer") is False
-    assert "images" not in payload
-    assert "cdn.example" not in raw
-    assert payload["answer"].startswith("T1 is a South Korean")
-    assert len(payload["results"]) == 2
-
-
-def test_offload_preview_of_that_result_still_contains_both_sources(monkeypatch):
-    class _Client:
-        def search(self, **params):
-            return _t1_provider_response()
-
-    monkeypatch.setattr(tavily_server, "_make_client", lambda: _Client())
-    raw = tavily_server.tavily_search("T1 League of Legends Esports team news roster 2026")
+def test_offload_preview_of_that_result_still_contains_both_sources():
+    raw = json.dumps({**_t1_provider_response(), "images": []})
 
     preview = build_tool_result_preview(raw, budget_chars=4000)
 

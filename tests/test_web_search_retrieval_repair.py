@@ -22,13 +22,13 @@ SCOPE = ResearchScope(conversation_id="retrieval", user_id="test", logical_turn_
 
 
 class SearchBackend:
-    """Stand in for the external MCP call, leaving the real adapter intact."""
+    """Stand in for the provider's SDK client, leaving the real adapter intact."""
 
     def __init__(self):
         self.calls: list[dict] = []
         self.next_results: list[dict] | None = None
 
-    async def ainvoke(self, args):
+    async def search(self, **args):
         self.calls.append(args)
         results = self.next_results
         self.next_results = None
@@ -41,7 +41,7 @@ class SearchBackend:
                 }
                 for rank in range(args["max_results"])
             ]
-        return json.dumps({"results": results})
+        return {"results": results}
 
 
 def session_for(backend, budget=None, *, mode="quick"):

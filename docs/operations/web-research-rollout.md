@@ -4,6 +4,59 @@ Canonical web research is controlled by `WEB_RESEARCH_ENABLED`. Keep the flag
 enabled only after the focused web matrix, non-live suite, and deterministic
 evaluation pass.
 
+## Tavily
+
+`web_search` and `web_open` call Tavily through its Python SDK, inside the API and
+worker processes. There is no Tavily MCP server any more.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `WEB_RESEARCH_TAVILY_ENABLED` | `true` | `false` keeps Tavily off even with a key configured. Image search is separate. |
+| `TAVILY_API_KEY` | empty | Without a key, Tavily is off. |
+| `TAVILY_SEARCH_MAX_RESULTS` | `10` | Highest number of results one search may ask for. |
+| `TAVILY_EXTRACT_MAX_URLS` | `5` | Highest number of pages in one request. Further pages are reported as `page_open_limit`. |
+| `TAVILY_EXTRACT_DEFAULT_DEPTH`, `TAVILY_EXTRACT_DEFAULT_FORMAT`, `TAVILY_EXTRACT_TIMEOUT_SECONDS` | `basic`, `markdown`, `20` | How pages are read. |
+
+`WEB_RESEARCH_ENABLED`, the agent allowlists and the client-only scope apply as before.
+In a non-empty `CHAT_AGENT_ALLOWED_TOOLS` or `SEARCH_AGENT_ALLOWED_TOOLS`, `tavily` allows
+both operations, `tavily_search` allows searching and `tavily_extract` allows opening pages.
+With Tavily off, both tools report `provider_unavailable`.
+
+### Upgrading from the bundled Tavily server
+
+Do these before the new version starts:
+
+1. Look at the `tavily` entry in the deployed `app/ai/mcp_config.json`. If
+   `enabledByDefault` is `false`, or the entry was removed, set
+   `WEB_RESEARCH_TAVILY_ENABLED=false`. Otherwise the key alone would switch Tavily on.
+2. If the entry had its own `env`, `command` or `url`, compare it with the settings above. The
+   app now uses only `TAVILY_API_KEY` from its settings and `https://api.tavily.com`. The SDK
+   still honours the `TAVILY_HTTP_PROXY` and `TAVILY_HTTPS_PROXY` environment variables. A
+   deployment that must use another endpoint has no equivalent setting: keep Tavily off there.
+3. If you merge a customized `mcp_config.json`, delete the entry. Its script no longer exists.
+
+Who used the bundled server's tools, and what replaces them:
+
+| Tool | Used by | Now |
+|---|---|---|
+| `tavily_search` | `web_search`, raw provider diagnostics | `web_search` through the SDK |
+| `tavily_extract` | `web_open`, raw provider diagnostics | `web_open` through the SDK |
+| `tavily_map`, `tavily_crawl` | Models that found them with `tool_search`, on the server or a device | Removed. Add Tavily's official MCP server if you need them. |
+
+The name `tavily` is no longer reserved, so an official server can use it. Its
+`tavily_search` and `tavily_extract` stay hidden from ordinary agents, as before. The app no
+longer copies `TAVILY_API_KEY` into the environment of MCP servers. Give a server its own key
+in its `env`.
+
+`TAVILY_SEARCH_DEFAULT_MAX_RESULTS`, `TAVILY_SEARCH_DEFAULT_DEPTH`,
+`TAVILY_SEARCH_AUTO_PARAMETERS`, `TAVILY_MAP_*` and `TAVILY_CRAWL_*` are gone. They only
+affected direct calls to the bundled server, and are ignored if still set.
+
+Device bundles built from this version have no Tavily server either. A device's saved
+on/off choice for it is ignored.
+
+## Evidence and publication
+
 The answer model receives only MIME-validated, dimension-checked image bytes,
 downscaled to a 512px preview for selection; the full-size rendition is what
 gets published. Candidate metadata is private. A web image is published only
@@ -297,5 +350,6 @@ Release check:
   --output output/audits/web-research-eval.json
 ```
 
-Rollback by disabling `WEB_RESEARCH_ENABLED`; raw Tavily and Brave tools remain
-excluded from ordinary agent binding.
+Rollback by disabling `WEB_RESEARCH_ENABLED`, or only Tavily with
+`WEB_RESEARCH_TAVILY_ENABLED=false`. Raw Tavily and Brave tools remain excluded from
+ordinary agent binding.

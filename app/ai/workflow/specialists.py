@@ -29,6 +29,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.errors import GraphBubbleUp, GraphInterrupt
 from langgraph.types import Command
 
+from app.ai.agents.base_agent import effective_tool_allowlist
 from app.ai.agents.canvas_agent import _build_previous_artifact_message, finalize_canvas_response
 from app.ai.answer_visual_tools import CREATE_ANSWER_VISUAL_TOOL_NAME, create_answer_visual_tool
 from app.ai.hitl_config import calls_requiring_approval, policy_from_context
@@ -52,8 +53,7 @@ from app.ai.web_research.policy import bare_public_url
 from app.ai.web_research.providers import (
     BraveImageSearchProvider,
     ProviderResolver,
-    TavilyPageOpenProvider,
-    TavilyTextSearchProvider,
+    tavily_providers,
 )
 from app.ai.workflow.background_tools import BackgroundToolGate, LoadedToolsMiddleware
 from app.ai.workflow.contracts import (
@@ -810,26 +810,23 @@ class SpecialistFactory:
                 for tool in (getattr(definition.agent, "tools", None) or ())
                 if getattr(tool, "name", None)
             }
-            text_tool = provider_tools.get("tavily_search")
             image_tool = provider_tools.get("brave_image_search")
-            open_tool = provider_tools.get("tavily_extract")
             health_partition = hashlib.sha256(
                 f"{request.user_id}:{request.device_id or 'server'}".encode()
             ).hexdigest()[:16]
+            text, openers = tavily_providers(
+                self._settings,
+                health_key=f"tavily:{health_partition}",
+                allowlist=effective_tool_allowlist(definition.model_config_key),
+            )
             resolver = ProviderResolver(
-                text=(TavilyTextSearchProvider(text_tool, health_key=f"tavily:{health_partition}"),)
-                if text_tool
-                else (),
+                text=text,
                 images=(
                     BraveImageSearchProvider(image_tool, health_key=f"brave:{health_partition}"),
                 )
                 if image_tool
                 else (),
-                openers=(
-                    TavilyPageOpenProvider(open_tool, health_key=f"tavily:{health_partition}"),
-                )
-                if open_tool
-                else (),
+                openers=openers,
             )
             logical_turn_id = _extra_str(request, "turn_id") or request.conversation_id
             requested_mode = getattr(routing_decision, "research_mode", "none")

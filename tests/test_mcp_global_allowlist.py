@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-GLOBAL_DEFAULT_SERVERS = {"widgets", "tavily", "time", "brave_image_search"}
+GLOBAL_DEFAULT_SERVERS = {"widgets", "time", "brave_image_search"}
 MACHINE_SPECIFIC_SERVERS = ("desktop-commander", "mcp-server-for-revit", "excel")
 
 
@@ -30,8 +30,11 @@ def test_brave_image_search_is_a_reserved_managed_server():
     assert "brave_image_search" in MCPManager.DEFAULT_SERVERS
 
 
-def test_tavily_remains_one_global_server_with_multiple_tools():
-    servers = _load_config()["servers"]
+def test_the_servers_own_web_search_is_no_mcp_server():
+    """The name is free again: a deployment may add Tavily's official server under it."""
+    from app.ai.mcp_integration import MCPManager
 
-    assert servers["tavily"]["enabledByDefault"] is True
-    assert "tavily_server.py" in " ".join(servers["tavily"]["args"])
+    assert "tavily" not in _load_config()["servers"]
+    assert "tavily" not in MCPManager.DEFAULT_SERVERS
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / "app" / "ai" / "mcp_servers" / "tavily_server.py").exists()

@@ -42,7 +42,7 @@ Useful commands inside the bundle:
 python -m client_backend run --config .env.client
 python -m client_backend doctor --config .env.client
 python -m client_backend mcp migrate
-python -m client_backend mcp doctor --servers widgets,tavily,time
+python -m client_backend mcp doctor --servers widgets,time
 ```
 
 ## Rebuild From This Repo

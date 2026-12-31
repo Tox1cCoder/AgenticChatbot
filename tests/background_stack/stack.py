@@ -45,7 +45,6 @@ _NO_PROVIDERS = {
     name: ""
     for name in (
         "OPENAI_API_KEY",
-        "TAVILY_API_KEY",
         "BRAVE_SEARCH_API_KEY",
         "LANGSMITH_API_KEY",
         "GOOGLE_API_KEY",
@@ -162,6 +161,7 @@ class Stack:
             "CELERY_BROKER_URL": redis_url,
             "CELERY_RESULT_BACKEND": redis_url,
             "GEMINI_API_KEY": "test-key-not-real",
+            "TAVILY_API_KEY": "test-key-not-real",
             "GOOGLE_GEMINI_BASE_URL": self.world.url,
             "QDRANT_URL": self.world.url,
             # The one model the fake provider lists. The default is another one.

@@ -92,11 +92,11 @@ def _told(bundle) -> list[tuple[str, str, str | None]]:
 
 
 async def test_a_page_the_provider_could_not_read_is_reported_beside_the_one_it_did():
-    class Tool:
-        async def ainvoke(self, _args):
-            return PARTIAL.read_text(encoding="utf-8")
+    class Client:
+        async def extract(self, _urls, **_options):
+            return json.loads(PARTIAL.read_text(encoding="utf-8"))
 
-    session = _session(TavilyPageOpenProvider(Tool()))
+    session = _session(TavilyPageOpenProvider(Client()))
     urls = ["https://docs.example.test/release", "https://docs.example.test/missing"]
 
     bundle = await session.open(urls, QUESTION)

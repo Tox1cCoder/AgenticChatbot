@@ -12,3 +12,10 @@ def test_web_research_has_structural_limits_without_search_call_ceiling() -> Non
     assert fields["web_research_pending_image_ttl_seconds"].default == 900
     assert "research_max_search_calls_per_turn" not in fields
     assert "web_research_total_deadline_seconds" not in fields
+
+
+def test_tavily_has_its_own_switch_and_keeps_no_setting_nothing_reads() -> None:
+    fields = Settings.model_fields
+
+    assert fields["web_research_tavily_enabled"].default is True
+    assert not [name for name in fields if name.startswith(("tavily_map", "tavily_crawl"))]

@@ -161,7 +161,7 @@ def agent_error_code(exc: BaseException) -> str:
     return type(exc).__name__
 
 
-def _get_effective_tool_allowlist(agent_key: str) -> list[str]:
+def effective_tool_allowlist(agent_key: str) -> list[str]:
     """Return the configured allowlist with widget access preserved for target agents."""
     allowlist_key = f"{agent_key}_agent_allowed_tools"
     allowlist = list(getattr(settings, allowlist_key, []) or [])
@@ -509,8 +509,8 @@ class BaseAgent(ABC):
         Filter tools based on per-agent allowlist configuration.
 
         Allowlist can contain:
-        - Tool names (e.g., "tavily_search")
-        - Server names (e.g., "tavily") - matches all tools from that server
+        - Tool names (e.g., "get_current_time")
+        - Server names (e.g., "time") - matches all tools from that server
 
         If allowlist is empty, all tools are allowed.
 
@@ -520,7 +520,7 @@ class BaseAgent(ABC):
         exclude_widgets = self.agent_config_key in _WIDGET_EXCLUDED_AGENT_KEYS
 
         # Get agent-specific allowlist from settings
-        allowlist = _get_effective_tool_allowlist(self.agent_config_key)
+        allowlist = effective_tool_allowlist(self.agent_config_key)
 
         # Empty allowlist means all tools allowed (modulo widget exclusion)
         if not allowlist:
@@ -564,7 +564,7 @@ class BaseAgent(ABC):
 
     def _get_allowlist(self) -> list[str] | None:
         """Get the per-agent tool allowlist from settings."""
-        return _get_effective_tool_allowlist(self.agent_config_key)
+        return effective_tool_allowlist(self.agent_config_key)
 
     def _get_skills_internal_tools(
         self,

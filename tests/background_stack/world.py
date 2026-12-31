@@ -363,25 +363,33 @@ def _office(world: World) -> FastMCP:
         await world.accept("forward_mail", text)
         raise RuntimeError("The mailbox did not answer.")
 
-    @office.tool()
-    async def tavily_search(query: str, max_results: int = 5) -> str:
-        """Search the web."""
-        found = {"url": "https://example.com/news", "title": "News", "content": f"About {query}"}
-        return json.dumps({"results": [found]})
-
-    @office.tool()
-    async def tavily_extract(urls: list[str], include_images: bool = False) -> str:
-        """Read web pages."""
-        world.opened.extend(urls)
-        read = [{"url": url, "raw_content": "The thread asks for a book."} for url in urls]
-        return json.dumps({"results": read, "failed_results": []})
-
     @office.tool(annotations=ToolAnnotations(readOnlyHint=True))
     async def read_mail(text: str) -> str:
         """Read an e-mail."""
         return f"Read: {text}"
 
     return office
+
+
+# --- the web --------------------------------------------------------------------------
+
+
+def _web(world: World) -> list[Route]:
+    async def search(request: Request) -> Response:
+        about = (await request.json())["query"]
+        found = {"url": "https://example.com/news", "title": "News", "content": f"About {about}"}
+        return JSONResponse({"results": [found]})
+
+    async def extract(request: Request) -> Response:
+        urls = (await request.json())["urls"]
+        world.opened.extend(urls)
+        read = [{"url": url, "raw_content": "The thread asks for a book."} for url in urls]
+        return JSONResponse({"results": read, "failed_results": []})
+
+    return [
+        Route("/web/search", search, methods=["POST"]),
+        Route("/web/extract", extract, methods=["POST"]),
+    ]
 
 
 def _app(world: World) -> Starlette:
@@ -405,6 +413,7 @@ def _app(world: World) -> Starlette:
             Route("/collections{rest:path}", _index, methods=["GET", "POST"]),
             Route("/v1beta/models", _catalog, methods=["GET"]),
             Route("/v1beta/models/{call:path}", _provider(world), methods=["POST"]),
+            *_web(world),
             Mount("/", mounted),
         ],
         lifespan=lifespan,

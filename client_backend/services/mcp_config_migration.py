@@ -27,6 +27,10 @@ from client_backend.services.mcp_config_store import MCPConfigStore
 
 _CUSTOM_ADAPTER = TypeAdapter(CustomServerDefinition)
 
+#: Scripts of servers this product used to bundle. A profile written then still names
+#: them; as a custom server each would only fail to start.
+_RETIRED_SCRIPTS = ("mcp_servers/tavily_server.py",)
+
 
 class MCPConfigMigrationConflictError(ValueError):
     """Raised when a modified server collides with a reserved bundled name."""
@@ -78,6 +82,11 @@ def _legacy_servers(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
             (str(name), dict(value)) for name, value in camel.items() if isinstance(value, dict)
         )
     return merged
+
+
+def _is_retired(raw: dict[str, Any]) -> bool:
+    args = [str(arg).replace("\\", "/") for arg in raw.get("args") or []]
+    return any(arg.endswith(_RETIRED_SCRIPTS) for arg in args)
 
 
 def _bundle_signature(value: dict[str, Any]) -> dict[str, Any]:
@@ -241,7 +250,9 @@ def migrate_legacy_mcp_profile(
     payload = json.loads(source_bytes.decode("utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("legacy MCP configuration must be an object")
-    legacy_servers = _legacy_servers(payload)
+    legacy_servers = {
+        name: raw for name, raw in _legacy_servers(payload).items() if not _is_retired(raw)
+    }
     plan = _plan_migration(legacy_servers, store.load_registry())
 
     migration_dir = store.profile_path.parent / "migration"

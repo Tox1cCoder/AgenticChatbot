@@ -1,10 +1,11 @@
 """What each process of the stack runs: the application's own entry points.
 
 ``python -m tests.background_stack.process api <port>`` and so on. Production code
-is used as it is, with four additions. The MCP configuration names the test's
-server. The moments a write is reserved, answered and recorded are announced, so a
-test can end the process exactly there. A worker logs which job it took, and can be
-told to renew its lease less often. The developer's ``.env`` is not read.
+is used as it is, with five additions. The MCP configuration names the test's
+server, and web searches go to the test's own web. The moments a write is reserved,
+answered and recorded are announced, so a test can end the process exactly there. A
+worker logs which job it took, and can be told to renew its lease less often. The
+developer's ``.env`` is not read.
 """
 
 from __future__ import annotations
@@ -29,6 +30,14 @@ def _use_the_test_mcp_servers() -> None:
     from app.ai.mcp_registry import MCPRegistry
 
     MCPRegistry._config_path = os.environ["STACK_MCP_CONFIG"]
+
+
+def _use_the_test_web() -> None:
+    from tavily import AsyncTavilyClient
+
+    from app.ai.web_research import providers
+
+    providers.tavily_client = partial(AsyncTavilyClient, api_base_url=f"{WORLD}/web")
 
 
 async def _announce(point: str, key: str) -> None:
@@ -109,6 +118,7 @@ def main() -> None:
     role, *arguments = sys.argv[1:]
     ignore_dotenv()
     _use_the_test_mcp_servers()
+    _use_the_test_web()
     _announce_receipts()
     if role == "api":
         _api(*arguments)

@@ -702,23 +702,23 @@ class TestWidgetAgentScoping:
         assert "search" not in _WIDGET_EXCLUDED_AGENT_KEYS
 
     def test_target_agent_allowlist_keeps_widgets_access(self, monkeypatch):
-        from app.ai.agents.base_agent import _get_effective_tool_allowlist
+        from app.ai.agents.base_agent import effective_tool_allowlist
         from app.core.config import settings
 
         monkeypatch.setattr(settings, "chat_agent_allowed_tools", ["tavily"], raising=False)
 
-        allowlist = _get_effective_tool_allowlist("chat")
+        allowlist = effective_tool_allowlist("chat")
 
         assert "tavily" in allowlist
         assert "widgets" in allowlist
 
     def test_non_target_agent_allowlist_not_modified(self, monkeypatch):
-        from app.ai.agents.base_agent import _get_effective_tool_allowlist
+        from app.ai.agents.base_agent import effective_tool_allowlist
         from app.core.config import settings
 
         monkeypatch.setattr(settings, "planning_agent_allowed_tools", ["tavily"], raising=False)
 
-        assert _get_effective_tool_allowlist("planning") == ["tavily"]
+        assert effective_tool_allowlist("planning") == ["tavily"]
 
     def test_canvas_edit_deferred_binding_omits_widget_mutations(self):
         from app.ai.canvas_state import CANVAS_EDIT_DENIED_TOOL_NAMES

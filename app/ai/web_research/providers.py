@@ -10,6 +10,10 @@ from datetime import datetime
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
+import httpx
+from tavily import AsyncTavilyClient
+from tavily import errors as tavily_errors
+
 from app.ai.tool_result_rendering import provider_result_text
 from app.ai.web_query_contract import (
     NormalizedWebSearch,
@@ -52,6 +56,10 @@ class ProviderFailure(RuntimeError):
         self.retryable = retryable
         self.retry_after_seconds = retry_after_seconds
         super().__init__(code)
+
+
+#: One search. A slow one gives the turn's other sources a chance.
+_TAVILY_SEARCH_SECONDS = 10
 
 
 class TextSearchProvider(Protocol):
@@ -136,33 +144,91 @@ async def _payload(tool: Any, args: dict[str, Any], *, provider: str) -> dict[st
     return payload
 
 
+#: How the Tavily SDK reports a refusal, as (code, whether asking again can help).
+_TAVILY_REFUSALS: tuple[tuple[type[Exception], str, bool], ...] = (
+    (tavily_errors.TimeoutError, "timeout", True),
+    (tavily_errors.UsageLimitExceededError, "rate_limit", True),
+    (tavily_errors.BadRequestError, "invalid_request", False),
+    (tavily_errors.InvalidAPIKeyError, "authentication", False),
+    (tavily_errors.ForbiddenError, "subscription", False),
+    (httpx.TransportError, "transport_error", True),
+)
+
+
+def _tavily_failure(exc: Exception) -> ProviderFailure:
+    """The kind of failure. What the provider said stays in ``__cause__``."""
+    for kind, code, retryable in _TAVILY_REFUSALS:
+        if isinstance(exc, kind):
+            return ProviderFailure(code, provider="tavily", retryable=retryable)
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500:
+        return ProviderFailure("upstream", provider="tavily", retryable=True)
+    if isinstance(exc, (AttributeError, ValueError)):
+        # The SDK reads the body as a JSON object without checking that it is one.
+        return ProviderFailure("invalid_response", provider="tavily", retryable=False)
+    return ProviderFailure("provider_error", provider="tavily", retryable=False)
+
+
+def _rows(payload: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """The entries of a list in the answer that name a page."""
+    rows = payload.get(key)
+    if not isinstance(rows, list):
+        return []
+    return [row for row in rows if isinstance(row, dict) and row.get("url")]
+
+
+def _joined_passages(first: str, second: str) -> str:
+    passages = f"{first}[...]{second}".split("[...]")
+    return " [...] ".join(dict.fromkeys(filter(None, map(str.strip, passages))))
+
+
 class TavilyTextSearchProvider:
     name = "tavily"
 
-    def __init__(self, tool: Any, *, health_key: str = "tavily:default") -> None:
-        self.tool = tool
+    def __init__(
+        self,
+        client: AsyncTavilyClient,
+        *,
+        health_key: str = "tavily:default",
+        max_results: int = 10,
+    ) -> None:
+        self.client = client
         self.health_key = health_key
+        self.max_results = max_results
 
     async def search(
         self, request: NormalizedWebSearch, *, query_index: int
     ) -> tuple[ProviderSource, ...]:
-        payload = await _payload(self.tool, tavily_search_args(request), provider=self.name)
-        records: list[ProviderSource] = []
-        for rank, raw in enumerate(payload.get("results") or (), start=1):
-            if not isinstance(raw, dict) or not raw.get("url"):
-                continue
-            records.append(
-                ProviderSource(
-                    provider=self.name,
-                    url=str(raw["url"]),
-                    title=str(raw["title"]) if raw.get("title") else None,
-                    snippet=str(raw.get("content") or raw.get("snippet") or "")[:4000] or None,
-                    rank=rank,
-                    query_index=query_index,
-                    published_at=_datetime(raw.get("published_date") or raw.get("published_at")),
-                )
+        args = tavily_search_args(request)
+        args["max_results"] = min(args["max_results"], self.max_results)
+        try:
+            payload = await self.client.search(
+                **args,
+                auto_parameters=False,
+                include_answer=False,
+                timeout=_TAVILY_SEARCH_SECONDS,
             )
-        return tuple(records)
+        except Exception as exc:
+            raise _tavily_failure(exc) from exc
+        records: dict[str, ProviderSource] = {}
+        for rank, raw in enumerate(_rows(payload, "results"), start=1):
+            url = canonicalize_public_url(str(raw["url"]))
+            if url is None or len(url) > 4096:
+                continue
+            passage = str(raw.get("content") or "")
+            if (known := records.get(url)) is not None:
+                joined = _joined_passages(known.snippet or "", passage)
+                records[url] = known.model_copy(update={"snippet": joined[:4000] or None})
+                continue
+            records[url] = ProviderSource(
+                provider=self.name,
+                url=url,
+                title=str(raw.get("title") or "")[:500] or None,
+                snippet=passage[:4000] or None,
+                rank=rank,
+                query_index=query_index,
+                published_at=_datetime(raw.get("published_date")),
+            )
+        return tuple(records.values())
 
 
 def _brave_renditions(raw: dict[str, Any]) -> tuple[str | None, str | None]:
@@ -336,41 +402,99 @@ def _page_failure(raw: dict[str, Any]) -> PageOpenFailure:
 class TavilyPageOpenProvider:
     name = "tavily"
 
-    def __init__(self, tool: Any, *, health_key: str = "tavily:default") -> None:
-        self.tool = tool
+    def __init__(
+        self,
+        client: AsyncTavilyClient,
+        *,
+        health_key: str = "tavily:default",
+        max_urls: int = 5,
+        depth: str = "basic",
+        text_format: str = "markdown",
+        timeout: float = 20.0,
+    ) -> None:
+        self.client = client
         self.health_key = health_key
+        self.max_urls = max_urls
+        self.depth = depth
+        self.text_format = text_format
+        self.timeout = timeout
 
     async def open(
         self, urls: Sequence[str], question: str, *, query_index: int
     ) -> PageOpenResult:
-        args: dict[str, Any] = {"urls": list(urls), "include_images": False}
-        if question:
-            # Only the passages that answer it. Without a question, the page.
-            args |= {"query": question, "chunks_per_source": 3}
-        payload = await _payload(self.tool, args, provider=self.name)
-        records: list[ProviderSource] = []
-        for rank, raw in enumerate(payload.get("results") or (), start=1):
-            if not isinstance(raw, dict) or not raw.get("url"):
-                continue
-            records.append(
+        # Only the passages that answer the question. Without a question, the page.
+        about = {"query": question, "chunks_per_source": 3} if question else {}
+        try:
+            payload = await self.client.extract(
+                list(urls[: self.max_urls]),
+                include_images=False,
+                extract_depth=self.depth,
+                format=self.text_format,
+                timeout=self.timeout,
+                **about,
+            )
+        except Exception as exc:
+            raise _tavily_failure(exc) from exc
+        return PageOpenResult(
+            sources=tuple(
                 ProviderSource(
                     provider=self.name,
-                    url=str(raw["url"]),
-                    title=str(raw["title"]) if raw.get("title") else None,
-                    snippet=str(raw.get("raw_content") or raw.get("content") or "")[:4000]
-                    or None,
+                    url=str(raw["url"])[:4096],
+                    title=str(raw.get("title") or "")[:500] or None,
+                    snippet=str(raw.get("raw_content") or "")[:4000] or None,
                     rank=rank,
                     query_index=query_index,
                 )
-            )
-        return PageOpenResult(
-            sources=tuple(records),
-            failed=tuple(
-                _page_failure(raw)
-                for raw in payload.get("failed_results") or ()
-                if isinstance(raw, dict) and raw.get("url")
+                for rank, raw in enumerate(_rows(payload, "results"), start=1)
+            ),
+            failed=(
+                *map(_page_failure, _rows(payload, "failed_results")),
+                *(
+                    PageOpenFailure(url=url, code="page_open_limit", retryable=False)
+                    for url in urls[self.max_urls :]
+                ),
             ),
         )
+
+
+def tavily_client(api_key: str) -> AsyncTavilyClient:
+    return AsyncTavilyClient(api_key=api_key)
+
+
+def tavily_providers(
+    settings: Any, *, health_key: str, allowlist: Sequence[str]
+) -> tuple[tuple[TavilyTextSearchProvider, ...], tuple[TavilyPageOpenProvider, ...]]:
+    """Tavily's search and page reader, where the deployment and the agent allow them.
+
+    A key is not consent: ``WEB_RESEARCH_TAVILY_ENABLED`` turns the provider off with
+    the key still configured. An agent's allowlist keeps naming the provider, or one of
+    its two operations by the name that operation has always had there.
+    """
+    api_key = getattr(settings, "tavily_api_key", "")
+    if not api_key or not getattr(settings, "web_research_tavily_enabled", True):
+        return (), ()
+    client = tavily_client(api_key)
+
+    def allowed(operation: str) -> bool:
+        return not allowlist or bool({"tavily", operation} & set(allowlist))
+
+    text = TavilyTextSearchProvider(
+        client,
+        health_key=health_key,
+        max_results=getattr(settings, "tavily_search_max_results", 10),
+    )
+    opener = TavilyPageOpenProvider(
+        client,
+        health_key=health_key,
+        max_urls=getattr(settings, "tavily_extract_max_urls", 5),
+        depth=getattr(settings, "tavily_extract_default_depth", "basic"),
+        text_format=getattr(settings, "tavily_extract_default_format", "markdown"),
+        timeout=getattr(settings, "tavily_extract_timeout_seconds", 20.0),
+    )
+    return (
+        (text,) if allowed("tavily_search") else (),
+        (opener,) if allowed("tavily_extract") else (),
+    )
 
 
 __all__ = [
@@ -382,4 +506,6 @@ __all__ = [
     "TavilyTextSearchProvider",
     "TavilyPageOpenProvider",
     "TextSearchProvider",
+    "tavily_client",
+    "tavily_providers",
 ]

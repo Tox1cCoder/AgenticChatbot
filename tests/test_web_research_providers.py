@@ -2,17 +2,14 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from app.ai.web_query_contract import WebSearchRequest, normalize_web_search
 from app.ai.web_research.contracts import ResearchRequest
 from app.ai.web_research.providers import (
     BraveImageSearchProvider,
     ProviderFailure,
-    TavilyTextSearchProvider,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "web_research"
@@ -42,14 +39,6 @@ class _Tool:
 
 def _json(name: str) -> dict:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
-
-
-def _normalized():
-    return normalize_web_search(
-        WebSearchRequest(query="release notes", objective="find current release"),
-        now=datetime(2026, 9, 15, tzinfo=UTC),
-        configured_max_results=5,
-    )
 
 
 def _t1_request(**overrides) -> ResearchRequest:
@@ -85,18 +74,6 @@ def _image(**overrides) -> dict:
 
 def _payload(*images: dict) -> dict:
     return {"provider": "brave_image_search", "images": list(images), "total_results": len(images)}
-
-
-@pytest.mark.asyncio
-async def test_tavily_adapter_drops_raw_content_and_assigns_query_index() -> None:
-    records = await TavilyTextSearchProvider(_Tool(_json("tavily_search_success.json"))).search(
-        _normalized(), query_index=2
-    )
-
-    assert records[0].provider == "tavily"
-    assert records[0].query_index == 2
-    assert records[0].snippet == "Version 9.2 was released."
-    assert "raw_content" not in records[0].model_dump_json()
 
 
 @pytest.mark.asyncio
@@ -268,7 +245,7 @@ async def test_provider_cancellation_is_not_normalized_as_a_failure() -> None:
             return "{}"
 
     task = asyncio.create_task(
-        TavilyTextSearchProvider(Blocking()).search(_normalized(), query_index=1)
+        BraveImageSearchProvider(Blocking()).search(_t1_request())
     )
     await asyncio.sleep(0)
     task.cancel()
@@ -280,9 +257,7 @@ async def test_provider_cancellation_is_not_normalized_as_a_failure() -> None:
 @pytest.mark.asyncio
 async def test_malformed_payload_has_a_bounded_failure() -> None:
     with pytest.raises(ProviderFailure) as raised:
-        await TavilyTextSearchProvider(_Tool(["not", "an", "object"])).search(
-            _normalized(), query_index=1
-        )
+        await BraveImageSearchProvider(_Tool(["not", "an", "object"])).search(_t1_request())
 
     assert raised.value.code == "invalid_response"
     assert raised.value.retryable is False
@@ -292,12 +267,6 @@ async def test_malformed_payload_has_a_bounded_failure() -> None:
 @pytest.mark.parametrize(
     ("payload", "code", "retryable"),
     [
-        # tavily_server._error: no error_type, an explicit retryable flag.
-        (
-            {"error": "Tavily search rate_limit.", "provider": "tavily", "retryable": True},
-            "provider_error",
-            True,
-        ),
         # brave_image_search_server._error vocabulary.
         ({"error": "HTTP 503", "error_type": "upstream", "retryable": True}, "upstream", True),
         ({"error": "HTTP 429", "error_type": "rate_limit", "retryable": True}, "rate_limit", True),
@@ -315,10 +284,10 @@ async def test_malformed_payload_has_a_bounded_failure() -> None:
 async def test_provider_error_payloads_keep_the_servers_retryable_signal(
     payload: dict, code: str, retryable: bool
 ) -> None:
-    """Both servers state ``retryable``; ignoring it disabled retry and the breaker."""
+    """The server states ``retryable``; ignoring it disabled retry and the breaker."""
 
     with pytest.raises(ProviderFailure) as raised:
-        await TavilyTextSearchProvider(_Tool(payload)).search(_normalized(), query_index=1)
+        await BraveImageSearchProvider(_Tool(payload)).search(_t1_request())
 
     assert raised.value.code == code
     assert raised.value.retryable is retryable

@@ -10,15 +10,6 @@
       "enabledByDefault": true,
       "description": "Live UI widget tools for showing interactive tables, charts, dashboards, and forms inside chat"
     },
-    "tavily": {
-      "transport": "stdio",
-      "command": "python",
-      "args": [
-        "app/ai/mcp_servers/tavily_server.py"
-      ],
-      "enabledByDefault": true,
-      "description": "Web search using Tavily API for real-time information retrieval"
-    },
     "time": {
       "transport": "stdio",
       "command": "python",

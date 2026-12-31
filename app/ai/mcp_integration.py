@@ -83,7 +83,7 @@ _SERVER_MCP_ORIGIN = "server_mcp"
 class MCPManager:
     """Manages MCP server connections and tool loading"""
 
-    DEFAULT_SERVERS = {"calculator", "tavily", "time", "widgets", "brave_image_search"}
+    DEFAULT_SERVERS = {"calculator", "time", "widgets", "brave_image_search"}
 
     def __init__(self, config_path: str | None = None):
         """
@@ -241,8 +241,6 @@ class MCPManager:
         )
 
     async def initialize(self) -> None:
-        if settings.tavily_api_key:
-            os.environ["TAVILY_API_KEY"] = settings.tavily_api_key
         if settings.brave_search_api_key:
             os.environ["BRAVE_SEARCH_API_KEY"] = settings.brave_search_api_key
 

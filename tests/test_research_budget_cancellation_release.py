@@ -31,11 +31,9 @@ CONVERSATION_ID = "77777777-7777-7777-7777-777777777777"
 
 
 class _Hanging:
-    name = "tavily_search"
-
-    async def ainvoke(self, args: dict) -> str:
+    async def search(self, **_args) -> dict:
         await asyncio.sleep(30)
-        return "{}"
+        return {}
 
 
 async def _cancel_a_search_mid_flight(budget: ResearchBudget):
