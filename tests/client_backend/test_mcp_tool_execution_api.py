@@ -9,9 +9,11 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, ErrorData
+from pydantic import ValidationError
 
 from app.core.mcp_adapter_utils import FailedToolContent
 from client_backend.api import mcp as mcp_api
+from client_backend.core.config import ClientSettings, client_settings
 from client_backend.schemas.mcp_config import MCPToolExecuteRequest
 
 _INSPECT_SCHEMA = {"type": "object", "properties": {"value": {"type": "integer"}}}
@@ -62,6 +64,17 @@ class _ManagerStub:
         if isinstance(self.answer, Exception):
             raise self.answer
         return self.answer or {"selected": qualified_tool_id}
+
+
+@pytest.fixture(autouse=True)
+def trust(monkeypatch):
+    """Say which tools the operator trusts to only read; both ``inspect`` tools at first."""
+
+    def only(*tool_ids: str) -> None:
+        monkeypatch.setattr(client_settings, "trusted_read_tools", list(tool_ids))
+
+    only("alpha::inspect", "beta::inspect")
+    return only
 
 
 def _session():
@@ -165,7 +178,7 @@ def test_a_refusal_names_the_field_but_not_the_value(tester):
     assert "SECRET" not in detail
 
 
-def test_a_tool_that_may_write_is_not_run_by_the_tester(tester):
+def test_a_trusted_tool_that_does_not_say_it_reads_is_not_run_by_the_tester(tester):
     manager, execute = tester
     manager.tools[1].read_only = False
 
@@ -173,6 +186,54 @@ def test_a_tool_that_may_write_is_not_run_by_the_tester(tester):
 
     assert response.status_code == 403
     assert manager.calls == []
+
+
+@pytest.mark.parametrize(
+    "trusted",
+    [
+        [],
+        ["alpha::inspect"],
+        ["beta::inspect_all"],
+        ["beta::inspec"],
+        ["Beta::inspect"],
+        ["my-beta::inspect"],
+    ],
+    ids=["nothing", "same_name_elsewhere", "longer", "shorter", "other_case", "other_server"],
+)
+def test_a_servers_own_word_does_not_make_its_tool_a_read(tester, trust, trusted):
+    """Only the exact ID an operator listed does; the server may be wrong or lying."""
+    manager, execute = tester
+    trust(*trusted)
+
+    response = execute(arguments={"value": 1}, qualifiedToolId="beta::inspect")
+
+    assert response.status_code == 403
+    assert "beta::inspect" in response.json()["detail"]
+    assert "CLIENT_TRUSTED_READ_TOOLS" in response.json()["detail"]
+    assert manager.calls == []
+
+
+def test_the_trusted_tool_runs(tester, trust):
+    manager, execute = tester
+    trust("beta::inspect")
+
+    assert execute(arguments={"value": 1}).status_code == 200
+    assert manager.calls == [("beta::inspect", {"value": 1})]
+
+
+@pytest.mark.parametrize("listed", ["*", "beta::*", "beta", "beta::", "::inspect", "a: :b"])
+def test_only_exact_tool_ids_can_be_trusted(listed):
+    with pytest.raises(ValidationError, match="server::tool"):
+        ClientSettings(trusted_read_tools=listed)
+
+
+def test_no_tool_is_trusted_until_one_is_listed(monkeypatch):
+    monkeypatch.setenv("CLIENT_ENV_FILE", "")
+    monkeypatch.delenv("CLIENT_TRUSTED_READ_TOOLS", raising=False)
+    assert ClientSettings().trusted_read_tools == []
+
+    monkeypatch.setenv("CLIENT_TRUSTED_READ_TOOLS", "alpha::inspect, beta::inspect")
+    assert ClientSettings().trusted_read_tools == ["alpha::inspect", "beta::inspect"]
 
 
 @pytest.mark.parametrize(
@@ -215,6 +276,17 @@ def test_the_testers_answer_is_bounded(tester):
 
     assert response.json()["data"]["success"] is True
     assert len(response.content) < 1024 * 1024 + 2000
+
+
+def test_the_listing_says_which_tools_the_tester_would_run(monkeypatch, trust):
+    trust("beta::inspect")
+
+    tools = _tools_client(monkeypatch).get("/mcp/tools").json()["data"]["tools"]
+
+    assert {tool["qualifiedId"]: tool["trustedRead"] for tool in tools} == {
+        "alpha::inspect": False,
+        "beta::inspect": True,
+    }
 
 
 def _tools_client(monkeypatch) -> TestClient:

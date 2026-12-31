@@ -82,6 +82,16 @@ for the reads your background turns use often, such as a device's file reading, 
 that the tool really only reads. The rule trusts the tool's other allowlisted metadata too.
 Interactive turns and approvals do not depend on it.
 
+The tool tester in the settings has no approval step, so it runs only trusted reads. On the
+server that is this same rule. The sidecar does not see the server's rules and has its own list
+of exact IDs, empty by default:
+
+```dotenv
+CLIENT_TRUSTED_READ_TOOLS=files::read_file,office::read_mail
+```
+
+Its tools must still declare `readOnlyHint`. Any other tool gets `403` and is not called.
+
 Legacy top-level `execution_timeout_seconds` metadata is ignored for every
 origin.
 

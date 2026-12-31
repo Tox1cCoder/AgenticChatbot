@@ -28,6 +28,7 @@ from app.schemas.runtime_protocol import (
 )
 from client_backend.api.common import make_api_response
 from client_backend.core.auth import require_local_session
+from client_backend.core.config import client_settings
 from client_backend.core.logging import get_logger
 from client_backend.core.security import LocalSessionPayload
 from client_backend.schemas.mcp_config import MCPProfileScope, MCPToolExecuteRequest
@@ -144,6 +145,7 @@ def _tool_payload(tool: Any) -> dict[str, Any]:
         "serverName": tool.server_name,
         "qualifiedId": tool.qualified_id,
         "readOnly": tool.read_only,
+        "trustedRead": tool.read_only and tool.qualified_id in client_settings.trusted_read_tools,
     }
 
 
@@ -598,6 +600,7 @@ async def execute_mcp_tool(
     """Run one read of this device's own servers, for the settings tester.
 
     A tool that may change something is refused: only a chat can have it approved.
+    A server's word that its tool reads counts only for a tool the operator listed.
     """
     manager = get_mcp_manager(_scope(session))
     await manager.initialize()
@@ -618,6 +621,14 @@ async def execute_mcp_tool(
             detail=(
                 f"Tool '{tool_name}' does not say that it only reads, so it can only run "
                 "in a chat, where it can be approved"
+            ),
+        )
+    if not tool["trustedRead"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Tool '{tool['qualifiedId']}' is not trusted to only read. Use it in a chat, or "
+                "check it and add that ID to CLIENT_TRUSTED_READ_TOOLS in the sidecar's settings"
             ),
         )
     try:

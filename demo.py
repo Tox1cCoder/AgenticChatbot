@@ -9583,6 +9583,13 @@ def _render_mcp_tool_tester(selected_tool: dict[str, Any], qualified_id: str) ->
             "Use it in a chat, where you can approve it."
         )
         return
+    if selected_tool.get("trustedRead") is False:
+        st.info(
+            "This tool says that it only reads, but nobody has confirmed it. To test it here, "
+            f"check it and add `{qualified_id}` to CLIENT_TRUSTED_READ_TOOLS in the sidecar's "
+            "settings, then restart the sidecar."
+        )
+        return
     args_schema = selected_tool.get("argsSchema", {})
 
     with st.form(key=f"tool_execute_form_{qualified_id}"):

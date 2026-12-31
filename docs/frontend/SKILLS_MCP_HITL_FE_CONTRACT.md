@@ -152,9 +152,12 @@ Routes (both): `GET /servers`, `GET /servers/{name}`, `POST /servers`,
 inventory also has `GET /sandbox` and `PUT /sandbox` (Sandbox mode, below).
 
 `POST /tools/{toolName}/execute` runs only a tool known to read, else `403`. Sidecar tools
-carry `readOnly`, so a client can leave the form out. Arguments the tool's schema refuses are
-`422`. A failed call is `success: false` with `errorCategory`: `tool_failure` when the tool
-itself reported it (its answer is in `result`), otherwise how the call broke.
+carry `readOnly` (what their server says) and `trustedRead` (it is also listed in the sidecar's
+`CLIENT_TRUSTED_READ_TOOLS`). Only a tool with `trustedRead: true` runs, so a client can leave
+the form out for the others. Arguments the tool's schema refuses are `422`. A failed call is
+`success: false` with `errorCategory`: `tool_failure` when the tool itself reported it (its
+answer is in `result`), otherwise how the call broke. `result` is the tool's content, or
+`{"content": [...], "structuredContent": {...}}` when it also sent typed data.
 
 `GET /mcp/servers` → `data`:
 

@@ -156,6 +156,14 @@ class ClientSettings(BaseSettings):
         default="",
         description="Path to the MCP JSON configuration file. Empty means use default in profile.",
     )
+    trusted_read_tools: list[str] = Field(
+        default=[],
+        description=(
+            "MCP tools the settings tester may run: comma-separated exact 'server::tool' "
+            "IDs. List a tool only after checking that it really only reads; the tester "
+            "has no approval step and keeps no record. Empty means none."
+        ),
+    )
     mcp_startup_timeout_seconds: int = Field(
         default=30,
         description="Timeout for MCP server startup in seconds.",
@@ -365,12 +373,21 @@ class ClientSettings(BaseSettings):
     def _normalize_log_level(cls, v: str) -> str:
         return v.upper()
 
-    @field_validator("workspace_roots", mode="before")
+    @field_validator("workspace_roots", "trusted_read_tools", mode="before")
     @classmethod
-    def _parse_path_list(cls, v):
+    def _parse_comma_separated(cls, v):
         if isinstance(v, str):
             return [p.strip() for p in v.split(",") if p.strip()]
         return v
+
+    @field_validator("trusted_read_tools")
+    @classmethod
+    def _require_exact_tool_ids(cls, values: list[str]) -> list[str]:
+        for value in values:
+            server, separator, tool = value.partition("::")
+            if not (server and separator and tool) or "*" in value:
+                raise ValueError(f"'{value}' is not an exact tool ID of the form server::tool")
+        return values
 
     @field_validator("skills_root", mode="before")
     @classmethod
