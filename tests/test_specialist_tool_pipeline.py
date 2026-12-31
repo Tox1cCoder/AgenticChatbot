@@ -320,14 +320,39 @@ async def test_a_write_whose_arguments_fit_still_gets_its_receipt():
     assert receipts == ["completed"]
 
 
-async def test_a_widget_write_is_left_to_the_server_that_repairs_it():
-    """The widget server reads a state that is broken JSON, or lacks its height."""
-    ran: list[dict] = []
+def _widget_create(ran: list[dict]):
     widget = _mcp_write(ran, name="widget_create", server="widgets")
+    widget.args_schema = {
+        "type": "object",
+        "properties": {"initial_state": {"type": "object"}},
+        "required": ["initial_state"],
+    }
+    return widget
 
-    await _ask_to_write({"meta": '{"html": "<p>'}, widget, hitl_policy={"master_enabled": False})
 
-    assert ran[0]["meta"] == '{"html": "<p>'
+async def test_a_widget_state_sent_as_almost_json_is_read_before_it_is_sent():
+    ran: list[dict] = []
+
+    await _ask_to_write(
+        {"initial_state": '```json\n{"html": "<p>\n</p>", "height": 400}\n```'},
+        _widget_create(ran),
+        hitl_policy={"master_enabled": False},
+    )
+
+    assert ran[0]["initial_state"] == {"html": "<p>\n</p>", "height": 400}
+
+
+async def test_a_widget_state_nobody_can_read_leaves_no_receipt():
+    ran: list[dict] = []
+
+    answer, receipts = await _ask_to_write(
+        {"initial_state": '{"html": "<p>'},
+        _widget_create(ran),
+        hitl_policy={"master_enabled": False},
+    )
+
+    assert (ran, receipts) == ([], [])
+    assert "initial_state must be one JSON object" in answer.content
 
 
 # ----------------------------------------------------------------------

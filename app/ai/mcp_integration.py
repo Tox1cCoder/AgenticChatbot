@@ -204,7 +204,7 @@ class MCPManager:
                     command=command,
                     args=abs_args,
                     cwd=resolved_cwd,
-                    env=server_info.get("env"),
+                    env=self._stdio_env(server_info, bundled=uses_bundled_config),
                 )
             elif transport in {"streamable_http", "sse"}:
                 entry = build_mcp_server_entry(
@@ -220,6 +220,19 @@ class MCPManager:
             server_config[server_name] = entry
 
         return server_config
+
+    @staticmethod
+    def _stdio_env(server_info: dict[str, Any], *, bundled: bool) -> dict[str, str] | None:
+        """The variables a stdio server gets besides the SDK's own short list.
+
+        A server process does not inherit the application's settings, so a bundled
+        server is told the time zone the application itself answers in.
+        """
+        env = server_info.get("env")
+        if not bundled:
+            return env
+        zone = settings.runtime_time_context_timezone
+        return {"RUNTIME_TIME_CONTEXT_TIMEZONE": zone, **(env or {})}
 
     def _get_enabled_server_names(self) -> list[str]:
         """Return names of all enabled servers from configuration."""

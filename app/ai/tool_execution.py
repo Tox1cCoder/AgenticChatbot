@@ -26,6 +26,14 @@ from ..core.rich_response import (
     sanitize_public_image_fields,
 )
 from ..services.tool_result_preview import build_tool_result_preview, describe_omissions
+from ..services.widget_contract import read_widget_state
+from ..services.widget_runtime import (
+    WidgetClosedError,
+    WidgetRecord,
+    WidgetVersionConflictError,
+    check_replaceable,
+    get_widget_store,
+)
 from .answer_visual_tools import CREATE_ANSWER_VISUAL_TOOL_NAME, split_rich_item_result
 from .client_runtime_tools import (
     CLIENT_TOOL_PREFIX,
@@ -657,65 +665,6 @@ def _bind_widget_session_args(
         )
 
     return bound_args
-
-
-async def _widget_access_denied(
-    tool_name: str,
-    tool_args: Any,
-    conversation_id: str | None,
-) -> str | None:
-    """Refuse a widget the active conversation does not own.
-
-    Returns the refusal message, or ``None`` when the call may proceed.
-
-    A widget belongs to the conversation that created it. These tools take only
-    a ``widget_id``, so before this existed a model holding an id from another
-    conversation could read that widget's full HTML, overwrite its state, and
-    close it -- none of which ``session_list_widgets`` would have let it
-    discover, but all of which it could do with the id alone.
-
-    A widget the store does not have is *absent*, not foreign: the tool keeps
-    reporting its own "not found" so a mistyped id does not masquerade as an
-    access decision. A store that cannot answer at all leaves the call alone,
-    because failing closed here would take every widget tool down with it.
-    """
-
-    if tool_name not in _WIDGET_ID_SCOPED_TOOLS:
-        return None
-    if not conversation_id or not isinstance(tool_args, dict):
-        return None
-    widget_id = str(tool_args.get("widget_id") or "").strip()
-    if not widget_id:
-        return None
-
-    try:
-        from app.services.widget_runtime import get_widget_store
-
-        record = await get_widget_store().get(widget_id)
-    except Exception:
-        logger.warning(
-            "Could not revalidate widget %s against conversation %s; allowing the call",
-            widget_id,
-            conversation_id,
-            exc_info=True,
-        )
-        return None
-
-    if record is None:
-        return None
-    if str(getattr(record, "session_id", "")) == str(conversation_id):
-        return None
-
-    logger.warning(
-        "Refused %s for widget %s: owned by another conversation",
-        tool_name,
-        widget_id,
-    )
-    return (
-        f"Widget {widget_id} belongs to a different conversation and is not available here. "
-        "Live widgets do not carry across conversations; build one in this conversation with "
-        "widget_create."
-    )
 
 
 def build_rejected_tool_artifacts(
@@ -1944,15 +1893,92 @@ async def _widget_refusal(
     tool_args: Any,
     conversation_id: str | None,
 ) -> _ToolCallRefusal | None:
-    widget_refusal = await _widget_access_denied(tool_name or "", tool_args, conversation_id)
-    if widget_refusal is None:
+    """Refuse a call on a widget that this conversation does not have, or not like this.
+
+    These tools take only a ``widget_id``, so an id from another conversation would
+    read, overwrite or close that conversation's widget. Without a conversation there
+    is nothing to compare with, and the call is left alone.
+
+    An update that cannot apply is refused here as well as by the widget server. Only
+    here is it certain that nothing was sent, so that no background turn has to stop
+    and ask what became of it.
+    """
+    if tool_name not in _WIDGET_ID_SCOPED_TOOLS:
         return None
-    return _refusal(
-        ToolErrorKind.PERMISSION,
-        message=widget_refusal,
-        hint="Create a widget in this conversation with widget_create.",
-        exception=PermissionError(widget_refusal),
-    )
+    if not conversation_id or not isinstance(tool_args, dict):
+        return None
+    widget_id = str(tool_args.get("widget_id") or "").strip()
+    if not widget_id:
+        return None
+
+    try:
+        record = await get_widget_store().get(widget_id)
+    except Exception:
+        logger.warning(
+            "Could not check widget %s against conversation %s",
+            widget_id,
+            conversation_id,
+            exc_info=True,
+        )
+        message = "The widget store cannot be reached, so the widget was not touched."
+        return _refusal(
+            ToolErrorKind.NETWORK,
+            message=message,
+            hint="Go on without the widget, or try again later.",
+            exception=ConnectionError(message),
+        )
+
+    if record is None:
+        message = f"Widget {widget_id} does not exist. It may have expired."
+        return _refusal(
+            ToolErrorKind.NOT_FOUND,
+            message=message,
+            hint="Create a widget in this conversation with widget_create.",
+            exception=LookupError(message),
+        )
+    if str(record.session_id) != str(conversation_id):
+        logger.warning(
+            "Refused %s for widget %s: owned by another conversation", tool_name, widget_id
+        )
+        message = (
+            f"Widget {widget_id} belongs to a different conversation and is not available "
+            "here. Live widgets do not carry across conversations."
+        )
+        return _refusal(
+            ToolErrorKind.PERMISSION,
+            message=message,
+            hint="Create a widget in this conversation with widget_create.",
+            exception=PermissionError(message),
+        )
+    if tool_name == "widget_update":
+        return _stale_update_refusal(record, tool_args.get("version"))
+    return None
+
+
+def _stale_update_refusal(record: WidgetRecord, version: Any) -> _ToolCallRefusal | None:
+    if not isinstance(version, int):
+        # The argument check says what is wrong with it.
+        return None
+    try:
+        check_replaceable(
+            record.widget_id,
+            status=record.status,
+            version=record.version,
+            expected_version=version,
+        )
+    except (WidgetClosedError, WidgetVersionConflictError) as exc:
+        closed = isinstance(exc, WidgetClosedError)
+        return _refusal(
+            ToolErrorKind.ARGUMENT,
+            message=f"{exc}.",
+            hint=(
+                "Create a new widget with widget_create."
+                if closed
+                else "Read it with widget_get_state, then update the version you read."
+            ),
+            exception=exc,
+        )
+    return None
 
 
 def _missing_name_refusal(tool_name: str | None) -> _ToolCallRefusal | None:
@@ -2058,20 +2084,31 @@ def _device_binding_refusal(
     )
 
 
-#: Their server reads a state sent as broken JSON or without a height, and says how to
-#: mend what it cannot read. It is this application's own, and refuses before any effect.
-_SELF_REPAIRING_TOOLS = frozenset({"widgets::widget_create", "widgets::widget_update"})
+#: The argument that carries a widget's state. Models often send it as text, or as
+#: almost-JSON, which the widget contract can read and a JSON Schema only refuses.
+_WIDGET_STATE_ARGUMENTS = {
+    "widgets::widget_create": "initial_state",
+    "widgets::widget_update": "state",
+}
+
+
+def _with_widget_state_read(tool: Any, arguments: Any) -> Any:
+    metadata = getattr(tool, "metadata", None)
+    qualified_id = metadata.get("qualified_tool_id") if isinstance(metadata, dict) else None
+    field = _WIDGET_STATE_ARGUMENTS.get(str(qualified_id))
+    if field is None or not isinstance(arguments, dict) or field not in arguments:
+        return arguments
+    try:
+        return {**arguments, field: read_widget_state(arguments[field], field=field)}
+    except ValueError as exc:
+        raise InvalidToolArgumentsError(f"Invalid arguments: {exc}") from None
 
 
 def _checked_arguments(tool: Any, arguments: Any) -> Any:
     """``arguments`` as they are sent, or :class:`InvalidToolArgumentsError`."""
     schema = getattr(tool, "args_schema", None)
     if isinstance(schema, dict):
-        metadata = getattr(tool, "metadata", None)
-        qualified_id = metadata.get("qualified_tool_id") if isinstance(metadata, dict) else None
-        if qualified_id in _SELF_REPAIRING_TOOLS:
-            return arguments
-        return prepare_mcp_arguments(schema, arguments or {})
+        return prepare_mcp_arguments(schema, _with_widget_state_read(tool, arguments or {}))
     if (
         isinstance(schema, type)
         and issubclass(schema, BaseModel)
@@ -2127,7 +2164,7 @@ async def _pre_check_tool_call(
 ) -> tuple[Any | None, _ToolCallRefusal | None]:
     """The tool to run, or the first check that refuses the call.
 
-    In order: widget ownership, a missing name, a missing tool (after
+    In order: the widget it addresses, a missing name, a missing tool (after
     recovery), the client-only scope, the client device binding.
     """
     refusal = await _widget_refusal(tool_name, tool_args, context.conversation_id)

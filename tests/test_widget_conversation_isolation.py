@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.ai.tool_execution import _widget_access_denied
+from app.ai.tool_execution import _widget_refusal
 from app.services import widget_runtime
 from app.services.widget_runtime import InMemoryWidgetStore
 
@@ -29,6 +29,11 @@ def store(monkeypatch) -> InMemoryWidgetStore:
     return created
 
 
+async def _denied(tool_name: str, args: dict[str, str], conversation_id: str | None) -> str | None:
+    refusal = await _widget_refusal(tool_name, args, conversation_id)
+    return refusal.summary.message if refusal else None
+
+
 async def _widget_in_a(store: InMemoryWidgetStore) -> str:
     record = await store.create(
         session_id=CONVERSATION_A,
@@ -43,7 +48,7 @@ async def _widget_in_a(store: InMemoryWidgetStore) -> str:
 async def test_another_conversations_widget_is_refused(store, tool_name: str) -> None:
     widget_id = await _widget_in_a(store)
 
-    denied = await _widget_access_denied(
+    denied = await _denied(
         tool_name, {"widget_id": widget_id}, CONVERSATION_B
     )
 
@@ -57,21 +62,19 @@ async def test_another_conversations_widget_is_refused(store, tool_name: str) ->
 async def test_the_owning_conversation_still_reaches_its_own_widget(store, tool_name: str) -> None:
     widget_id = await _widget_in_a(store)
 
-    assert await _widget_access_denied(tool_name, {"widget_id": widget_id}, CONVERSATION_A) is None
+    assert await _denied(tool_name, {"widget_id": widget_id}, CONVERSATION_A) is None
 
 
 @pytest.mark.asyncio
-async def test_a_missing_widget_keeps_the_tool_s_own_not_found_error(store) -> None:
-    """Absent is not foreign. The tool reports "not found" as it always did."""
-
-    assert (
-        await _widget_access_denied(
-            "widget_get_state",
-            {"widget_id": "33333333-3333-4333-8333-333333333333"},
-            CONVERSATION_B,
-        )
-        is None
+@pytest.mark.parametrize("tool_name", WIDGET_ID_TOOLS)
+async def test_a_missing_widget_is_absent_not_foreign(store, tool_name: str) -> None:
+    denied = await _denied(
+        tool_name, {"widget_id": "33333333-3333-4333-8333-333333333333"}, CONVERSATION_B
     )
+
+    assert denied is not None
+    assert "does not exist" in denied
+    assert "conversation" not in denied
 
 
 @pytest.mark.asyncio
@@ -79,7 +82,7 @@ async def test_tools_not_addressed_by_widget_id_are_untouched(store) -> None:
     widget_id = await _widget_in_a(store)
 
     for tool_name in ("widget_create", "session_list_widgets", "web_search"):
-        denied = await _widget_access_denied(
+        denied = await _denied(
             tool_name, {"widget_id": widget_id}, CONVERSATION_B
         )
         assert denied is None
@@ -96,7 +99,7 @@ async def test_no_conversation_context_does_not_invent_an_allow(store) -> None:
 
     widget_id = await _widget_in_a(store)
 
-    assert await _widget_access_denied("widget_get_state", {"widget_id": widget_id}, None) is None
+    assert await _denied("widget_get_state", {"widget_id": widget_id}, None) is None
 
 
 # ---------------------------------------------------------------------------

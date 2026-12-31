@@ -18,6 +18,7 @@ from app.services.widget_runtime import (
     _WATCH_RETRY_LIMIT,
     RedisWidgetStore,
     WidgetStatus,
+    WidgetVersionConflictError,
 )
 
 
@@ -90,14 +91,13 @@ async def test_close_racing_another_write_does_not_reuse_its_version(stores, mon
     assert closed.status == WidgetStatus.CLOSED
 
 
-@pytest.mark.parametrize("operation", ["close", "update", "patch"])
+@pytest.mark.parametrize("operation", ["close", "patch"])
 async def test_a_write_that_keeps_losing_the_race_gives_up(stores, monkeypatch, operation):
     store, racer = stores
     widget_id, key = await _widget(store)
     _another_write_lands_after_each_read(monkeypatch, key, racer, times=_WATCH_RETRY_LIMIT + 5)
     write = {
         "close": lambda: store.close(widget_id),
-        "update": lambda: store.update(widget_id, {"count": 1}),
         "patch": lambda: store.patch(widget_id, {"count": 1}),
     }[operation]
 
@@ -106,3 +106,16 @@ async def test_a_write_that_keeps_losing_the_race_gives_up(stores, monkeypatch, 
     stored_status = racer.hget(key, "status")
 
     assert stored_status == WidgetStatus.ACTIVE.value
+
+
+async def test_an_update_racing_another_write_replaces_nothing(stores, monkeypatch):
+    store, racer = stores
+    widget_id, key = await _widget(store)
+    _another_write_lands_after_each_read(monkeypatch, key, racer, times=1)
+
+    with pytest.raises(WidgetVersionConflictError) as conflict:
+        await store.update(widget_id, {"count": 9}, expected_version=1)
+    stored = (racer.hget(key, "version"), racer.hget(key, "state"))
+
+    assert conflict.value.current_version == 2
+    assert stored == ("2", '{"count":0}')

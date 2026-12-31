@@ -116,19 +116,29 @@ def coerce_widget_state_object(raw: Any, *, field: str = "initial_state") -> dic
     )
 
 
+def read_widget_state(raw: Any, *, field: str) -> dict[str, Any]:
+    """The state to store for what a model sent as ``field``, or ``ValueError``."""
+    state = coerce_widget_state_object(raw, field=field)
+    validate_html_widget_state(state)
+    return {**state, "height": round(float(state["height"]))}
+
+
 def validate_html_widget_state(state: Any) -> None:
     """Validate an HTML widget state against the minimal contract.
 
     Raises ``ValueError`` with a clear, model-readable message for each failure:
-    non-object state, missing/empty html content, missing height, non-numeric
-    height, or height outside the accepted iframe range.
+    non-object state, missing/empty/non-text html content, missing height,
+    non-numeric height, height outside the accepted iframe range, or a caption
+    that is not text.
     """
     if not isinstance(state, dict):
         raise ValueError("widget state must be a JSON object")
 
-    html = str(state.get("html") or "").strip()
-    if not html:
+    html = state.get("html")
+    if not isinstance(html, str) or not html.strip():
         raise ValueError("html widget requires non-empty html content in state.html")
+    if not isinstance(state.get("caption") or "", str):
+        raise ValueError("html widget caption must be text")
 
     if "height" not in state or state.get("height") is None:
         raise ValueError("html widget requires a numeric height in state.height")

@@ -1532,11 +1532,12 @@ class _MustNotRunTool:
 
 
 def _refused_by_widget_gate(monkeypatch, tool):
-    async def _deny(tool_name, tool_args, conversation_id):
-        return "Widget w-1 belongs to another conversation."
+    class _Store:
+        async def get(self, widget_id):
+            return SimpleNamespace(widget_id=widget_id, session_id="another-conversation")
 
-    monkeypatch.setattr("app.ai.tool_execution._widget_access_denied", _deny)
-    return {tool.name: tool}, {}
+    monkeypatch.setattr("app.ai.tool_execution.get_widget_store", _Store)
+    return {tool.name: tool}, {"conversation_id": "conv-1"}
 
 
 def _stub_recovery(monkeypatch, *, recovered_tool=None, needs_approval=False):
@@ -1573,7 +1574,8 @@ def _refused_wrong_device(monkeypatch, tool):
             _refused_by_widget_gate,
             "widget_get_state",
             "permission",
-            "Widget w-1 belongs to another conversation.",
+            "Widget w-1 belongs to a different conversation and is not available here. "
+            "Live widgets do not carry across conversations.",
             "PermissionError",
         ),
         (
@@ -1623,7 +1625,7 @@ async def test_a_refused_call_reports_its_reason_and_never_runs(
     tool_map, call_kwargs = arrange(monkeypatch, bound)
 
     outputs, artifacts, _ = await execute_tool_calls(
-        tool_calls=[{"id": "call-1", "name": tool_name, "args": {}}],
+        tool_calls=[{"id": "call-1", "name": tool_name, "args": {"widget_id": "w-1"}}],
         tool_map=tool_map,
         **call_kwargs,
     )

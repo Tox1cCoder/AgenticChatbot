@@ -68,6 +68,45 @@ class WidgetRecord:
             "expires_at": self.expires_at,
         }
 
+    def descriptor(self) -> dict[str, Any]:
+        """What names and mounts the widget, without its document."""
+        return {
+            "widget_id": self.widget_id,
+            "session_id": self.session_id,
+            "title": self.title,
+            "status": self.status.value,
+            "version": self.version,
+        }
+
+
+class WidgetClosedError(ValueError):
+    """A closed widget takes no further state."""
+
+    def __init__(self, widget_id: str) -> None:
+        super().__init__(f"Widget {widget_id} is closed and takes no changes")
+
+
+class WidgetVersionConflictError(ValueError):
+    """The widget changed after the version this update was written against."""
+
+    def __init__(self, widget_id: str, *, expected: int, current: int) -> None:
+        self.current_version = current
+        super().__init__(
+            f"Widget {widget_id} is at version {current}, not {expected}. Nothing was changed"
+        )
+
+
+def check_replaceable(
+    widget_id: str, *, status: WidgetStatus | str, version: int, expected_version: int
+) -> None:
+    """Raise unless the state written against ``expected_version`` may replace this one."""
+    if WidgetStatus(status) is WidgetStatus.CLOSED:
+        raise WidgetClosedError(widget_id)
+    if version != expected_version:
+        raise WidgetVersionConflictError(
+            widget_id, expected=expected_version, current=version
+        )
+
 
 def _kept_changing(widget_id: str) -> ValueError:
     return ValueError(
@@ -101,7 +140,7 @@ class WidgetStore(Protocol):
         self,
         widget_id: str,
         state: dict[str, Any],
-        expected_version: int | None = None,
+        expected_version: int,
     ) -> WidgetRecord: ...
 
     async def patch(
@@ -178,19 +217,19 @@ class InMemoryWidgetStore:
         self,
         widget_id: str,
         state: dict[str, Any],
-        expected_version: int | None = None,
+        expected_version: int,
     ) -> WidgetRecord:
         _validate_state_size(state)
         async with self._lock:
             data = self._widgets.get(widget_id)
             if data is None:
                 raise KeyError(f"Widget {widget_id} not found")
-            if data["status"] == WidgetStatus.CLOSED.value:
-                raise ValueError(f"Widget {widget_id} is closed")
-            if expected_version is not None and data["version"] != expected_version:
-                raise ValueError(
-                    f"Version mismatch: expected {expected_version}, current {data['version']}"
-                )
+            check_replaceable(
+                widget_id,
+                status=data["status"],
+                version=data["version"],
+                expected_version=expected_version,
+            )
             data["state"] = state
             data["version"] += 1
             data["updated_at"] = time.time()
@@ -209,7 +248,7 @@ class InMemoryWidgetStore:
             if data is None:
                 raise KeyError(f"Widget {widget_id} not found")
             if data["status"] == WidgetStatus.CLOSED.value:
-                raise ValueError(f"Widget {widget_id} is closed")
+                raise WidgetClosedError(widget_id)
             merged = {**data["state"], **patch}
             _validate_state_size(merged)
             data["state"] = merged
@@ -351,7 +390,7 @@ class RedisWidgetStore:
         self,
         widget_id: str,
         state: dict[str, Any],
-        expected_version: int | None = None,
+        expected_version: int,
     ) -> WidgetRecord:
         _validate_state_size(state)
         key = self._key(widget_id)
@@ -364,14 +403,13 @@ class RedisWidgetStore:
                         data = pipe.hgetall(key)
                         if not data:
                             raise KeyError(f"Widget {widget_id} not found")
-                        if data.get("status") == WidgetStatus.CLOSED.value:
-                            raise ValueError(f"Widget {widget_id} is closed")
                         current_version = int(data.get("version", 0))
-                        if expected_version is not None and current_version != expected_version:
-                            raise ValueError(
-                                f"Version mismatch: expected {expected_version}, "
-                                f"current {current_version}"
-                            )
+                        check_replaceable(
+                            widget_id,
+                            status=data.get("status", WidgetStatus.ACTIVE.value),
+                            version=current_version,
+                            expected_version=expected_version,
+                        )
                         new_version = current_version + 1
                         now = time.time()
                         ttl_seconds = int(data.get("ttl_seconds", DEFAULT_WIDGET_TTL_SECONDS))
@@ -417,7 +455,7 @@ class RedisWidgetStore:
                         if not data:
                             raise KeyError(f"Widget {widget_id} not found")
                         if data.get("status") == WidgetStatus.CLOSED.value:
-                            raise ValueError(f"Widget {widget_id} is closed")
+                            raise WidgetClosedError(widget_id)
                         current_state = json.loads(data.get("state", "{}"))
                         merged = {**current_state, **patch}
                         _validate_state_size(merged)

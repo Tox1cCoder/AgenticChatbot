@@ -22,19 +22,29 @@ if _project_root not in sys.path:
 
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402
-from pydantic import BeforeValidator, WithJsonSchema  # noqa: E402
+from mcp.types import ToolAnnotations  # noqa: E402
+from pydantic import BeforeValidator, Field, WithJsonSchema  # noqa: E402
 
 from app.services.widget_contract import (  # noqa: E402
     MAX_WIDGET_HEIGHT,
     MIN_WIDGET_HEIGHT,
     coerce_widget_state_object,
-    validate_html_widget_state,
+    read_widget_state,
 )
-from app.services.widget_runtime import get_widget_store  # noqa: E402
+from app.services.widget_runtime import (  # noqa: E402
+    WidgetVersionConflictError,
+    get_widget_store,
+)
 
 logger = logging.getLogger(__name__)
 
 mcp = FastMCP("widgets")
+
+_MAX_LISTED_WIDGETS = 50
+_READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+
+WidgetId = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")]
+SessionId = Annotated[str, Field(min_length=1, max_length=128)]
 
 
 def _coerce_state_argument(raw: Any, *, field: str) -> Any:
@@ -104,9 +114,9 @@ WidgetState = Annotated[dict[str, Any], BeforeValidator(_coerce_state), _STATE_S
 
 @mcp.tool()
 async def widget_create(
-    session_id: str,
+    session_id: SessionId,
     initial_state: InitialWidgetState,
-    title: str = "",
+    title: Annotated[str, Field(max_length=200)] = "",
 ) -> str:
     """Create a live HTML widget that appears inside the chat conversation.
 
@@ -173,28 +183,32 @@ async def widget_create(
         title: Optional short human-readable title for the widget.
 
     Returns:
-        JSON object with the placement marker and the created widget's record.
+        JSON object with the placement marker and the created widget's id, title,
+        status and version.
     """
     store = get_widget_store()
-    # Coerced again here (idempotent for a dict) because direct in-process
-    # callers bypass the argument validator above.
-    state = coerce_widget_state_object(initial_state, field="initial_state")
-    validate_html_widget_state(state)
     record = await store.create(
         session_id=session_id,
-        initial_state=state,
+        initial_state=read_widget_state(initial_state, field="initial_state"),
         title=title or None,
     )
     return json.dumps(
-        {"marker": f"<!--rich:widget:{record.widget_id}-->", **record.to_dict()}, default=str
+        {"marker": f"<!--rich:widget:{record.widget_id}-->", **record.descriptor()}
+    )
+
+
+def _not_found(widget_id: str) -> ValueError:
+    return ValueError(
+        f"not_found: Widget {widget_id} does not exist. It may have expired; build a new one "
+        "with widget_create."
     )
 
 
 @mcp.tool()
 async def widget_update(
-    widget_id: str,
+    widget_id: WidgetId,
     state: WidgetState,
-    version: int = 0,
+    version: Annotated[int, Field(ge=1)],
 ) -> str:
     """Replace the full state of an existing live HTML widget.
 
@@ -207,29 +221,29 @@ async def widget_update(
         widget_id: The widget to update (returned by widget_create).
         state: Object with the new complete widget state
             (`{"html": "...", "height": 620, "caption": "..."}`).
-        version: Expected current version for optimistic concurrency (0 = skip check).
+        version: The version this state replaces, from the last widget result. If the
+            widget changed since, nothing is replaced: read it with widget_get_state and
+            send the update again.
 
     Returns:
-        JSON object with the updated widget record.
+        JSON object with the widget's id, title, status and new version.
     """
     store = get_widget_store()
-    # Coerced again here (idempotent for a dict) because direct in-process
-    # callers bypass the argument validator above.
-    new_state = coerce_widget_state_object(state, field="state")
-    existing = await store.get(widget_id)
-    if existing is None:
-        raise KeyError(f"Widget {widget_id} not found")
-    validate_html_widget_state(new_state)
-    record = await store.update(
-        widget_id=widget_id,
-        state=new_state,
-        expected_version=version if version > 0 else None,
-    )
-    return json.dumps(record.to_dict(), default=str)
+    new_state = read_widget_state(state, field="state")
+    try:
+        record = await store.update(widget_id, new_state, expected_version=version)
+    except KeyError:
+        raise _not_found(widget_id) from None
+    except WidgetVersionConflictError as exc:
+        raise ValueError(
+            f"version_conflict: {exc}. Read the widget with widget_get_state, then update "
+            f"version {exc.current_version}."
+        ) from None
+    return json.dumps(record.descriptor())
 
 
-@mcp.tool()
-async def widget_get_state(widget_id: str) -> str:
+@mcp.tool(annotations=_READ)
+async def widget_get_state(widget_id: WidgetId) -> str:
     """Read back the current state of a live widget.
 
     Call this on a follow-up turn to see what data the widget currently
@@ -239,17 +253,17 @@ async def widget_get_state(widget_id: str) -> str:
         widget_id: The widget to inspect.
 
     Returns:
-        JSON object with the widget's current record, or an error if not found.
+        JSON object with the widget's current record. A closed widget can still be read.
     """
     store = get_widget_store()
     record = await store.get(widget_id)
     if record is None:
-        return json.dumps({"error": f"Widget {widget_id} not found"})
+        raise _not_found(widget_id)
     return json.dumps(record.to_dict(), default=str)
 
 
 @mcp.tool()
-async def widget_close(widget_id: str) -> str:
+async def widget_close(widget_id: WidgetId) -> str:
     """Close a live widget so it is no longer interactive.
 
     The widget will still be visible in message history but will stop
@@ -262,23 +276,35 @@ async def widget_close(widget_id: str) -> str:
         JSON object confirming the widget is closed.
     """
     store = get_widget_store()
-    record = await store.close(widget_id)
-    return json.dumps(record.to_dict(), default=str)
+    try:
+        record = await store.close(widget_id)
+    except KeyError:
+        raise _not_found(widget_id) from None
+    return json.dumps(record.descriptor())
 
 
-@mcp.tool()
-async def session_list_widgets(session_id: str) -> str:
-    """List all live widgets in a conversation session.
+@mcp.tool(annotations=_READ)
+async def session_list_widgets(session_id: SessionId) -> str:
+    """List the live widgets of a conversation session, newest first.
+
+    Read one widget's document with widget_get_state.
 
     Args:
         session_id: The conversation/session ID.
 
     Returns:
-        JSON array of widget records for this session.
+        JSON object: `widgets`, each with its id, title, status and version, and the
+        `total` number of widgets when that is more than are listed.
     """
     store = get_widget_store()
     records = await store.list_by_session(session_id)
-    return json.dumps([r.to_dict() for r in records], default=str)
+    records.sort(key=lambda record: record.created_at, reverse=True)
+    return json.dumps(
+        {
+            "widgets": [record.descriptor() for record in records[:_MAX_LISTED_WIDGETS]],
+            "total": len(records),
+        }
+    )
 
 
 if __name__ == "__main__":

@@ -32,6 +32,7 @@ from app.ai.web_research.providers import ProviderResolver
 from app.ai.web_research.service import WebResearchService
 from app.core.source_figures import SourceFigureError
 from app.services.web_image_service import FetchedWebImage
+from tests.tool_call_support import KeepsEveryResult
 
 
 class _TextProvider:
@@ -132,7 +133,12 @@ def _ref(session, candidate_id: str):
     return session.known_image(candidate_id).reference_id
 
 
-async def _compose(session, cells: list[dict], **extra) -> dict:
+async def _compose(session, cells: list[dict], *, scoped: bool = False, **extra) -> dict:
+    owner = (
+        {"conversation_id": session.scope.conversation_id, "user_id": session.scope.user_id}
+        if scoped
+        else {}
+    )
     with tool_execution_context(
         conversation_id=session.scope.conversation_id,
         logical_turn_id="turn-1",
@@ -147,8 +153,10 @@ async def _compose(session, cells: list[dict], **extra) -> dict:
                 }
             ],
             tool_map={COMPOSE_SOURCE_FIGURE_TOOL_NAME: create_compose_source_figure_tool()},
+            **owner,
         )
-    return {"output": json.loads(_outputs[0]["content"]), "artifact": artifacts[0]}
+    content = _outputs[0]["content"]
+    return {"output": content if scoped else json.loads(content), "artifact": artifacts[0]}
 
 
 def _cells(*ids: str) -> list[dict]:
@@ -206,6 +214,35 @@ async def test_composed_figure_cells_carry_their_own_sources_and_protected_media
         assert "images.test" not in json.dumps(figure)
     assert figure["_internal"]["candidate_ids"] == ["I1", "I2"]
     assert "fallback_markdown" not in json.dumps(result["output"])
+
+
+@pytest.mark.asyncio
+async def test_an_image_of_another_turn_cannot_be_composed():
+    earlier, _service = await _session([_urls("a", 2, 640)])
+    earlier.model_evidence_blocks()
+    current, _service = await _session([_urls("b", 1, 640)])
+    current.model_evidence_blocks()
+
+    result = await _compose(current, _cells("I2"))
+
+    assert "I2" in result["output"]["message"]
+    assert "_rich_item_candidates" not in result["artifact"]
+
+
+@pytest.mark.asyncio
+async def test_a_stored_figure_result_names_no_reference_or_candidate(monkeypatch):
+    store = KeepsEveryResult()
+    monkeypatch.setattr("app.ai.tool_execution._resolve_offload_service", lambda: store)
+    session, _service = await _session([_urls("a", 2, 640)])
+    session.model_evidence_blocks()
+
+    result = await _compose(session, _cells("I1", "I2"), scoped=True)
+
+    [stored] = store.stored
+    figure = _figure(result)
+    assert figure["id"] in stored
+    assert "_internal" not in stored and "/web-images/" not in stored
+    assert not any(ref in stored for ref in figure["_internal"]["reference_ids"])
 
 
 # ---------------------------------------------------------------------------

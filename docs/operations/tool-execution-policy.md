@@ -103,8 +103,20 @@ again against the schema it has now, and answers `INVALID_ARGUMENTS`.
   catalog. The log names it: `MCP tool '<server>::<tool>' is not offered`.
 - An object or array sent as its JSON text is read. Other conversions a server may do itself,
   such as `"5"` for a number, are refused.
-- `widget_create` and `widget_update` are checked by the widget server, which repairs some
-  malformed states.
+- The state of `widget_create` and `widget_update` is read first by the widget contract, so
+  a state sent as text or as almost-JSON still arrives as an object. One it cannot read is
+  refused like any other argument.
+
+`widget_update` names the version it replaces. When the widget has changed since, is closed or
+has expired, the update is refused before it is sent and nothing is overwritten. The widget
+server makes the same check when it writes. A call on a widget is also refused while the widget
+store cannot say which conversation owns it.
+
+The bundled clock and calculator, `widget_get_state` and `session_list_widgets` mark themselves
+as read-only. As for any MCP tool, the mark counts only under a rule of its own, for example
+`{"clock":{"match":{"tool_origin":"server_mcp","qualified_tool_id":"time::get_current_time"},"trust_mcp_metadata":true}}`.
+The clock answers in `RUNTIME_TIME_CONTEXT_TIMEZONE` when no zone is asked for, and an unknown
+zone is an error.
 
 ## Deadline ordering and cancellation
 

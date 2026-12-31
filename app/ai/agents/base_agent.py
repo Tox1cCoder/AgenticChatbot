@@ -170,6 +170,16 @@ def effective_tool_allowlist(agent_key: str) -> list[str]:
     return allowlist
 
 
+def _without_session_id(args_schema: Any) -> Any:
+    """The schema without the conversation, which the application fills in itself."""
+    if not isinstance(args_schema, dict):
+        return args_schema
+    properties = dict(args_schema.get("properties") or {})
+    properties.pop("session_id", None)
+    required = [name for name in args_schema.get("required") or () if name != "session_id"]
+    return {**args_schema, "properties": properties, "required": required}
+
+
 def _wrap_widget_session_tool(tool: BaseTool, conversation_id: str) -> BaseTool:
     """Return a tool wrapper that forces widget session-scoped args to the active conversation."""
 
@@ -192,7 +202,7 @@ def _wrap_widget_session_tool(tool: BaseTool, conversation_id: str) -> BaseTool:
 
     args_schema = getattr(tool, "args_schema", None)
     if args_schema is not None:
-        structured_tool_kwargs["args_schema"] = args_schema
+        structured_tool_kwargs["args_schema"] = _without_session_id(args_schema)
         structured_tool_kwargs["infer_schema"] = False
 
     return StructuredTool.from_function(**structured_tool_kwargs)

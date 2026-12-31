@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
@@ -16,6 +17,7 @@ from app.ai.tool_execution import execute_tool_calls
 from app.ai.web_research.contracts import ProviderSource
 from app.ai.web_research.source_registry import SourceRegistry
 from app.services.ai_service import AIService
+from tests.tool_call_support import KeepsEveryResult
 
 _STEPS = {
     "variant": "steps",
@@ -47,7 +49,8 @@ def _session() -> SimpleNamespace:
     return SimpleNamespace(source_registry=registry)
 
 
-async def _call(args: dict, *, call_id: str = "call-v1", session=None):
+async def _call(args: dict, *, call_id: str = "call-v1", session=None, scoped: bool = False):
+    scope = {"conversation_id": str(uuid4()), "user_id": str(uuid4())} if scoped else {}
     tool = create_answer_visual_tool()
     with tool_execution_context(
         conversation_id="conv-1",
@@ -57,6 +60,7 @@ async def _call(args: dict, *, call_id: str = "call-v1", session=None):
         return await execute_tool_calls(
             tool_calls=[{"id": call_id, "name": CREATE_ANSWER_VISUAL_TOOL_NAME, "args": args}],
             tool_map={CREATE_ANSWER_VISUAL_TOOL_NAME: tool},
+            **scope,
         )
 
 
@@ -107,6 +111,37 @@ async def test_unknown_evidence_returns_a_retryable_error_and_no_candidate():
     assert content["retryable"] is True
     assert "S7" in content["message"]
     assert "_rich_item_candidates" not in artifacts[0]
+
+
+@pytest.mark.asyncio
+async def test_a_source_of_an_earlier_turn_is_unknown_in_this_one():
+    visual = {
+        "variant": "bars",
+        "title": "FPS",
+        "unit": "FPS",
+        "basis": "measured",
+        "bars": [{"label": "Stock", "value": 100, "evidence": [{"kind": "web", "id": "S1"}]}],
+    }
+    next_turn = SimpleNamespace(source_registry=SourceRegistry(max_sources=8))
+
+    outputs, artifacts, _images = await _call({"visual": visual}, session=next_turn)
+
+    assert "S1" in json.loads(outputs[0]["content"])["message"]
+    assert "_rich_item_candidates" not in artifacts[0]
+
+
+@pytest.mark.asyncio
+async def test_a_stored_result_holds_what_the_model_read_and_nothing_private(monkeypatch):
+    store = KeepsEveryResult()
+    monkeypatch.setattr("app.ai.tool_execution._resolve_offload_service", lambda: store)
+
+    _outputs, artifacts, _images = await _call({"visual": _STEPS}, scoped=True)
+
+    [stored] = store.stored
+    assert json.loads(stored)["marker"]
+    assert "fallback_markdown" not in stored and "_internal" not in stored
+    assert "rich_item\"" not in stored
+    assert artifacts[0]["_rich_item_candidates"][0]["type"] == "answer_visual"
 
 
 @pytest.mark.asyncio

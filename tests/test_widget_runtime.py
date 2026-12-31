@@ -64,7 +64,7 @@ class TestInMemoryWidgetStoreCRUD:
 
     async def test_update_replaces_state_and_increments_version(self, store):
         created = await store.create("s1", {"v": 1})
-        updated = await store.update(created.widget_id, {"v": 2})
+        updated = await store.update(created.widget_id, {"v": 2}, expected_version=1)
         assert updated.state == {"v": 2}
         assert updated.version == 2
 
@@ -75,18 +75,18 @@ class TestInMemoryWidgetStoreCRUD:
 
     async def test_update_with_wrong_expected_version_raises(self, store):
         created = await store.create("s1", {})
-        with pytest.raises(ValueError, match="Version mismatch"):
+        with pytest.raises(ValueError, match="is at version 1, not 999"):
             await store.update(created.widget_id, {}, expected_version=999)
 
     async def test_update_closed_widget_raises(self, store):
         created = await store.create("s1", {})
         await store.close(created.widget_id)
         with pytest.raises(ValueError, match="closed"):
-            await store.update(created.widget_id, {})
+            await store.update(created.widget_id, {}, expected_version=2)
 
     async def test_update_missing_widget_raises(self, store):
         with pytest.raises(KeyError):
-            await store.update("missing", {})
+            await store.update("missing", {}, expected_version=1)
 
     async def test_restore_recreates_widget_with_same_id(self, store):
         restored = await store.restore(
@@ -945,6 +945,12 @@ class TestWidgetStateParameterSchema:
         assert state["required"] == ["html", "height"]
 
 
+async def _stored_state(store: InMemoryWidgetStore, result: str) -> dict[str, Any]:
+    record = await store.get(json.loads(result)["widget_id"])
+    assert record is not None
+    return record.state
+
+
 class TestWidgetToolHtmlContract:
     def test_widget_create_schema_has_no_widget_type(self):
         import inspect
@@ -970,7 +976,7 @@ class TestWidgetToolHtmlContract:
             session_id="conv-native",
             initial_state={"html": html, "height": 620},
         )
-        assert json.loads(result)["state"]["html"] == html
+        assert (await _stored_state(store, result))["html"] == html
 
     async def test_widget_create_recovers_serialized_state(self, monkeypatch):
         """A stringified state is repaired rather than failing the first call.
@@ -989,7 +995,7 @@ class TestWidgetToolHtmlContract:
             initial_state=json.dumps(_VALID_HTML_STATE),
         )
 
-        assert json.loads(result)["state"] == _VALID_HTML_STATE
+        assert await _stored_state(store, result) == _VALID_HTML_STATE
         assert len(await store.list_by_session("conv-serialized")) == 1
 
     async def test_widget_create_rejects_unrecoverable_state_string(self, monkeypatch):
@@ -1084,6 +1090,7 @@ class TestWidgetToolHtmlContract:
             await widgets_server.widget_update(
                 widget_id=widget_id,
                 state={"html": "", "height": 540},
+                version=1,
             )
 
     async def test_widget_update_recovers_serialized_state(self, monkeypatch):
@@ -1102,9 +1109,10 @@ class TestWidgetToolHtmlContract:
         result = await widgets_server.widget_update(
             widget_id=widget_id,
             state=json.dumps(updated_state),
+            version=1,
         )
 
-        assert json.loads(result)["state"] == updated_state
+        assert await _stored_state(store, result) == updated_state
 
     async def test_widget_update_rejects_unrecoverable_state_string(self, monkeypatch):
         import app.services.widget_runtime as widget_runtime
@@ -1122,6 +1130,7 @@ class TestWidgetToolHtmlContract:
             await widgets_server.widget_update(
                 widget_id=widget_id,
                 state='{"html": "unterminated',
+                version=1,
             )
 
     async def test_widget_update_preserves_widget_identity(self, monkeypatch):
@@ -1140,6 +1149,7 @@ class TestWidgetToolHtmlContract:
         result = await widgets_server.widget_update(
             widget_id=widget_id,
             state={**_VALID_HTML_STATE, "caption": "updated"},
+            version=1,
         )
         payload = json.loads(result)
         assert "widget_type" not in payload
@@ -1158,8 +1168,9 @@ class TestWidgetToolHtmlContract:
         result = await widgets_server.widget_update(
             widget_id=legacy.widget_id,
             state=_VALID_HTML_STATE,
+            version=1,
         )
-        assert json.loads(result)["state"] == _VALID_HTML_STATE
+        assert await _stored_state(store, result) == _VALID_HTML_STATE
 
 
 # ---------------------------------------------------------------------------
@@ -1223,7 +1234,7 @@ class TestWidgetStateTrailingArgumentRecovery:
             initial_state=_state_with_trailing_arguments(_VALID_HTML_STATE, indent=2),
         )
 
-        assert json.loads(result)["state"] == _VALID_HTML_STATE
+        assert await _stored_state(store, result) == _VALID_HTML_STATE
         assert len(await store.list_by_session("conv-trailing")) == 1
 
 
