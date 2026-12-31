@@ -46,6 +46,7 @@ READ_TOOL_RESULT_DESCRIPTION = (
 
 _NOT_FOUND = {
     "status": "error",
+    "result_status": "error",
     "error_type": "not_found",
     "retryable": False,
     "hint": (
@@ -56,6 +57,7 @@ _NOT_FOUND = {
 
 _UNAVAILABLE = {
     "status": "error",
+    "result_status": "error",
     "error_type": "unavailable",
     "retryable": True,
     "hint": (

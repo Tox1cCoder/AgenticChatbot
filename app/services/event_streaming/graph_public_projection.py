@@ -332,6 +332,7 @@ class GraphPublicStreamProjector:
                 tool_name=event.tool_name,
                 output=data.get("output"),
                 render=data.get("render"),
+                status=data.get("status"),
             )
             return
 
@@ -382,6 +383,7 @@ class GraphPublicStreamProjector:
         tool_name: Any,
         output: Any,
         render: Any,
+        status: Any = None,
     ) -> V3StreamEvent:
         """Build a canonical ``tool_execution_end`` event.
 
@@ -391,6 +393,8 @@ class GraphPublicStreamProjector:
         payload: dict[str, Any] = {"output": make_json_safe(output)}
         if render:
             payload["render"] = make_json_safe(render)
+        if status:
+            payload["status"] = status
         return make_event(
             "tool_execution_end",
             sequence=0,

@@ -1664,7 +1664,8 @@ async def test_an_unexpected_execution_failure_becomes_that_calls_error(monkeypa
     )
 
     assert [output["tool_call_id"] for output in outputs] == ["call-1", "call-2"]
-    assert "Error: policy layer exploded" in outputs[0]["content"]
+    assert json.loads(outputs[0]["content"])["message"] == "policy layer exploded"
+    assert artifacts[0]["outcome_unknown"] is True
     assert artifacts[0]["error"] == "policy layer exploded"
     assert outputs[1]["content"] == "ran"
     assert (first.calls, second.calls) == (0, 1)

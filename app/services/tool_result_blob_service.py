@@ -7,7 +7,11 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from app.services.tool_result_preview import ToolResultPreview, build_tool_result_preview
+from app.services.tool_result_preview import (
+    ToolResultPreview,
+    build_tool_result_preview,
+    describe_omissions,
+)
 
 
 class ToolResultBlobService:
@@ -96,29 +100,14 @@ class ToolResultBlobService:
 def _notice(blob_id: Any, total_chars: int, preview: ToolResultPreview) -> str:
     """Describe what the preview omitted and how to retrieve it.
 
-    Every loss is named, including the ones inside a kept result. A notice that
-    listed two omitted arrays while silently stripping the page text out of each
-    result told the model its omissions were trivial, which is worse than
-    telling it nothing.
-
     The retrieval sentence asks for an objective rather than offering a cursor:
     the reader answers one question against the stored text, so a notice that
     said "read the full text" would be describing a tool that no longer exists.
     """
 
-    omissions = [f"{key} ({count} entries)" for key, count in preview.omitted_arrays]
-    omissions.extend(preview.omitted_keys)
-    if preview.omitted_results:
-        omissions.append(f"{preview.omitted_results} further results")
-    if preview.omitted_result_keys:
-        omissions.append(f"{', '.join(preview.omitted_result_keys)} inside each result")
-    detail = f" Omitted: {'; '.join(omissions)}." if omissions else ""
-    shortened = (
-        f" Shortened: {', '.join(preview.shortened_keys)}." if preview.shortened_keys else ""
-    )
     return (
-        f"[Output offloaded: {total_chars} chars stored as blob_id={blob_id}.{detail}"
-        f"{shortened}"
+        f"[Output offloaded: {total_chars} chars stored as blob_id={blob_id}."
+        f"{describe_omissions(preview)}"
         f' Call read_tool_result(blob_id="{blob_id}",'
         ' objective="the exact fact still needed") once if the preview does not'
         " contain the needed evidence — do not re-run the tool.]"

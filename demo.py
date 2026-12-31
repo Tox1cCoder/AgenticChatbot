@@ -7435,6 +7435,10 @@ def _trace_status_meta(state: str | None) -> tuple[str, str, str]:
         return "Rejected", "block", "rejected"
     if normalized == "completed":
         return "Completed", "check_circle", "completed"
+    if normalized == "partial":
+        return "Partial result", "rule", "completed"
+    if normalized == "no_results":
+        return "Nothing found", "search_off", "completed"
     return "Unknown", "help", "unknown"
 
 
@@ -7570,7 +7574,13 @@ def _build_tool_trace_items_from_artifacts(
 
 def _render_trace_tool_card(tool_item: dict[str, Any], index: int) -> None:
     tool_name = str(tool_item.get("name") or "unknown_tool")
-    badge_label, icon_name, badge_class = _trace_status_meta(tool_item.get("state"))
+    state = tool_item.get("state")
+    card_render = tool_item.get("render")
+    if state == "completed" and isinstance(card_render, dict):
+        state = card_render.get("result_status") or state
+    if state == "success":
+        state = "completed"
+    badge_label, icon_name, badge_class = _trace_status_meta(state)
 
     st.markdown(
         f"""

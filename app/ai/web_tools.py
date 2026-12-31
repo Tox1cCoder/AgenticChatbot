@@ -343,6 +343,7 @@ def _denied_in_client_only(operation: str, tool_scope: str | None) -> str | None
     return json.dumps(
         {
             "status": "error",
+            "result_status": "error",
             "error_type": "permission_error",
             "retryable": False,
             "message": "Server web access is unavailable in client-only scope.",
@@ -355,6 +356,7 @@ def _unavailable(operation: str) -> str:
     return json.dumps(
         {
             "status": "error",
+            "result_status": "error",
             "error_type": "session_unavailable",
             "retryable": False,
             "message": "Web research is unavailable for this invocation.",

@@ -44,7 +44,7 @@ from ..usage import (
 )
 from ..utils.text_processing import sanitize_persona
 from .event_streaming.events import make_event
-from .event_streaming.tool_state import infer_tool_state
+from .event_streaming.tool_state import resolve_tool_state
 
 
 def _parse_uuid(value: Any) -> UUID | None:
@@ -392,7 +392,7 @@ class AIService:
                     started_at = tool_started_at.pop(str(tool_call_id), None)
                     if started_at is not None:
                         tool_data["duration_ms"] = int((perf_counter() - started_at) * 1000)
-                if infer_tool_state(phase="end", result=result) == "error":
+                if resolve_tool_state(tool_data) == "error":
                     tool_data["error"] = str(result)
                 yield event.model_copy(update={"sequence": _next_sequence(), "data": tool_data})
                 # Emit a `rich_items` upsert for safe non-image candidates as

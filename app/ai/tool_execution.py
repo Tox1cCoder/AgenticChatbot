@@ -14,13 +14,13 @@ from langgraph.errors import GraphBubbleUp
 from pydantic import BaseModel, ValidationError
 
 from ..core.config import settings
-from ..core.mcp_adapter_utils import FailedToolContent
 from ..core.rich_response import (
     GENERIC_IMAGE_ALT_TEXT,
     RichDisplayPolicy,
     RichItemType,
     sanitize_public_image_fields,
 )
+from ..services.tool_result_preview import build_tool_result_preview, describe_omissions
 from .answer_visual_tools import CREATE_ANSWER_VISUAL_TOOL_NAME, split_rich_item_result
 from .client_runtime_tools import (
     CLIENT_TOOL_PREFIX,
@@ -46,7 +46,12 @@ from .tool_execution_policy import (
     resolve_tool_identity,
     tool_policy_context,
 )
-from .tool_result_rendering import normalize_tool_result_for_rendering
+from .tool_result_rendering import (
+    ResultStatus,
+    normalize_tool_result_for_rendering,
+    read_tool_outcome,
+    shorten_render,
+)
 from .tool_scope import is_client_only_scope
 from .tool_search_tool import create_tool_search_tool
 from .utils import make_json_safe, normalize_tool_call
@@ -301,6 +306,11 @@ def is_server_descriptor_tool(tool: Any) -> bool:
     return any(qualified == f"internal::{name}" for name in _DESCRIPTOR_TOOLS)
 
 
+def _is_internal_tool(tool: Any) -> bool:
+    metadata = getattr(tool, "metadata", None)
+    return isinstance(metadata, dict) and metadata.get("tool_origin") == "internal"
+
+
 def build_dedicated_rich_candidate(
     result: Any,
     *,
@@ -401,6 +411,38 @@ def _resolve_offload_service():
         return None
 
 
+def _preview_output(output_text: str) -> Any:
+    return build_tool_result_preview(
+        output_text,
+        budget_chars=settings.tool_result_offload_preview_chars,
+        answer_share=settings.tool_result_offload_answer_share,
+        min_result_content_chars=settings.tool_result_offload_min_result_chars,
+    )
+
+
+def _bound_render(render: dict[str, Any], output_text: str) -> None:
+    """Keep the display record from carrying a text that is too long to pass on."""
+
+    threshold = int(settings.tool_result_offload_threshold_chars or 0)
+    if threshold > 0 and len(output_text) > threshold:
+        shorten_render(render, _preview_output(output_text).text)
+
+
+def _cut_unstored_output(output_text: str, reason: str) -> tuple[str, dict[str, Any]]:
+    """The bounded form of an output whose full text is kept nowhere."""
+
+    preview = _preview_output(output_text)
+    notice = (
+        f"[Output cut: {len(output_text)} chars, and the rest was not kept ({reason})."
+        f"{describe_omissions(preview)} It cannot be read back; if something needed is "
+        "missing, ask for less at once.]"
+    )
+    return f"{preview.text.rstrip()}\n\n{notice}", {
+        "output_truncated": True,
+        "truncation_reason": reason,
+    }
+
+
 def apply_tool_output_offload(
     *,
     output_text: str | None,
@@ -410,24 +452,28 @@ def apply_tool_output_offload(
     user_id: str | None,
     offload_service: Any | None = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Offload large tool outputs to durable storage.
+    """Bound a large tool output, keeping its full text in durable storage if possible.
 
-    Returns ``(public_text, blob_info)`` where ``public_text`` is the text the
-    model and artifact should now show (preview + offload notice when
-    offloaded) and ``blob_info`` carries the artifact metadata to merge.
+    Returns ``(public_text, info)``. ``public_text`` is what the model and the
+    artifact show, never longer than the threshold allows. ``info`` is the artifact
+    metadata to merge: a ``blob_id`` when the full text was stored, otherwise the
+    ``truncation_reason``. It is ``None`` for an output that fits.
     """
 
     if output_text is None:
         return output_text, None
     service = offload_service if offload_service is not None else _resolve_offload_service()
-    if service is None or not conversation_id or not user_id:
-        return output_text, None
-
     threshold = getattr(service, "threshold_chars", None) or getattr(
         settings, "tool_result_offload_threshold_chars", 0
     )
     if not threshold or len(output_text) <= int(threshold):
         return output_text, None
+    if service is None:
+        enabled = getattr(settings, "tool_result_offload_enabled", False)
+        reason = "storage_unavailable" if enabled else "storage_disabled"
+        return _cut_unstored_output(output_text, reason)
+    if not conversation_id or not user_id:
+        return _cut_unstored_output(output_text, "storage_unscoped")
 
     try:
         from uuid import UUID
@@ -440,18 +486,14 @@ def apply_tool_output_offload(
             output_text=output_text,
         )
     except Exception as exc:
-        logger.warning(
-            "Failed to offload large tool output for %s: %s",
-            tool_name,
-            exc,
-        )
-        return output_text, None
+        logger.warning("Failed to offload large tool output for %s: %s", tool_name, exc)
+        return _cut_unstored_output(output_text, "storage_failed")
 
     blob_id = offload.get("blob_id")
     if not blob_id:
-        return output_text, None
+        return _cut_unstored_output(output_text, "storage_failed")
 
-    return offload.get("output", output_text), {
+    return str(offload["output"]), {
         "blob_id": blob_id,
         "blob_size_bytes": offload.get("size_bytes"),
         "output_truncated": True,
@@ -466,13 +508,11 @@ def _apply_offload_to_outputs_and_artifacts(
     user_id: str | None,
     offload_service: Any | None = None,
 ) -> None:
-    """Walk paired outputs/artifacts and offload any large outputs in-place."""
+    """Walk paired outputs/artifacts and bound any large outputs in-place."""
 
     if not outputs or not artifacts:
         return
     service = offload_service if offload_service is not None else _resolve_offload_service()
-    if service is None or not conversation_id or not user_id:
-        return
 
     artifact_index = {
         artifact.get("tool_call_id"): artifact
@@ -504,7 +544,9 @@ def _apply_offload_to_outputs_and_artifacts(
         output["content"] = public_text
         artifact = artifact_index.get(tool_call_id)
         if artifact is not None:
-            artifact["output"] = public_text
+            if artifact.get("tool") not in _WIDGET_ARTIFACT_TOOLS:
+                # A widget's artifact is already its compact mount descriptor.
+                artifact["output"] = public_text
             artifact.update(blob_info)
 
 
@@ -518,14 +560,21 @@ def build_tool_artifact(
     status: str | None = None,
     max_output_chars: int = 0,
     render: dict[str, Any] | None = None,
+    result_status: ResultStatus | None = None,
 ) -> dict[str, Any]:
+    status = status or ("error" if error else "success")
+    if result_status is None:
+        result_status = (render or {}).get("result_status") or (
+            "success" if status == "success" else "error"
+        )
     artifact: dict[str, Any] = {
         "tool_call_id": tool_call_id,
         "tool": tool_name,
         "args": tool_args,
         "output": None,
         "error": error,
-        "status": status or ("error" if error else "success"),
+        "status": status,
+        "result_status": result_status,
     }
 
     if output_text is not None:
@@ -538,6 +587,8 @@ def build_tool_artifact(
         )
 
     if render is not None:
+        # The display record is what reaches the live trace, so it says it too.
+        render["result_status"] = result_status
         artifact["render"] = render
 
     return artifact
@@ -1511,37 +1562,6 @@ async def invoke_tool_attempt(
     )
 
 
-def _structured_tool_error(result: Any) -> str | None:
-    """Recognize MCP and repository-standard error result envelopes."""
-    safe_result = make_json_safe(result)
-    if not isinstance(safe_result, dict):
-        return None
-
-    is_error = safe_result.get("isError") is True or safe_result.get("is_error") is True
-    error_value = safe_result.get("error")
-    if not is_error and error_value in (None, "", False):
-        return None
-
-    if error_value not in (None, "", False):
-        if isinstance(error_value, str):
-            return error_value.strip() or "Tool execution failed"
-        try:
-            return json.dumps(error_value, ensure_ascii=False, default=str)
-        except (TypeError, ValueError):
-            return str(error_value)
-
-    content = safe_result.get("content")
-    blocks = content if isinstance(content, list) else [content]
-    text_parts = [
-        str(block.get("text")).strip()
-        for block in blocks
-        if isinstance(block, dict)
-        and str(block.get("type") or "").lower() == "text"
-        and str(block.get("text") or "").strip()
-    ]
-    return "\n".join(text_parts) or str(safe_result.get("message") or "Tool execution failed")
-
-
 async def invoke_tool_with_policy(
     tool: Any,
     tool_args: Any,
@@ -2136,6 +2156,8 @@ class _ToolCallResults:
         """
         normalized = normalize_tool_result_for_rendering(model_content, tool_name=tool_name)
         render = dict(normalized.render)
+        if not artifact_detail.get("skill_terminal_error"):
+            _bound_render(render, model_content)
         render["type"] = "error"
         render["error"] = str(
             artifact_detail.get("diagnostic")
@@ -2176,6 +2198,7 @@ class _ToolCallResults:
         execution_detail: dict[str, Any],
         capture_images: bool,
         descriptor_tool: bool = False,
+        server_owned: bool = False,
     ) -> None:
         public_result = (
             sanitize_public_image_fields(make_json_safe(result))
@@ -2187,20 +2210,24 @@ class _ToolCallResults:
             # The descriptor belongs to the artifact, not to the model's context.
             public_result, descriptor = split_rich_item_result(public_result)
             result = public_result
-        structured_error = _structured_tool_error(public_result)
+        outcome = read_tool_outcome(public_result, server_owned=server_owned)
         normalized_result = normalize_tool_result_for_rendering(
             public_result,
             tool_name=tool_name,
-            error=structured_error,
+            error=None if outcome.declared else outcome.error,
         )
         result_text = normalized_result.model_content
+        render = normalized_result.render
+        if outcome.error is not None:
+            render.update(type="error", error=outcome.error)
+        _bound_render(render, result_text)
 
         self.outputs.append(
             {
                 "tool_call_id": tool_call_id,
                 "name": tool_name,
                 "content": result_text,
-                "render": normalized_result.render,
+                "render": render,
             }
         )
         artifact = build_tool_artifact(
@@ -2208,19 +2235,20 @@ class _ToolCallResults:
             tool_name=tool_name,
             tool_args=tool_args,
             output_text=result_text,
-            error=structured_error,
+            error=outcome.error,
             max_output_chars=self.artifact_max_output_chars,
-            render=normalized_result.render,
+            render=render,
+            result_status=outcome.status,
         )
         artifact.update(execution_detail)
-        if structured_error is not None or isinstance(result, FailedToolContent):
+        if outcome.status == "error":
             # The tool returned this itself: it ran, and answered with a failure.
             artifact[FailureEffect.REPORTED.value] = True
         _attach_rich_candidates_to_artifact(
             artifact,
             raw_result=result,
             result_text=result_text,
-            render=normalized_result.render,
+            render=render,
             tool_call_id=tool_call_id,
             tool_name=tool_name,
             descriptor=descriptor,
@@ -2237,32 +2265,21 @@ class _ToolCallResults:
         tool_name: str,
         tool_args: Any,
     ) -> None:
-        error_msg = f"Error: {exc}"
-        normalized_result = normalize_tool_result_for_rendering(
-            error_msg,
+        # Raised around the call, possibly after it: rendering its result, say.
+        model_content, artifact_detail = build_tool_error_payloads(
+            classify_tool_error(exc, tool_name=tool_name, timeout_seconds=None, attempts=1),
             tool_name=tool_name,
-            error=str(exc),
+            exception=exc,
+            policy_retry_allowed=False,
+            effect=FailureEffect.UNKNOWN,
         )
-        self.outputs.append(
-            {
-                "tool_call_id": tool_call_id,
-                "name": tool_name,
-                "content": normalized_result.model_content,
-                "render": normalized_result.render,
-            }
-        )
-        artifact = build_tool_artifact(
+        self.append_error(
             tool_call_id=tool_call_id,
             tool_name=tool_name,
             tool_args=tool_args,
-            output_text=normalized_result.model_content,
-            error=str(exc),
-            max_output_chars=self.artifact_max_output_chars,
-            render=normalized_result.render,
+            model_content=model_content,
+            artifact_detail=artifact_detail,
         )
-        # Raised around the call, possibly after it: rendering its result, say.
-        artifact[FailureEffect.UNKNOWN.value] = True
-        self.artifacts.append(artifact)
 
 
 async def execute_tool_calls(
@@ -2377,6 +2394,7 @@ async def execute_tool_calls(
                 result,
                 canonical_tool_name=canonical_tool_name,
                 descriptor_tool=is_server_descriptor_tool(tool),
+                server_owned=_is_internal_tool(tool),
                 tool_call_id=tool_id,
                 tool_name=tool_name,
                 tool_args=tool_args,

@@ -595,7 +595,10 @@ class V3ProtocolTranslator:
                     tool_call_id = getattr(message, "tool_call_id", None)
                     if tool_call_id and tool_call_id not in self._seen_tool_message_ids:
                         self._seen_tool_message_ids.add(tool_call_id)
-                        end_data: dict[str, Any] = {"output": message.content}
+                        end_data: dict[str, Any] = {
+                            "output": message.content,
+                            "status": message.status,
+                        }
                         render = render_results.get(str(tool_call_id))
                         if render:
                             end_data["render"] = render

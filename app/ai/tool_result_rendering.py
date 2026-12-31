@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal, get_args
 
 from app.ai.utils import make_json_safe
+from app.core.mcp_adapter_utils import FailedToolContent
 
 _WIDGET_TOOLS = {"widget_create", "widget_update"}
 _CONTENT_BLOCK_TYPES = {
@@ -17,6 +18,79 @@ _CONTENT_BLOCK_TYPES = {
 }
 _MAX_INLINE_DATA_CHARS = 64 * 1024
 _MAX_STRUCTURED_CHARS = 128 * 1024
+_MAX_ERROR_CHARS = 1000
+
+#: Views drawn from ``structured_content``. They keep it, under its own cap, when
+#: the text beside it is cut; for every other type it only repeats that text.
+_STRUCTURED_VIEWS = frozenset({"chart", "table", "mcp_app", "subagent_dispatch", "live_widget"})
+
+#: What a finished call achieved. Only ``error`` is a failed call: a partial result
+#: still holds usable data, and an empty lookup is an answer.
+ResultStatus = Literal["success", "partial", "no_results", "error"]
+_RESULT_STATUSES = frozenset(get_args(ResultStatus))
+
+
+@dataclass(frozen=True)
+class ToolOutcome:
+    status: ResultStatus
+    error: str | None = None
+    #: The result states its own status, so its payload is the whole account.
+    declared: bool = False
+
+
+def read_tool_outcome(result: Any, *, server_owned: bool = False) -> ToolOutcome:
+    """What ``result`` declares about itself.
+
+    A declaration is a typed field, or the failure flag of the MCP protocol. Text is
+    data, even when it happens to be JSON with an ``error`` in it. The exception is
+    this server's own tools, which answer with JSON text by contract.
+    """
+
+    if isinstance(result, FailedToolContent):
+        text = _extract_text(_extract_content_blocks(make_json_safe(result)))
+        return ToolOutcome("error", _error_summary(text))
+    payload = make_json_safe(result)
+    if server_owned and isinstance(payload, str):
+        payload = _json_object(payload)
+    if not isinstance(payload, dict):
+        return ToolOutcome("success")
+
+    structured = payload.get("structuredContent")
+    declared = payload.get("result_status") or (
+        structured.get("result_status") if isinstance(structured, dict) else None
+    )
+    flagged = payload.get("isError") is True or payload.get("is_error") is True
+    if declared in _RESULT_STATUSES and not flagged:
+        error = _error_summary(_describe_failure(payload)) if declared == "error" else None
+        return ToolOutcome(declared, error, declared=True)
+    if flagged or payload.get("error"):
+        return ToolOutcome("error", _error_summary(_describe_failure(payload)))
+    return ToolOutcome("success")
+
+
+def _json_object(text: str) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _describe_failure(payload: dict[str, Any]) -> str:
+    error = payload.get("error")
+    if isinstance(error, str):
+        return error
+    if error not in (None, False):
+        return json.dumps(error, ensure_ascii=False, default=str)
+    text = _extract_text(_extract_content_blocks(payload))
+    return text or str(payload.get("message") or payload.get("error_type") or "")
+
+
+def _error_summary(text: str) -> str:
+    cleaned = text.strip()
+    if len(cleaned) > _MAX_ERROR_CHARS:
+        cleaned = f"{cleaned[: _MAX_ERROR_CHARS - 3].rstrip()}..."
+    return cleaned or "Tool execution failed"
 
 
 @dataclass(frozen=True)
@@ -112,6 +186,25 @@ def normalize_tool_result_for_rendering(
         output_preview=_preview_text(text),
         render=render,
     )
+
+
+def shorten_render(render: dict[str, Any], preview: str) -> None:
+    """Replace every copy of a text that is too long to pass on with ``preview``."""
+
+    render.update(model_content=preview, text=preview, truncated=True)
+    if render.get("type") not in _STRUCTURED_VIEWS:
+        render.pop("structured_content", None)
+    blocks = render.get("content")
+    if not isinstance(blocks, list):
+        return
+    others = [block for block in blocks if _block_type(block) != "text"]
+    if len(others) < len(blocks):
+        others.insert(0, {"type": "text", "text": preview})
+    render["content"] = others
+
+
+def _block_type(block: Any) -> str:
+    return str(block.get("type") or "").lower() if isinstance(block, dict) else ""
 
 
 def _is_content_block_dict(value: Any) -> bool:

@@ -979,7 +979,7 @@ class ProductionRagRuntime:
                         content=fitted,
                         tool_call_id=call_id,
                         name=name,
-                        status="error" if stored is None or stored.get("refused") else "success",
+                        status="error" if stored is None or _failed(stored) else "success",
                     )
                 )
                 if omitted:
@@ -1008,7 +1008,12 @@ class ProductionRagRuntime:
             if isinstance(pack, dict):
                 evidence_payloads.append(pack)
             tool_messages.append(
-                ToolMessage(content=search.public_text, tool_call_id=call_id, name=name)
+                ToolMessage(
+                    content=search.public_text,
+                    tool_call_id=call_id,
+                    name=name,
+                    status="error" if artifact.get("status") == "error" else "success",
+                )
             )
 
         images.extend(
@@ -1079,6 +1084,14 @@ class ProductionRagRuntime:
             return
         metadata = getattr(response, "metadata", None)
         scope.turn_metadata = dict(metadata) if isinstance(metadata, dict) else {}
+
+
+def _failed(output: dict[str, Any]) -> bool:
+    """Whether the call behind ``output`` was refused or reported a failure."""
+    render = output.get("render")
+    return bool(output.get("refused")) or (
+        isinstance(render, dict) and render.get("result_status") == "error"
+    )
 
 
 #: What the model reads for a call RAG refused because it needs a human. RAG

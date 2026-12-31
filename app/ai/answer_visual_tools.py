@@ -54,6 +54,7 @@ def _error(message: str) -> str:
     return json.dumps(
         {
             "status": "error",
+            "result_status": "error",
             "error_type": "validation",
             "retryable": True,
             "message": message,

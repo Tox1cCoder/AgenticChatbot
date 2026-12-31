@@ -79,7 +79,7 @@ def test_clone_mcp_tool_overwrites_remote_source_tool_name():
 
 @pytest.mark.parametrize("fails", [True, False])
 async def test_a_failed_mcp_result_is_marked_and_reads_as_the_server_wrote_it(fails):
-    """An interactive turn shows the text as before. The mark is for a background write."""
+    """The model reads the server's own words, and the call counts as failed."""
     office = FastMCP("office")
 
     @office.tool()
@@ -97,5 +97,5 @@ async def test_a_failed_mcp_result_is_marked_and_reads_as_the_server_wrote_it(fa
 
     said = "Error executing tool send_mail: mailbox full" if fails else "Sent."
     assert outputs[0]["content"] == said
-    assert artifacts[0]["status"] != "error"
+    assert artifacts[0]["status"] == ("error" if fails else "success")
     assert artifacts[0].get("reported_failure", False) is fails

@@ -40,6 +40,19 @@ def _looks_like_tool_error(value: Any) -> bool:
     return False
 
 
+def resolve_tool_state(end_event: dict[str, Any]) -> str:
+    """The state of a finished call, from its paired message where that is known.
+
+    The message's status is what the model was told. Text is only read for an event
+    that carries no status.
+    """
+
+    status = end_event.get("status")
+    if status in {"success", "error"}:
+        return "error" if status == "error" else "completed"
+    return infer_tool_state(phase=TOOL_PHASE_END, result=end_event.get("output"))
+
+
 def infer_tool_state(
     *,
     phase: Any,

@@ -40,6 +40,28 @@ class ToolResultPreview:
     shortened_keys: tuple[str, ...] = ()
 
 
+def describe_omissions(preview: ToolResultPreview) -> str:
+    """Name everything ``preview`` left out, as sentences for a notice.
+
+    Every loss is named, including the ones inside a kept result. A notice that
+    listed two omitted arrays while silently stripping the page text out of each
+    result told the model its omissions were trivial, which is worse than
+    telling it nothing.
+    """
+
+    omissions = [f"{key} ({count} entries)" for key, count in preview.omitted_arrays]
+    omissions.extend(preview.omitted_keys)
+    if preview.omitted_results:
+        omissions.append(f"{preview.omitted_results} further results")
+    if preview.omitted_result_keys:
+        omissions.append(f"{', '.join(preview.omitted_result_keys)} inside each result")
+    detail = f" Omitted: {'; '.join(omissions)}." if omissions else ""
+    shortened = (
+        f" Shortened: {', '.join(preview.shortened_keys)}." if preview.shortened_keys else ""
+    )
+    return f"{detail}{shortened}"
+
+
 def build_tool_result_preview(
     output_text: str,
     *,
