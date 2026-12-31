@@ -248,6 +248,16 @@ def matching_policy_rules(
     return ordered_matches
 
 
+def trusts_mcp_metadata(tool_origin: str | None, qualified_tool_id: str | None) -> bool:
+    """Whether the deployment trusts what this very MCP tool says about itself."""
+    return any(
+        rule.trust_mcp_metadata
+        and rule.match.tool_origin == tool_origin
+        and rule.match.qualified_tool_id == qualified_tool_id
+        for rule in settings.tool_execution_policies.values()
+    )
+
+
 @dataclass(frozen=True)
 class ToolExecutionPolicy:
     """The fully resolved execution policy for one tool call.

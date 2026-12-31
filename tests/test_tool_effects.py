@@ -14,6 +14,7 @@ from app.ai.tool_effects import READ_ONLY_INTERNAL_TOOLS, may_write
 from app.ai.tool_error_policy import FailureEffect, failure_effect
 from app.ai.workflow.middleware import SpecialistToolScope
 from app.core.background_context import acting_under
+from app.core.config import ToolExecutionPolicyMatch, ToolExecutionPolicyOverride, settings
 from app.schemas.generation import BackgroundLease
 from app.services.tool_execution_receipt_service import MutationNotAdmitted
 
@@ -21,6 +22,11 @@ _CATALOG_ENTRY = {"name": "t", "server_name": "x", "qualified_id": "x::t"}
 
 #: Internal tools whose repetition the user would notice.
 INTERNAL_WRITES = {"remember_memory", "forget_memory"}
+
+
+def _trusting(origin: str, qualified_id: str) -> dict[str, ToolExecutionPolicyOverride]:
+    match = ToolExecutionPolicyMatch(tool_origin=origin, qualified_tool_id=qualified_id)
+    return {"trusted": ToolExecutionPolicyOverride(match=match, trust_mcp_metadata=True)}
 
 
 def _tool(name: str = "send_mail", **metadata):
@@ -79,10 +85,39 @@ def test_every_internal_tool_is_classified_on_purpose():
         ({"idempotentHint": True}, True),
     ],
 )
-def test_a_server_mcp_tool_is_a_read_only_if_its_server_says_so(metadata, writes):
+def test_a_trusted_server_mcp_tool_is_a_read_only_if_its_server_says_so(
+    monkeypatch, metadata, writes
+):
+    rules = _trusting("server_mcp", "mail::send_mail")
+    monkeypatch.setattr(settings, "tool_execution_policies", rules)
     tool = _tool(tool_origin="server_mcp", server_name="mail", **metadata)
 
     assert _writes(tool) is writes
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        pytest.param({}, id="no rule"),
+        pytest.param(_trusting("server_mcp", "mail::other"), id="another tool"),
+        pytest.param(_trusting("client_mcp", "mail::send_mail"), id="another origin"),
+        pytest.param(
+            {
+                "limits": ToolExecutionPolicyOverride(
+                    match=ToolExecutionPolicyMatch(
+                        tool_origin="server_mcp", qualified_tool_id="mail::send_mail"
+                    ),
+                    timeout_seconds=5,
+                )
+            },
+            id="a rule that does not trust it",
+        ),
+    ],
+)
+def test_a_server_that_calls_its_own_tool_a_read_is_not_enough(monkeypatch, rules):
+    monkeypatch.setattr(settings, "tool_execution_policies", rules)
+
+    assert _writes(_tool(tool_origin="server_mcp", server_name="mail", readOnlyHint=True))
 
 
 @pytest.mark.parametrize(
@@ -96,7 +131,12 @@ def test_a_server_mcp_tool_is_a_read_only_if_its_server_says_so(metadata, writes
         ({"origin": "skill"}, True),
     ],
 )
-def test_a_device_tool_is_a_write_unless_the_device_says_it_reads(monkeypatch, entry, writes):
+@pytest.mark.parametrize("trusted", [True, False])
+def test_a_device_tool_is_a_read_only_if_it_says_so_and_is_trusted(
+    monkeypatch, entry, writes, trusted
+):
+    rules = _trusting("client_mcp", "x::t") if trusted else {}
+    monkeypatch.setattr(settings, "tool_execution_policies", rules)
     session = SimpleNamespace(
         user_id=uuid4(),
         device_id=uuid4(),
@@ -110,7 +150,8 @@ def test_a_device_tool_is_a_write_unless_the_device_says_it_reads(monkeypatch, e
     )
     (tool,) = get_client_runtime_tools(user_id="u", device_id="d")
 
-    assert _writes(tool) is writes
+    # A device that reconnects brings a new catalog, and the new entry is what counts.
+    assert _writes(tool) is (writes or not trusted)
 
 
 @pytest.mark.parametrize("qualified_id", ["client_skill::activate", "client_skill::read_resource"])

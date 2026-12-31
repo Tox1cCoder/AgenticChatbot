@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from app.ai.tool_execution_policy import trusts_mcp_metadata
+
 __all__ = ["READ_ONLY_INTERNAL_TOOLS", "may_write"]
 
 #: This application's own tools that change nothing a repeat could change twice.
@@ -51,7 +53,9 @@ def may_write(identity: Any, tool: Any = None) -> bool:
         return getattr(tool, "name", None) not in READ_ONLY_INTERNAL_TOOLS
     if origin == "client_skill":
         return getattr(identity, "qualified_tool_id", None) not in _READ_ONLY_SKILL_TOOLS
-    if origin == "client_mcp":
-        return metadata.get("read_only") is not True
-    # The server's own MCP connections, whose annotations their operator chose.
-    return metadata.get("readOnlyHint") is not True
+    # An MCP tool's own word that it only reads counts where the deployment says that
+    # this tool's word does: in a rule for its exact origin and qualified ID.
+    says_it_reads = metadata.get("read_only" if origin == "client_mcp" else "readOnlyHint")
+    return says_it_reads is not True or not trusts_mcp_metadata(
+        origin, getattr(identity, "qualified_tool_id", None)
+    )

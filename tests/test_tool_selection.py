@@ -7,6 +7,7 @@ from dataclasses import asdict
 from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 import app.ai.mcp_tool_catalog as catalog_module
 import app.ai.tool_selection as selection_module
@@ -179,6 +180,28 @@ def test_a_forbidden_excluded_name_is_not_found_rather_than_excluded():
 
     assert selection.not_found == ["tavily_search"]
     assert selection.excluded == []
+
+
+def test_the_same_tool_on_the_server_and_on_a_device_stay_two_tools():
+    here = _server("read_file", "files")
+    there = _client("client__files__read_file", "read_file")
+    snapshot = _snapshot(server=(here,), client=(there,))
+
+    both = resolve_selection(
+        ["read_file", "client__files__read_file"], snapshot=snapshot, policy=ToolLoadingPolicy()
+    )
+    # A custom agent that was given only the device's copy.
+    scoped = resolve_selection(
+        ["read_file", "client__files__read_file"],
+        snapshot=snapshot,
+        policy=ToolLoadingPolicy(server_allowlist=(), client_allowlist=(there.tool_instance_id,)),
+    )
+
+    assert [ref.server_name for ref in both.server_refs] == ["files"]
+    assert [ref.tool_instance_id for ref in both.client_refs] == [there.tool_instance_id]
+    assert scoped.server_refs == []
+    assert [ref.tool_instance_id for ref in scoped.client_refs] == [there.tool_instance_id]
+    assert scoped.not_found == ["read_file"]
 
 
 def test_duplicate_names_resolve_once():
@@ -707,11 +730,7 @@ async def test_an_ambiguous_raw_name_lists_aliases_and_loads_nothing(selectable)
 @pytest.mark.parametrize(
     ("payload", "error"),
     [
-        ({"select": ["  "]}, "select tool names must not be blank"),
-        (
-            {"select": ["read_file"], "server_name": "files"},
-            "server_name cannot be combined with select",
-        ),
+        ({"select": []}, "select must contain at least one tool name"),
     ],
 )
 async def test_invalid_selections_are_rejected_without_loading(selectable, payload, error):
@@ -751,13 +770,37 @@ async def test_a_zero_select_limit_disables_selection(selectable, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_select_takes_precedence_over_query_and_top_k(selectable):
+@pytest.mark.parametrize("factory", ["exported", "ordinary", "custom"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"select": ["read_file"], "query": "read a file"},
+        {"select": ["read_file"], "server_name": "files"},
+        {"select": ["read_file"], "query": "read a file", "server_name": "files"},
+        {"select": ["  "]},
+    ],
+)
+async def test_a_request_that_mixes_modes_is_an_invalid_argument(selectable, factory, payload):
+    with pytest.raises(ValidationError):
+        await _invoke(_factories()[factory](), payload)
+
+    assert _loaded_names() == []
+
+
+@pytest.mark.asyncio
+async def test_the_empty_fields_a_model_fills_in_do_not_mix_modes(selectable):
     from app.ai.tool_search_tool import tool_search
 
-    result = await _invoke(tool_search, {"select": ["write_file"], "query": "brave", "top_k": 1})
+    selected = await _invoke(
+        tool_search, {"select": ["write_file"], "query": " ", "server_name": "", "top_k": 1}
+    )
+    searched = await _invoke(
+        tool_search, {"select": [], "query": "write a file", "server_name": "files"}
+    )
 
-    assert result["mode"] == "select"
-    assert [r["tool_name"] for r in result["results"]] == ["write_file"]
+    assert [r["tool_name"] for r in selected["results"]] == ["write_file"]
+    assert "select" not in searched.get("mode", "")
+    assert {r["tool_name"] for r in searched["results"]} <= {"read_file", "write_file"}
 
 
 @pytest.mark.asyncio

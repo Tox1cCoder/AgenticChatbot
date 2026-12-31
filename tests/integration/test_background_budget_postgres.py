@@ -29,6 +29,7 @@ from tests.background_effects_support import (
     calls,
     server_tool,
     specialist_graph,
+    trusted_read,
 )
 from tests.background_turn_support import Crash, Script, worker
 from tests.durable_chat_support import DurableChat, durable_chat, open_engines
@@ -62,6 +63,11 @@ def quiet_world(monkeypatch):
     monkeypatch.setattr("app.services.message_service.generate_follow_up_suggestions", suggest)
     monkeypatch.setattr("app.ai.mcp_registry.get_global_mcp_manager", no_manager)
     monkeypatch.setattr(settings, "enable_client_runtime_bridge", False)
+
+
+@pytest.fixture(autouse=True)
+def looking_up_is_a_read(monkeypatch):
+    trusted_read(monkeypatch, "look_up")
 
 
 @pytest.fixture()

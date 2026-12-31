@@ -52,6 +52,15 @@ _NO_PROVIDERS = {
 }
 
 
+#: ``read_mail`` says that it only reads, and this deployment believes it.
+_TRUSTED_READS = {
+    "read-mail": {
+        "match": {"tool_origin": "server_mcp", "qualified_tool_id": "office::read_mail"},
+        "trust_mcp_metadata": True,
+    }
+}
+
+
 def neutral_environment() -> dict[str, str]:
     """This process's environment without any setting of the application.
 
@@ -170,6 +179,7 @@ class Stack:
             # Offered at every step. One case finds a tool by search instead.
             "MCP_TOOL_SEARCH_PINNED_TOOLS": '["send_mail", "read_mail", "place_order"]',
             "HITL_TOOLS_REQUIRE_APPROVAL": '["place_order"]',
+            "TOOL_EXECUTION_POLICIES": json.dumps(_TRUSTED_READS),
             "LANGSMITH_TRACING": "false",
             "LANGCHAIN_TRACING_V2": "false",
             "PYTHONIOENCODING": "utf-8",

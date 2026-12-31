@@ -34,6 +34,7 @@ from app.ai.workflow.specialists import (
     build_worker_request,
 )
 from app.ai.workflow.state import WorkflowState
+from app.core.config import ToolExecutionPolicyMatch, ToolExecutionPolicyOverride, settings
 from app.schemas.runtime_protocol import ToolDispatchRequest, ToolDispatchResult
 from app.services.client_runtime_store import DeviceSessionRecord, InMemoryClientRuntimeStore
 from tests.turn_budget_support import usage_recorder
@@ -279,6 +280,15 @@ def server_tool(name: str, effect: Callable[..., Any], **metadata: Any) -> Struc
             **metadata,
         },
     )
+
+
+def trusted_read(monkeypatch: Any, name: str) -> None:
+    """Let the word of this server tool count when it says that it only reads."""
+    match = ToolExecutionPolicyMatch(
+        tool_origin="server_mcp", qualified_tool_id=f"office::{name}"
+    )
+    rule = ToolExecutionPolicyOverride(match=match, trust_mcp_metadata=True)
+    monkeypatch.setattr(settings, "tool_execution_policies", {name: rule})
 
 
 # --- the user's device ----------------------------------------------------------------

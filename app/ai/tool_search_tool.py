@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.tools import tool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from ..core.config import settings
 from .client_tool_catalog import get_client_tool_catalog
@@ -196,10 +196,24 @@ class ToolSearchInput(BaseModel):
         default=None,
         description=(
             "Exact tool names to load, e.g. a name returned by an earlier search or "
-            "named by an activated skill. Takes precedence over query and top_k; do "
-            "not combine with server_name."
+            "named by an activated skill. Use it alone: not with query or server_name."
         ),
     )
+
+    @model_validator(mode="after")
+    def _one_way_of_asking(self) -> "ToolSearchInput":
+        """Refuse a request for two things at once. Fields left empty ask for nothing."""
+        searching = any(value and value.strip() for value in (self.query, self.server_name))
+        if self.select and searching:
+            raise ValueError(
+                "select loads exact tool names and cannot be combined with query or "
+                "server_name; make two calls"
+            )
+        if self.select and not all(name.strip() for name in self.select):
+            raise ValueError("select tool names must not be blank")
+        if searching and self.select is not None:
+            self.select = None
+        return self
 
 
 class ToolSearchResult(BaseModel):
@@ -297,21 +311,14 @@ def _factory_policy(
 # ---------------------------------------------------------------------------
 
 
-def _normalize_select(select: list[str], server_name: str | None) -> tuple[list[str], str | None]:
+def _normalize_select(select: list[str]) -> tuple[list[str], str | None]:
     """Validated, deduplicated names in input order, or a request error."""
     limit = settings.mcp_tool_search_max_select
     if limit <= 0:
         return [], "explicit tool selection is disabled"
     if not select:
         return [], "select must contain at least one tool name"
-    if server_name and server_name.strip():
-        return [], (
-            "server_name cannot be combined with select; exact tool names already define the scope"
-        )
-    names = [str(name).strip() for name in select]
-    if not all(names):
-        return [], "select tool names must not be blank"
-    names = list(dict.fromkeys(names))
+    names = list(dict.fromkeys(name.strip() for name in select))
     if len(names) > limit:
         return [], f"select accepts at most {limit} distinct tool names"
     return names, None
@@ -380,7 +387,6 @@ def _selection_response(
 async def _execute_selection(
     select: list[str],
     *,
-    server_name: str | None,
     policy: ToolLoadingPolicy,
 ) -> dict[str, Any]:
     """Load exact names through the shared loader, independent of ranking.
@@ -388,7 +394,7 @@ async def _execute_selection(
     Request errors are reported before any catalog read, and neither request
     nor capacity errors change loaded state.
     """
-    names, error = _normalize_select(select, server_name)
+    names, error = _normalize_select(select)
     if error:
         return _selection_response(error=error)
     ctx = get_tool_context()
@@ -890,7 +896,7 @@ async def _execute_tool_search(
         allow_raw_web_tools=allow_raw_web_tools,
     )
     if select is not None:
-        return await _execute_selection(select, server_name=server_name, policy=policy)
+        return await _execute_selection(select, policy=policy)
 
     start_time = time.time()
     ctx = get_tool_context()

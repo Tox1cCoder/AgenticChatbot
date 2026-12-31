@@ -59,8 +59,27 @@ Application execution metadata is trusted only under
 Remote MCP metadata is diagnostic-only unless an exact origin plus qualified-id
 rule sets `trust_mcp_metadata=true`. Even then, only the allowlisted fields are
 normalized: `idempotentHint`, execution timeout, retry safety, and a bounded
-timeout hint. Remote metadata cannot change identity, hard or total deadlines,
+timeout hint. The same rule decides whether a tool's claim that it only reads counts,
+see below. Remote metadata cannot change identity, hard or total deadlines,
 attempt budgets, cancellation capability, or outer-timeout enforcement.
+
+### Reads and writes in background turns
+
+A background turn may repeat a call after its worker died. So it records every call that may
+write, and never sends one twice. This application's own reading tools and the reading of
+skill files are known. Any MCP tool, on the server or on a device, counts as a write, even if
+its server marks it read-only. A read-only mark (`readOnlyHint`, or `read_only` in a device's
+catalog) counts only under a rule for that exact tool:
+
+```dotenv
+TOOL_EXECUTION_POLICIES={"read-mail":{"match":{"tool_origin":"server_mcp","qualified_tool_id":"office::read_mail"},"trust_mcp_metadata":true}}
+```
+
+Without the rule a read still works. The difference shows when it fails or its worker dies:
+the turn then waits for a person to review a call that may have changed something. Add rules
+for the reads your background turns use often, such as a device's file reading, after checking
+that the tool really only reads. The rule trusts the tool's other allowlisted metadata too.
+Interactive turns and approvals do not depend on it.
 
 Legacy top-level `execution_timeout_seconds` metadata is ignored for every
 origin.

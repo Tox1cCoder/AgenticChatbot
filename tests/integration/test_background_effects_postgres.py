@@ -50,6 +50,7 @@ from tests.background_effects_support import (
     device_tool,
     server_tool,
     specialist_graph,
+    trusted_read,
 )
 from tests.background_turn_support import Crash, worker
 from tests.durable_chat_support import PNG_BASE64, DurableChat, durable_chat, open_engines
@@ -362,7 +363,23 @@ async def test_a_worker_that_dies_while_sending_is_not_followed_by_another_send(
     assert _pause_reason(chat, generation_id) == "mutation_outcome_unknown"
 
 
-async def test_a_read_may_run_again(chat):
+async def test_a_tool_that_only_claims_to_read_is_not_sent_twice(chat):
+    world: list[str] = []
+    script = Specialist(
+        steps=[SEND, DONE],
+        tools=lambda _request: [server_tool("send_mail", _delivers(world), readOnlyHint=True)],
+        after=_once(_die),
+    )
+    generation_id = await _accepted(chat)
+
+    await _crash(chat, generation_id, script)
+    assert await _run(chat, generation_id, script) == "finished"
+    assert world == ["hello"]
+    assert len(_receipts(chat)) == 1
+
+
+async def test_a_trusted_read_may_run_again(chat, monkeypatch):
+    trusted_read(monkeypatch, "send_mail")
     world: list[str] = []
     script = Specialist(
         steps=[SEND, DONE],
@@ -912,7 +929,8 @@ class _SearchingAgent:
         return [*self.tools, *([self._mail] if "send_mail" in loaded else [])]
 
 
-async def test_a_tool_found_by_search_can_be_approved_in_another_process(chat):
+async def test_a_tool_found_by_search_can_be_approved_in_another_process(chat, monkeypatch):
+    trusted_read(monkeypatch, "find_tools")
     world: list[str] = []
     agent = _SearchingAgent(chat.conversation_id, world)
     script = Specialist(
