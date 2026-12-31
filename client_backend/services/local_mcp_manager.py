@@ -23,9 +23,9 @@ from mcp.types import CONNECTION_CLOSED
 
 from app.core.mcp_adapter_utils import (
     build_mcp_server_entry,
+    call_mcp_tool,
     clean_mcp_tool_name,
     has_usable_schema,
-    keep_failure_status,
     sanitize_mcp_schema,
 )
 from client_backend.core.logging import get_logger
@@ -181,7 +181,7 @@ class _ServerSession:
     async def _hold_open(self, ready: asyncio.Future[list[BaseTool]]) -> None:
         try:
             async with self._client.session(self._server_name) as session:
-                ready.set_result([keep_failure_status(t) for t in await load_mcp_tools(session)])
+                ready.set_result(await load_mcp_tools(session))
                 self._opened = True
                 await self._stop_requested.wait()
         except BaseException as exc:
@@ -530,7 +530,7 @@ class LocalMCPManager:
         if tool is None:
             raise ValueError(f"MCP tool not found: {qualified_tool_id}")
         try:
-            return await asyncio.wait_for(tool.ainvoke(arguments), timeout=timeout)
+            return await asyncio.wait_for(call_mcp_tool(tool, arguments), timeout=timeout)
         except McpError as exc:
             # The connection closed after the request was sent: it may have run,
             # so it is reported rather than repeated, and the next call restarts.

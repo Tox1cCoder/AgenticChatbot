@@ -132,7 +132,7 @@ def _manager(tools) -> MCPManager:
 
 def _mcp_tool(body, *, name="look_up", server="tools", read_only=True, schema=None):
     async def run(**arguments):
-        return await body(**arguments)
+        return await body(**arguments), None
 
     tool = StructuredTool.from_function(
         coroutine=run,
@@ -147,6 +147,7 @@ def _mcp_tool(body, *, name="look_up", server="tools", read_only=True, schema=No
         infer_schema=False,
         metadata={"readOnlyHint": read_only},
         # As the MCP adapter builds its tools.
+        response_format="content_and_artifact",
         handle_tool_error=lambda error: [{"type": "text", "text": str(error)}],
     )
     return clone_mcp_tool(tool, server_name=server)

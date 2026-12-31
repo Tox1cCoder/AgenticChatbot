@@ -10,6 +10,7 @@ from copy import copy
 from functools import lru_cache
 from itertools import islice
 from typing import Any
+from uuid import uuid4
 
 from jsonschema import Draft4Validator, Draft7Validator, Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
@@ -36,12 +37,46 @@ def failed_text(message: str) -> FailedToolContent:
     return FailedToolContent([{"type": "text", "text": message}])
 
 
-def keep_failure_status(tool: Any) -> Any:
-    """Make ``tool`` answer a failed MCP call with :class:`FailedToolContent`."""
-    describe = getattr(tool, "handle_tool_error", None)
-    if callable(describe):
-        tool.handle_tool_error = lambda error: FailedToolContent(describe(error))
-    return tool
+class InvalidToolResultError(RuntimeError):
+    """A result that breaks the output schema of the tool that gave it.
+
+    The tool ran, so whether it changed something is not known.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            "The tool ran, but its result does not match the output schema it declares"
+        )
+
+
+#: How the MCP SDK says that a result fails its schema. It raises a plain
+#: ``RuntimeError`` whose text goes on to quote the result.
+_REFUSED_RESULT = re.compile(
+    r"Invalid structured content returned by tool |Invalid schema for tool "
+    r"|Tool .* has an output schema but did not return structured content"
+)
+
+
+async def call_mcp_tool(tool: Any, arguments: dict[str, Any]) -> Any:
+    """Run a tool the MCP adapter loaded and return all that its server answered.
+
+    Only a call made as a ``ToolCall`` returns the artifact, which holds the typed
+    half of the answer, and says whether the server flagged a failure.
+    """
+    call = {"type": "tool_call", "id": uuid4().hex, "name": tool.name, "args": arguments}
+    try:
+        answer = await tool.ainvoke(call)
+    except RuntimeError as exc:
+        if _REFUSED_RESULT.match(str(exc)):
+            raise InvalidToolResultError from None
+        raise
+    if answer.status == "error":
+        content = answer.content
+        return failed_text(content) if isinstance(content, str) else FailedToolContent(content)
+    typed = (answer.artifact or {}).get("structured_content")
+    if not typed:
+        return answer.content
+    return {"content": answer.content, "structuredContent": typed}
 
 
 class InvalidToolArgumentsError(ValueError):
@@ -514,4 +549,4 @@ def clone_mcp_tool(tool: Any, *, server_name: str | None = None, bundled: bool =
         metadata["qualified_tool_id"] = f"{server_name}::{cloned_tool.name}"
         metadata["application_bundled"] = bundled
         cloned_tool.metadata = metadata
-    return keep_failure_status(cloned_tool)
+    return cloned_tool

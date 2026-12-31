@@ -210,6 +210,12 @@
     "disposition": "workflow_stream"
   },
   {
+    "file": "app/core/mcp_adapter_utils.py",
+    "function": "call_mcp_tool",
+    "call_chain": "tool.ainvoke",
+    "disposition": "non_provider_tool_dispatch"
+  },
+  {
     "file": "app/services/ai_service.py",
     "function": "AIService.generate_conversation_title",
     "call_chain": "llm.ainvoke",
@@ -295,12 +301,6 @@
     "operation": "conversation_compaction",
     "exercising_test": "tests/test_model_usage_compaction.py::test_langchain_generate_callsite_records_compaction_operation",
     "exercise_symbol": "_langchain_generate"
-  },
-  {
-    "file": "client_backend/services/local_mcp_manager.py",
-    "function": "LocalMCPManager._invoke",
-    "call_chain": "tool.ainvoke",
-    "disposition": "non_provider_tool_dispatch"
   },
   {
     "file": "client_backend/services/server_api.py",

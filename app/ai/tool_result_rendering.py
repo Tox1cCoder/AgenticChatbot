@@ -130,7 +130,9 @@ def normalize_tool_result_for_rendering(
     template_uri = _extract_template_uri(ui_meta, resources)
     text = _extract_text(content_blocks)
 
-    if structured_content is None:
+    if _only_repeats(structured_content, text):
+        structured_content = None
+    elif structured_content is None:
         structured_content = _infer_structured_content_from_result(safe_result, content_blocks)
     if structured_content is None:
         structured_content = _extract_dispatch_subagents_structured_content(
@@ -245,6 +247,23 @@ def _extract_structured_content(value: Any) -> Any:
         if candidate not in (None, "", [], {}):
             return make_json_safe(candidate)
     return None
+
+
+def _only_repeats(structured_content: Any, text: str) -> bool:
+    """Whether this is the wrapper an MCP server puts around a plain answer.
+
+    Output schemas describe objects, so FastMCP sends ``"done"`` as text and once more
+    as ``{"result": "done"}``.
+    """
+    if not isinstance(structured_content, dict) or set(structured_content) != {"result"}:
+        return False
+    value = structured_content["result"]
+    if isinstance(value, str):
+        return value.strip() == text
+    try:
+        return json.loads(text) == value
+    except ValueError:
+        return False
 
 
 def _extract_ui_meta(value: Any) -> dict[str, Any]:

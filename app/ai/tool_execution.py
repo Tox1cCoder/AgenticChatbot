@@ -16,6 +16,7 @@ from pydantic import BaseModel, ValidationError
 from ..core.config import settings
 from ..core.mcp_adapter_utils import (
     InvalidToolArgumentsError,
+    call_mcp_tool,
     invalid_input,
     prepare_mcp_arguments,
 )
@@ -1376,6 +1377,10 @@ async def invoke_tool(tool: Any, tool_args: Any) -> Any:
     explicitly disabled, and the web-tool cases there are the ones that fail if
     a nested call starts forwarding.
     """
+    if getattr(tool, "response_format", None) == "content_and_artifact":
+        # Only the MCP adapter makes these.
+        return await call_mcp_tool(tool, tool_args)
+
     if getattr(tool, "coroutine", None):
         return await tool.ainvoke(tool_args)
 

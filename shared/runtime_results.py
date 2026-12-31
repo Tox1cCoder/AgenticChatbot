@@ -17,6 +17,7 @@ from typing import Any
 
 _MEDIA_TYPES = frozenset({"image", "audio"})
 _OMITTED_MARKER = "\n[... {count} characters omitted to fit the device result limit ...]\n"
+_MAX_STATUS_CHARS = 32
 _TEXT_BLOCK_OVERHEAD = len(json.dumps([{"type": "text", "text": ""}])) - len('""')
 
 
@@ -34,12 +35,42 @@ def cap_tool_result(
 
     if isinstance(result, list) and result and all(_is_block(item) for item in result):
         return _cap_blocks(result, max_text_bytes, max_media_bytes)
+    if isinstance(result, dict) and set(result) == {"content", "structuredContent"}:
+        return _cap_typed(result, max_text_bytes, max_media_bytes)
     if _wire_size(result) <= max_text_bytes:
         return result, False
     if isinstance(result, str):
         return _fit_text(result, max_text_bytes), True
     text = json.dumps(result, ensure_ascii=False, default=str)
     return _fit_text(text, max_text_bytes), True
+
+
+def _cap_typed(
+    result: dict[str, Any],
+    max_text_bytes: int,
+    max_media_bytes: int,
+) -> tuple[Any, bool]:
+    """Cap an MCP answer with typed data, which is whole or absent: cut, it is not JSON.
+
+    The status in it stays, since a partial result must not read as a complete one.
+    """
+    blocks, truncated = _cap_blocks(result["content"], max_text_bytes, max_media_bytes)
+    typed = result["structuredContent"]
+    if _typed_size(blocks, typed) <= max_text_bytes:
+        return {"content": blocks, "structuredContent": typed}, truncated
+
+    status = typed.get("result_status") if isinstance(typed, dict) else None
+    keeps_status = isinstance(status, str) and len(status) <= _MAX_STATUS_CHARS
+    kept = {"result_status": status} if keeps_status else {}
+    if not any(_block_text(block).strip() for block in blocks if not _is_media(block)):
+        blocks = [{"type": "text", "text": json.dumps(typed, ensure_ascii=False)}, *blocks]
+    blocks, _ = _cap_blocks(blocks, max_text_bytes - _typed_size([], kept), max_media_bytes)
+    return ({"content": blocks, "structuredContent": kept} if kept else blocks), True
+
+
+def _typed_size(blocks: list[dict[str, Any]], typed: Any) -> int:
+    others = [block for block in blocks if not _is_media(block)]
+    return _wire_size({"content": others, "structuredContent": typed})
 
 
 def _cap_blocks(

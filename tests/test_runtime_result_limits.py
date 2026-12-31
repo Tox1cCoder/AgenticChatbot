@@ -106,3 +106,44 @@ def test_oversized_structured_result_becomes_bounded_text():
     assert isinstance(capped, str)
     assert capped.startswith('{"rows": [{"n": 0}')
     assert _wire_size(capped) <= TEXT_BUDGET
+
+
+def _typed(text: str, typed: dict, *media: dict) -> dict:
+    blocks = [{"type": "text", "text": text}] if text else []
+    return {"content": [*blocks, *media], "structuredContent": typed}
+
+
+def test_an_answer_with_typed_data_within_budget_is_returned_unchanged():
+    result = _typed("One row", {"rows": [1]}, _image(1_000))
+
+    assert _cap(result) == (result, False)
+
+
+def test_typed_data_that_does_not_fit_gives_way_to_the_text():
+    """Half of it would not be JSON. Only the status stays, so that partial is not success."""
+    typed = {"result_status": "partial", "rows": ["x" * 50] * 100}
+
+    capped, truncated = _cap(_typed("BEGIN " + "y" * 5_000 + " END", typed, _image(1_000)))
+
+    text, picture = capped["content"]
+    assert truncated is True
+    assert (text["text"][:6], text["text"][-4:]) == ("BEGIN ", " END")
+    assert picture == _image(1_000)
+    assert capped["structuredContent"] == {"result_status": "partial"}
+    assert _wire_size({**capped, "content": [text]}) <= TEXT_BUDGET
+    assert _cap(capped) == (capped, False)
+
+
+def test_typed_data_that_does_not_fit_is_read_as_text_when_there_is_no_other():
+    capped, truncated = _cap(_typed("", {"rows": ["x" * 50] * 100, "total": 100}))
+
+    assert truncated is True
+    assert capped[0]["text"].startswith('{"rows"')
+    assert capped[0]["text"].endswith('"total": 100}')
+    assert _wire_size(capped) <= TEXT_BUDGET
+
+
+def test_a_status_as_long_as_a_text_is_no_status():
+    capped, _ = _cap(_typed("ok", {"result_status": "x" * 50_000}))
+
+    assert capped == [{"type": "text", "text": "ok"}]

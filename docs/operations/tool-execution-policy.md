@@ -99,6 +99,10 @@ call. A call that does not fit never reaches the tool, asks nobody for approval 
 receipt. The model reads which field broke which rule, never the value. The device checks
 again against the schema it has now, and answers `INVALID_ARGUMENTS`.
 
+A result is checked against the tool's output schema, if it declares one. One that does not fit
+is an error that does not repeat the result. The tool did run by then, so the call is not
+retried, and in a background turn one that may have written waits for a review.
+
 - References resolve only inside the schema. Nothing is fetched.
 - A tool whose schema is invalid, or refers to something outside itself, is left out of the
   catalog. The log names it: `MCP tool '<server>::<tool>' is not offered`.
@@ -409,7 +413,7 @@ the server sends in each request:
 
 | Setting (server) | Default | Applies to |
 |---|---:|---|
-| `CLIENT_RUNTIME_MAX_TOOL_RESULT_SIZE_BYTES` | 1 MiB | Text and structured content, as sent. The middle is cut and marked; the beginning and end are kept. |
+| `CLIENT_RUNTIME_MAX_TOOL_RESULT_SIZE_BYTES` | 1 MiB | Text and structured content, as sent. The middle of a text is cut and marked; the beginning and end are kept. Structured content that does not fit is dropped whole, except its `result_status`. |
 | `CLIENT_RUNTIME_MAX_TOOL_RESULT_MEDIA_BYTES` | 5 MiB | Decoded images and audio in one result. Media over the budget is dropped whole with a note, never cut. |
 
 The text budget bounds transport and storage, not what the model reads:

@@ -56,6 +56,8 @@ async def manager(tmp_path):
 
 
 def _text(result) -> str:
+    if isinstance(result, dict):  # The server also sent typed data.
+        result = result["content"]
     return "".join(block["text"] for block in result if block.get("type") == "text")
 
 
