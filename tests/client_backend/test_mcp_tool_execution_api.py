@@ -7,12 +7,19 @@ from typing import Any
 import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from mcp.shared.exceptions import McpError
+from mcp.types import CONNECTION_CLOSED, ErrorData
 
+from app.core.mcp_adapter_utils import FailedToolContent
 from client_backend.api import mcp as mcp_api
+from client_backend.schemas.mcp_config import MCPToolExecuteRequest
+
+_INSPECT_SCHEMA = {"type": "object", "properties": {"value": {"type": "integer"}}}
 
 
 class _ManagerStub:
     def __init__(self) -> None:
+        self.answer: Any = None
         self.calls: list[tuple[str, dict[str, Any]]] = []
         # Mirrors LocalMCPManager.servers: the enabled servers for this device
         # scope. The scoped routes 404 any name absent from it.
@@ -21,16 +28,18 @@ class _ManagerStub:
             SimpleNamespace(
                 name="inspect",
                 description="Alpha inspector",
-                input_schema={"type": "object", "properties": {}},
+                input_schema=_INSPECT_SCHEMA,
                 server_name="alpha",
                 qualified_id="alpha::inspect",
+                read_only=True,
             ),
             SimpleNamespace(
                 name="inspect",
                 description="Beta inspector",
-                input_schema={"type": "object", "properties": {}},
+                input_schema=_INSPECT_SCHEMA,
                 server_name="beta",
                 qualified_id="beta::inspect",
+                read_only=True,
             ),
         ]
 
@@ -50,7 +59,9 @@ class _ManagerStub:
         timeout: float = 30.0,
     ) -> Any:
         self.calls.append((qualified_tool_id, arguments))
-        return {"selected": qualified_tool_id}
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer or {"selected": qualified_tool_id}
 
 
 def _session():
@@ -64,11 +75,9 @@ async def test_execute_duplicate_name_tool_uses_requested_qualified_identity(mon
 
     response = await mcp_api.execute_mcp_tool(
         "inspect",
-        {
-            "arguments": {"value": 7},
-            "serverName": "beta",
-            "qualifiedToolId": "beta::inspect",
-        },
+        MCPToolExecuteRequest(
+            arguments={"value": 7}, serverName="beta", qualifiedToolId="beta::inspect"
+        ),
         _session(),
     )
     body = json.loads(response.body)
@@ -93,7 +102,7 @@ async def test_ambiguous_bare_name_execution_is_rejected(monkeypatch):
     monkeypatch.setattr(mcp_api, "get_mcp_manager", lambda _scope: manager)
 
     with pytest.raises(HTTPException) as excinfo:
-        await mcp_api.execute_mcp_tool("inspect", {"arguments": {}}, _session())
+        await mcp_api.execute_mcp_tool("inspect", MCPToolExecuteRequest(), _session())
 
     assert excinfo.value.status_code == 409
     assert "alpha" in excinfo.value.detail and "beta" in excinfo.value.detail
@@ -107,9 +116,105 @@ async def test_unambiguous_bare_name_execution_still_runs(monkeypatch):
     manager.tools = [t for t in manager.tools if t.server_name == "beta"]
     monkeypatch.setattr(mcp_api, "get_mcp_manager", lambda _scope: manager)
 
-    await mcp_api.execute_mcp_tool("inspect", {"arguments": {}}, _session())
+    await mcp_api.execute_mcp_tool("inspect", MCPToolExecuteRequest(), _session())
 
     assert manager.calls == [("beta::inspect", {})]
+
+
+@pytest.fixture
+def tester(monkeypatch):
+    """POST to the tester; also gives the manager that would run the tool."""
+    manager = _ManagerStub()
+    monkeypatch.setattr(mcp_api, "get_mcp_manager", lambda _scope: manager)
+    app = FastAPI()
+    app.include_router(mcp_api.router)
+    app.dependency_overrides[mcp_api.require_local_session] = _session
+
+    def execute(**body):
+        body.setdefault("serverName", "beta")
+        with TestClient(app) as client:
+            return client.post("/mcp/tools/inspect/execute", json=body)
+
+    return manager, execute
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"arguments": {"value": "sk-live-SECRET"}},
+        {"arguments": "sk-live-SECRET"},
+        {"arguments": {"value": 1}, "timeout": 900},
+    ],
+    ids=["wrong_type", "not_an_object", "unknown_field"],
+)
+def test_a_malformed_request_never_reaches_the_tool(tester, body):
+    manager, execute = tester
+
+    response = execute(**body)
+
+    assert response.status_code == 422
+    assert manager.calls == []
+
+
+def test_a_refusal_names_the_field_but_not_the_value(tester):
+    _, execute = tester
+
+    detail = execute(arguments={"value": "sk-live-SECRET"}).json()["detail"]
+
+    assert "value: must be of type integer" in detail
+    assert "SECRET" not in detail
+
+
+def test_a_tool_that_may_write_is_not_run_by_the_tester(tester):
+    manager, execute = tester
+    manager.tools[1].read_only = False
+
+    response = execute(arguments={"value": 1})
+
+    assert response.status_code == 403
+    assert manager.calls == []
+
+
+@pytest.mark.parametrize(
+    ("raised", "category"),
+    [
+        (RuntimeError("password=sk-live-SECRET"), "RuntimeError"),
+        (TimeoutError("password=sk-live-SECRET"), "TimeoutError"),
+        (
+            McpError(ErrorData(code=CONNECTION_CLOSED, message="password=sk-live-SECRET")),
+            "TOOL_CONNECTION_LOST",
+        ),
+    ],
+)
+def test_a_call_that_broke_says_how_but_not_with_what_text(tester, raised, category):
+    manager, execute = tester
+    manager.answer = raised
+
+    response = execute(arguments={"value": 1})
+
+    data = response.json()["data"]
+    assert (data["success"], data["errorCategory"]) == (False, category)
+    assert "SECRET" not in response.text
+
+
+def test_a_failure_the_tool_reported_is_told_apart_from_a_broken_call(tester):
+    manager, execute = tester
+    manager.answer = FailedToolContent([{"type": "text", "text": "no such record"}])
+
+    data = execute(arguments={"value": 1}).json()["data"]
+
+    assert (data["success"], data["errorCategory"]) == (False, "tool_failure")
+    assert data["result"] == [{"type": "text", "text": "no such record"}]
+
+
+def test_the_testers_answer_is_bounded(tester):
+    manager, execute = tester
+    manager.answer = "x" * (3 * 1024 * 1024)
+
+    response = execute(arguments={"value": 1})
+
+    assert response.json()["data"]["success"] is True
+    assert len(response.content) < 1024 * 1024 + 2000
 
 
 def _tools_client(monkeypatch) -> TestClient:
@@ -155,11 +260,7 @@ async def test_execute_rejects_mismatched_server_and_qualified_identity(monkeypa
     with pytest.raises(HTTPException) as exc_info:
         await mcp_api.execute_mcp_tool(
             "inspect",
-            {
-                "arguments": {},
-                "serverName": "alpha",
-                "qualifiedToolId": "beta::inspect",
-            },
+            MCPToolExecuteRequest(serverName="alpha", qualifiedToolId="beta::inspect"),
             _session(),
         )
 

@@ -12,12 +12,13 @@ like a model mistake.
 from __future__ import annotations
 
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.tools import tool
+from langchain_core.tools import StructuredTool, tool
 
 from app.ai.schemas import AgentType
 from app.ai.tool_context import get_tool_context
@@ -41,6 +42,8 @@ def no_tracing(monkeypatch):
 class ScriptedChatModel(BaseChatModel):
     responses: list = []
     call_count: int = 0
+    #: The messages of the last request.
+    shown: list = []
     model_config = {"arbitrary_types_allowed": True}
 
     @property
@@ -50,16 +53,17 @@ class ScriptedChatModel(BaseChatModel):
     def bind_tools(self, tools, **kwargs):
         return self
 
-    def _next(self) -> AIMessage:
+    def _next(self, messages) -> AIMessage:
+        self.shown = list(messages)
         message = self.responses[self.call_count]
         self.call_count += 1
         return message
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        return ChatResult(generations=[ChatGeneration(message=self._next())])
+        return ChatResult(generations=[ChatGeneration(message=self._next(messages))])
 
     async def _agenerate(self, messages, stop=None, run_manager=None, **kwargs):
-        return ChatResult(generations=[ChatGeneration(message=self._next())])
+        return ChatResult(generations=[ChatGeneration(message=self._next(messages))])
 
 
 def _resolver():
@@ -235,6 +239,95 @@ async def test_an_ungated_tool_still_runs_when_another_call_is_gated():
 
     assert executed == ["read_only"]
     assert outcome.response.message.content == "done"
+
+
+# ----------------------------------------------------------------------
+# arguments an MCP tool's own schema refuses
+# ----------------------------------------------------------------------
+
+
+def _mcp_write(ran: list[dict], *, name: str = "save_file", server: str = "files"):
+    async def run(**arguments):
+        ran.append(arguments)
+        return "saved"
+
+    return StructuredTool.from_function(
+        coroutine=run,
+        name=name,
+        description="Save a file.",
+        args_schema={
+            "type": "object",
+            "properties": {"lines": {"type": "integer"}, "meta": {"type": "object"}},
+            "required": ["lines"],
+        },
+        infer_schema=False,
+        metadata={
+            "tool_origin": "server_mcp",
+            "server_name": server,
+            "qualified_tool_id": f"{server}::{name}",
+            "mutation": True,
+        },
+    )
+
+
+async def _ask_to_write(arguments: dict, write_tool, **overrides):
+    """One turn whose model makes one write: what the model saw next, and the receipts."""
+    call = {"id": "call-1", "name": write_tool.name, "args": arguments}
+    model = ScriptedChatModel(
+        responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="done")]
+    )
+    factory = _factory(model, [write_tool])
+    outcome = await factory.invoke(
+        _request(
+            user_id=str(uuid4()),
+            conversation_id=str(uuid4()),
+            extras={"turn_id": "turn-1", "thread_id": "thread-1"},
+            **overrides,
+        )
+    )
+    assert outcome.response.message.content == "done"
+    answer = next(m for m in model.shown if isinstance(m, ToolMessage))
+    return answer, factory._receipt_service.repository.statuses
+
+
+@pytest.mark.parametrize("gated", [False, True], ids=["no_approval_needed", "approval_needed"])
+async def test_a_write_with_refused_arguments_asks_nobody_and_leaves_no_receipt(gated):
+    ran: list[dict] = []
+    policy = {
+        "master_enabled": gated,
+        "global_tools": ["save_file"],
+        "client_rules": {},
+    }
+
+    answer, receipts = await _ask_to_write(
+        {"lines": "sk-live-SECRET"}, _mcp_write(ran), hitl_policy=policy
+    )
+
+    assert (ran, receipts) == ([], [])
+    assert answer.status == "error"
+    assert "lines: must be of type integer" in answer.content
+    assert "SECRET" not in answer.content
+
+
+async def test_a_write_whose_arguments_fit_still_gets_its_receipt():
+    ran: list[dict] = []
+
+    _, receipts = await _ask_to_write(
+        {"lines": 2, "meta": '{"a": 1}'}, _mcp_write(ran), hitl_policy={"master_enabled": False}
+    )
+
+    assert ran == [{"lines": 2, "meta": {"a": 1}}]
+    assert receipts == ["completed"]
+
+
+async def test_a_widget_write_is_left_to_the_server_that_repairs_it():
+    """The widget server reads a state that is broken JSON, or lacks its height."""
+    ran: list[dict] = []
+    widget = _mcp_write(ran, name="widget_create", server="widgets")
+
+    await _ask_to_write({"meta": '{"html": "<p>'}, widget, hitl_policy={"master_enabled": False})
+
+    assert ran[0]["meta"] == '{"html": "<p>'
 
 
 # ----------------------------------------------------------------------

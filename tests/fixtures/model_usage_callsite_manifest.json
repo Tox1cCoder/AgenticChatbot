@@ -120,18 +120,6 @@
     "exercise_symbol": "generate"
   },
   {
-    "file": "app/ai/mcp_integration.py",
-    "function": "MCPManager.execute_tool",
-    "call_chain": "fresh_tool.ainvoke",
-    "disposition": "non_provider_tool_dispatch"
-  },
-  {
-    "file": "app/ai/mcp_integration.py",
-    "function": "MCPManager.execute_tool",
-    "call_chain": "tool.ainvoke",
-    "disposition": "non_provider_tool_dispatch"
-  },
-  {
     "file": "app/ai/model_factory.py",
     "function": "ModelFactory._create_gemini_model",
     "call_chain": "GeminiChatModel",

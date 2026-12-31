@@ -24,6 +24,7 @@ from mcp.types import CONNECTION_CLOSED
 from app.core.mcp_adapter_utils import (
     build_mcp_server_entry,
     clean_mcp_tool_name,
+    has_usable_schema,
     keep_failure_status,
     sanitize_mcp_schema,
 )
@@ -426,12 +427,15 @@ class LocalMCPManager:
                 str(getattr(tool, "name", "") or "unknown"),
                 server_name=server_name,
             )
+            schema = sanitize_mcp_schema(getattr(tool, "args_schema", None))
+            if not has_usable_schema(f"{server_name}::{name}", schema):
+                continue
             records.append(
                 MCPTool(
                     name=name,
                     description=str(getattr(tool, "description", "") or ""),
                     server_name=server_name,
-                    input_schema=sanitize_mcp_schema(getattr(tool, "args_schema", None)),
+                    input_schema=schema,
                     mutation=desktop_commander and is_mutating_tool(name),
                     read_only=(
                         not is_mutating_tool(name)

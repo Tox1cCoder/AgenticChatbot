@@ -1,16 +1,29 @@
 """Service layer for MCP (Model Context Protocol) operations."""
 
 import logging
+import time
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from app.ai.hitl_config import resolve_call_identity
 from app.ai.mcp_integration import MCPManager, compute_catalog_version
+from app.ai.tool_effects import may_write
+from app.ai.tool_execution import invoke_tool_with_policy
+from app.core.config import settings
 from app.core.exceptions import AuthorizationException
 from app.core.exceptions.mcp import (
     ServerConfigurationError,
+    ToolArgumentsRejectedError,
+    ToolMayWriteError,
     ToolNotFoundError,
 )
-from app.core.mcp_adapter_utils import normalize_mcp_transport
+from app.core.mcp_adapter_utils import (
+    FailedToolContent,
+    InvalidToolArgumentsError,
+    normalize_mcp_transport,
+    prepare_mcp_arguments,
+)
+from shared.runtime_results import cap_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -281,42 +294,57 @@ class MCPService:
         arguments: dict[str, Any],
         server_name: str | None = None,
     ) -> dict[str, Any]:
-        """
-        Execute a tool for testing purposes
+        """Run one read for the tester, under the policy a chat runs it under.
 
-        Args:
-            tool_name: Name of the tool to execute
-            arguments: Arguments to pass to the tool
-            server_name: Owning server; required when several servers expose
-                the same bare name
-
-        Returns:
-            Dict with execution result and metadata
+        A tool that may write is refused: only a chat can have it approved and
+        recorded. A failed call is an answer, not an exception, and says what kind
+        of failure it was without the exception's text.
 
         Raises:
-            ToolNotFoundError: If tool doesn't exist
+            ToolNotFoundError: If the tool doesn't exist
             AmbiguousToolNameError: If the unqualified name maps to several servers
-            ToolExecutionError: If execution fails
+            ToolMayWriteError: If the tool is not known to only read
+            ToolArgumentsRejectedError: If the tool's schema refuses the arguments
         """
-        # Validate that tool exists (and that the bare name is unambiguous)
         tool = await self.mcp_manager.get_tool_by_name(tool_name, server_name=server_name)
         if not tool:
             raise ToolNotFoundError(tool_name)
 
-        # Validate arguments against schema (basic validation)
-        args_schema_def = getattr(tool, "args_schema", None)
-        if args_schema_def and callable(args_schema_def):
-            try:
-                # Let Pydantic validate the arguments
-                args_schema_def(**arguments)
-            except Exception as e:
-                logger.warning("Argument validation warning for %s: %s", tool_name, e)
-                # Continue anyway - let the tool handle invalid args
+        identity = resolve_call_identity(
+            {"name": tool_name}, tool_map={tool_name: tool}, mcp_manager=self.mcp_manager
+        )
+        if may_write(identity, tool):
+            raise ToolMayWriteError(tool_name)
+        try:
+            prepared = prepare_mcp_arguments(self.mcp_manager.get_tool_args_schema(tool), arguments)
+        except InvalidToolArgumentsError as exc:
+            raise ToolArgumentsRejectedError(str(exc)) from exc
 
-        # Execute tool
-        result = await self.mcp_manager.execute_tool(tool_name, arguments, server_name=server_name)
-
-        if not result["success"]:
-            logger.warning("Tool execution failed: %s - %s", tool_name, result["error"])
-
-        return result
+        started_at = time.perf_counter()
+        result, failure, _, _ = await invoke_tool_with_policy(tool, prepared, tool_name=tool_name)
+        category = error = None
+        if failure is not None:
+            category = failure["error_type"]
+            error = f"The tool did not answer ({category}). The server log has the details."
+            logger.warning(
+                "Tester call of %s failed: %s: %s",
+                identity.qualified_tool_id,
+                failure["exception_type"],
+                failure["diagnostic"],
+            )
+        elif isinstance(result, FailedToolContent):
+            category, error = "tool_failure", "The tool reported a failure."
+        result, _ = cap_tool_result(
+            result,
+            max_text_bytes=settings.client_runtime_max_tool_result_size_bytes,
+            max_media_bytes=settings.client_runtime_max_tool_result_media_bytes,
+        )
+        return {
+            "success": error is None,
+            "result": result,
+            "error": error,
+            "error_category": category,
+            "execution_time": time.perf_counter() - started_at,
+            "tool_name": tool_name,
+            "server_name": identity.server_name or "unknown",
+        }

@@ -108,6 +108,10 @@ class MCPToolExecuteResponse(BaseModel):
     success: bool = Field(..., description="Whether the tool execution succeeded")
     result: Any | None = Field(None, description="Tool execution result")
     error: str | None = Field(None, description="Error message if execution failed")
+    error_category: str | None = Field(
+        None,
+        description="'tool_failure' when the tool itself reported it, else why it did not answer",
+    )
     execution_time: float = Field(..., description="Execution time in seconds")
     tool_name: str = Field(..., description="Name of the executed tool")
     server_name: str = Field(..., description="Name of the server that executed the tool")

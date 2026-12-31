@@ -12,10 +12,13 @@ from __future__ import annotations
 import asyncio
 import json
 
+import pytest
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, ErrorData
 from websockets.asyncio.server import serve
 
+from app.ai.client_runtime_errors import NEVER_RAN_CODES
+from app.core.mcp_adapter_utils import FailedToolContent
 from app.schemas.runtime_protocol import RuntimeCancelMessage
 from client_backend.schemas.runtime import ToolDispatchRequest
 from client_backend.services import runtime_bridge as runtime_bridge_module
@@ -328,3 +331,102 @@ async def test_connection_loss_stops_requests_still_running(monkeypatch):
         serving.cancel()
         await asyncio.gather(serving, return_exceptions=True)
         server.close()
+
+
+# --- what reaches a local MCP server ------------------------------------------
+
+
+class _LocalServer:
+    """The device's MCP manager with one tool, and a record of what it was sent."""
+
+    def __init__(self, answer="done") -> None:
+        self.answer = answer
+        self.calls: list[tuple[str, dict]] = []
+
+    async def call_tool(self, *, qualified_tool_id, arguments, timeout):
+        self.calls.append((qualified_tool_id, arguments))
+        if isinstance(self.answer, Exception):
+            raise self.answer
+        return self.answer
+
+
+async def _reply_to(monkeypatch, server: _LocalServer, **fields):
+    """The bridge's answer to one request, through its real checks and execution."""
+    bridge = _bridge(monkeypatch)
+    bridge._session_id, bridge._tool_catalog_version = "session-1", 3
+    bridge._current_tool_catalog = {
+        "demo::run": {
+            "qualified_id": "demo::run",
+            "name": "run",
+            "tool_instance_id": "instance-3",
+            "input_schema": {
+                "type": "object",
+                "properties": {"count": {"type": "integer"}, "state": {"type": "object"}},
+                "required": ["count"],
+            },
+        }
+    }
+    monkeypatch.setattr(bridge, "_get_mcp_manager", lambda: server)
+    sent = []
+
+    async def capture(payload):
+        sent.append(payload)
+
+    monkeypatch.setattr(bridge, "_send_runtime_message", capture)
+    bound = {
+        "expected_session_id": "session-1",
+        "expected_catalog_version": 3,
+        "tool_instance_id": "instance-3",
+        "arguments": {"count": 1},
+    }
+    await bridge._handle_tool_request(_request("one", **{**bound, **fields}))
+    return sent[0]
+
+
+async def test_a_request_for_the_current_binding_reaches_the_server(monkeypatch):
+    server = _LocalServer()
+
+    reply = await _reply_to(monkeypatch, server, arguments={"count": 1, "state": '{"a": 1}'})
+
+    assert (reply.success, reply.result) == (True, "done")
+    assert server.calls == [("demo::run", {"count": 1, "state": {"a": 1}})]
+
+
+@pytest.mark.parametrize(
+    ("fields", "code"),
+    [
+        ({"arguments": {"count": "sk-live-SECRET"}}, "INVALID_ARGUMENTS"),
+        ({"arguments": {}}, "INVALID_ARGUMENTS"),
+        ({"expected_session_id": "session-0"}, "SESSION_REQUEST_REJECTED"),
+        ({"expected_catalog_version": 2}, "SESSION_REQUEST_REJECTED"),
+        ({"tool_instance_id": "instance-2"}, "SESSION_REQUEST_REJECTED"),
+    ],
+    ids=["wrong_type", "missing_field", "old_session", "old_catalog", "old_instance"],
+)
+async def test_any_other_request_is_refused_before_the_server(monkeypatch, fields, code):
+    server = _LocalServer()
+
+    reply = await _reply_to(monkeypatch, server, **fields)
+
+    assert (reply.success, reply.error_context.code) == (False, code)
+    assert reply.error_context.code in NEVER_RAN_CODES
+    assert "SECRET" not in reply.model_dump_json()
+    assert server.calls == []
+
+
+async def test_a_failure_the_tool_reports_is_an_answer(monkeypatch):
+    blocks = [{"type": "text", "text": "no such record"}]
+
+    reply = await _reply_to(monkeypatch, _LocalServer(FailedToolContent(blocks)))
+
+    assert (reply.success, reply.tool_failed, reply.result) == (True, True, blocks)
+
+
+async def test_a_lost_connection_is_not_a_failure_the_tool_reported(monkeypatch):
+    lost = McpError(ErrorData(code=CONNECTION_CLOSED, message="Connection closed"))
+
+    reply = await _reply_to(monkeypatch, _LocalServer(lost))
+
+    assert (reply.success, reply.tool_failed) == (False, False)
+    assert reply.error_context.code == "TOOL_CONNECTION_LOST"
+    assert reply.error_context.code not in NEVER_RAN_CODES

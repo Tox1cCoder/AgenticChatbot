@@ -5,12 +5,10 @@ import logging
 import os
 import re
 import sys
-import time
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
-from anyio import BrokenResourceError, ClosedResourceError
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_mcp_adapters.tools import load_mcp_tools
@@ -20,17 +18,15 @@ from app.core.exceptions.mcp import (
     AmbiguousToolNameError,
     ServerConfigurationError,
     ServerNotFoundError,
-    ToolNotFoundError,
 )
 from app.core.mcp_adapter_utils import (
     build_mcp_server_entry,
     clone_mcp_tool,
+    has_usable_schema,
     normalize_mcp_transport,
     sanitize_mcp_schema,
 )
 from app.utils.cancellation import keep_until_done
-
-from .utils import get_error_recovery_hint
 
 
 def compute_catalog_version(descriptors: list[dict[str, Any]]) -> str:
@@ -330,7 +326,11 @@ class MCPManager:
             }
 
             loaded_tools = list(await load_mcp_tools(session))
-            cleaned_tools = [clone_mcp_tool(tool, server_name=server_name) for tool in loaded_tools]
+            cleaned_tools = [
+                tool
+                for tool in (clone_mcp_tool(raw, server_name=server_name) for raw in loaded_tools)
+                if has_usable_schema(tool.metadata["qualified_tool_id"], tool.args_schema)
+            ]
 
             self._session_contexts[server_name] = session_info
             self._index_server_tools(server_name, cleaned_tools)
@@ -712,121 +712,6 @@ class MCPManager:
         if len(owners) > 1:
             raise AmbiguousToolNameError(tool_name, owners)
         return candidates[0]
-
-    async def execute_tool(
-        self,
-        tool_name: str,
-        arguments: dict[str, Any],
-        server_name: str | None = None,
-    ) -> dict[str, Any]:
-        """Execute a tool for testing purposes.
-
-        ``server_name`` is required when the bare name is exposed by more than
-        one server. Raises ToolNotFoundError or AmbiguousToolNameError; an
-        execution failure is returned as ``success=False``, not raised.
-        """
-        tool = await self.get_tool_by_name(tool_name, server_name=server_name)
-        if not tool:
-            raise ToolNotFoundError(tool_name)
-
-        server_name = server_name or self.get_server_for_tool(tool) or "unknown"
-        base = {"tool_name": tool_name, "server_name": server_name}
-
-        start_time = time.time()
-        try:
-            result = await tool.ainvoke(arguments)
-            return {
-                "success": True,
-                "result": result,
-                "error": None,
-                "execution_time": time.time() - start_time,
-                **base,
-            }
-        except (ClosedResourceError, BrokenResourceError) as session_err:
-            # MCP session died – try to reconnect once and retry
-            logger.warning(
-                "Session error executing tool '%s' on server '%s': %s. Attempting reconnect…",
-                tool_name,
-                server_name,
-                session_err,
-            )
-            failure: Exception = session_err
-            try:
-                fresh_tool = await self.reconnect_and_get_tool(
-                    tool_name,
-                    server_name=None if server_name == "unknown" else server_name,
-                )
-                if fresh_tool:
-                    result = await fresh_tool.ainvoke(arguments)
-                    return {
-                        "success": True,
-                        "result": result,
-                        "error": None,
-                        "execution_time": time.time() - start_time,
-                        **base,
-                    }
-            except Exception as retry_err:
-                logger.error(
-                    "Retry after reconnect also failed for '%s': %s",
-                    tool_name,
-                    retry_err,
-                )
-                failure = retry_err
-            return self._execution_failure(failure, arguments, start_time, base)
-        except Exception as e:
-            return self._execution_failure(e, arguments, start_time, base)
-
-    def _execution_failure(
-        self,
-        error: Exception,
-        arguments: dict[str, Any],
-        start_time: float,
-        base: dict[str, Any],
-    ) -> dict[str, Any]:
-        # Argument names only: values are model- or user-supplied and may be
-        # sensitive, and this log line carries a full traceback.
-        logger.error(
-            "Tool execution failed for %s with arg keys %s: %s",
-            base["tool_name"],
-            sorted(arguments),
-            error,
-            exc_info=error,
-        )
-        return {
-            "success": False,
-            "result": None,
-            "error": f"{type(error).__name__}: {error}",
-            "error_category": self._categorize_error(error),
-            "error_hint": get_error_recovery_hint(error, base["tool_name"], arguments),
-            "execution_time": time.time() - start_time,
-            **base,
-        }
-
-    def _categorize_error(self, error: Exception) -> str:
-        """Categorize error for structured error handling."""
-        error_msg = str(error).lower()
-
-        if isinstance(error, (ClosedResourceError, BrokenResourceError)):
-            return "session_error"
-        elif isinstance(error, TypeError):
-            return "argument_error"
-        elif isinstance(error, ValueError):
-            return "value_error"
-        elif isinstance(error, KeyError):
-            return "missing_key"
-        elif (
-            "connection" in error_msg
-            or "network" in error_msg
-            or "timeout" in error_msg
-            or "closedresource" in error_msg
-        ):
-            return "network_error"
-        elif "permission" in error_msg or "unauthorized" in error_msg:
-            return "permission_error"
-        elif "not found" in error_msg:
-            return "not_found"
-        else:
-            return "unknown_error"
 
     def get_unavailable_servers(self) -> set[str]:
         """Enabled servers whose tool catalog could not be loaded.

@@ -17,7 +17,8 @@ from .mcp import (
     MCPException,
     ServerConfigurationError,
     ServerNotFoundError,
-    ToolExecutionError,
+    ToolArgumentsRejectedError,
+    ToolMayWriteError,
     ToolNotFoundError,
 )
 from .planning import PauseReason
@@ -47,7 +48,8 @@ __all__ = [
     "MCPException",
     "ServerNotFoundError",
     "ToolNotFoundError",
-    "ToolExecutionError",
+    "ToolArgumentsRejectedError",
+    "ToolMayWriteError",
     "ServerConfigurationError",
     "PauseReason",
     "CustomAgentValidationError",

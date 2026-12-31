@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -16,6 +16,14 @@ class MCPProfileScope(_StrictModel):
 
     user_id: str = Field(min_length=1)
     device_identifier: str = Field(min_length=1)
+
+
+class MCPToolExecuteRequest(_StrictModel):
+    """One call from the MCP settings tester."""
+
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    server_name: str | None = Field(None, alias="serverName")
+    qualified_tool_id: str | None = Field(None, alias="qualifiedToolId")
 
 
 class BundledStdioServer(_StrictModel):

@@ -9577,6 +9577,12 @@ def _render_mcp_tool_tester(selected_tool: dict[str, Any], qualified_id: str) ->
 
     # Tool parameter form
     st.markdown("---")
+    if selected_tool.get("readOnly") is False:
+        st.info(
+            "This tool does not say that it only reads, so it can't be tested here. "
+            "Use it in a chat, where you can approve it."
+        )
+        return
     args_schema = selected_tool.get("argsSchema", {})
 
     with st.form(key=f"tool_execute_form_{qualified_id}"):

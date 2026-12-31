@@ -161,6 +161,7 @@ def _fake_tool(name: str, server: str):
         name=name,
         description=f"{name} description",
         input_schema={"type": "object"},
+        read_only=True,
         server_name=server,
         qualified_id=f"{server}::{name}",
     )

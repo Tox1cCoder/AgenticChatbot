@@ -11,6 +11,14 @@ array of verified user UUIDs in the server environment. The default `[]` grants
 nobody administrator rights; registration does not grant administrative access.
 Denied requests return `403` with code `ADMIN_REQUIRED`.
 
+`/mcp/tools/{tool_name}/execute` runs only tools that read: the tool must declare
+`readOnlyHint`, and a rule must trust it
+([how to add one](operations/tool-execution-policy.md#reads-and-writes-in-background-turns)).
+Any other tool returns `403` with code `TOOL_MAY_WRITE`; use it in a chat, where it can be
+approved and recorded. Arguments the tool's schema refuses return `422` with code
+`INVALID_TOOL_ARGUMENTS`. A failed call returns `success: false` with an `errorCategory`
+and no exception text, which is in the server log.
+
 `MCP_ALLOW_API_STDIO=false` is the default. Even administrators cannot add stdio
 configuration, add an `npx` command through the from-URL route, or enable an existing
 stdio server through the API. These requests return `403` with code

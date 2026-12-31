@@ -61,6 +61,7 @@ from app.ai.tool_execution import (
     ensure_agent_tool_map,
     execute_tool_calls,
     is_server_descriptor_tool,
+    refused_arguments,
 )
 from app.ai.utils import apply_hitl_decisions, make_json_safe, normalize_tool_call
 from app.ai.web_research.model_context import inject_latest_web_evidence
@@ -1063,6 +1064,9 @@ class ToolExecutionMiddleware(AgentMiddleware):
             recorded = await self._recorded_answer(call)
             if recorded is not None:
                 return recorded
+            refused = await self._refused_by_schema(call, await self._scope.tool_map())
+            if refused is not None:
+                return refused
             refusal = await self._gate.prepare(state, call)
             if refusal is not None:
                 return _tool_error(call, refusal)
@@ -1090,6 +1094,16 @@ class ToolExecutionMiddleware(AgentMiddleware):
         result = await self._scope.receipt_service.recorded_result(scope)
         return None if result is None else self._answer(call, result, replayed=True)
 
+    async def _refused_by_schema(
+        self, call: dict[str, Any], tool_map: dict[str, Any]
+    ) -> ToolMessage | None:
+        """The pipeline's refusal of arguments the tool's schema does not allow."""
+        tool = tool_map.get(call.get("name"))
+        if refused_arguments(tool, call, self._scope.conversation_id) is None:
+            return None
+        # A copy, so that what is refused is this very tool and not one bound since.
+        return await self._execute(call, dict(tool_map))
+
     async def _send(self, request: Any, handler: Any, call: dict[str, Any]) -> Any:
         tool_map = await self._scope.tool_map()
 
@@ -1099,6 +1113,10 @@ class ToolExecutionMiddleware(AgentMiddleware):
             # the product pipeline would render it as text and the turn would
             # carry on with the wrong agent.
             return await handler(request)
+
+        refused = await self._refused_by_schema(call, tool_map)
+        if refused is not None:
+            return refused
 
         identity = resolve_call_identity(call, tool_map=tool_map, mcp_manager=await _mcp_manager())
         try:
@@ -1587,10 +1605,22 @@ class ToolApprovalMiddleware(AgentMiddleware):
         gated_ids = calls_requiring_approval(
             open_calls, policy=self._policy, tool_map=tool_map, mcp_manager=await _mcp_manager()
         )
-        if not gated_ids:
-            return None
-
         gated = [call for call in calls if str(call.get("id") or "") in gated_ids]
+        # Nobody is asked about a call that cannot be made.
+        refusals = [
+            _tool_error(call, problem)
+            for call in gated
+            if (
+                problem := refused_arguments(
+                    tool_map.get(call.get("name")), call, self._scope.conversation_id
+                )
+            )
+        ]
+        refused_ids = {message.tool_call_id for message in refusals}
+        gated = [call for call in gated if str(call.get("id") or "") not in refused_ids]
+        if not gated:
+            return {"messages": refusals} if refusals else None
+
         question = build_tool_interrupt_payload(
             gated, tool_map=tool_map, device_id=self._scope.device_id
         )
@@ -1628,7 +1658,7 @@ class ToolApprovalMiddleware(AgentMiddleware):
         decided = last_ai.model_copy(update={"tool_calls": revised})
         if in_background:
             decided = with_approvals(decided, decisions, approved)
-        return {"messages": [decided, *rejections]}
+        return {"messages": [decided, *refusals, *rejections]}
 
 
 async def _mcp_manager() -> Any:

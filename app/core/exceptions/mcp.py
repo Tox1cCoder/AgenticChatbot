@@ -59,14 +59,28 @@ class AmbiguousToolNameError(MCPException):
         self.server_names = sorted(server_names)
 
 
-class ToolExecutionError(MCPException):
-    """Raised when MCP tool execution fails"""
+class ToolMayWriteError(MCPException):
+    """Raised when the tester is asked to run a tool that is not known to only read."""
 
-    def __init__(self, tool_name: str, error_message: str):
+    def __init__(self, tool_name: str):
         super().__init__(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Tool '{tool_name}' execution failed: {error_message}",
-            error_code="TOOL_EXECUTION_ERROR",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"MCP tool '{tool_name}' may change something, so it can only run in a chat, "
+                "where it can be approved and recorded"
+            ),
+            error_code="TOOL_MAY_WRITE",
+        )
+
+
+class ToolArgumentsRejectedError(MCPException):
+    """Raised when a tool's schema refuses the arguments given to the tester."""
+
+    def __init__(self, problem: str):
+        super().__init__(
+            status_code=422,
+            detail=problem,
+            error_code="INVALID_TOOL_ARGUMENTS",
         )
 
 

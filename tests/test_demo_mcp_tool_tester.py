@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from typing import Any
 
 from tests.test_demo_plan_widget import _import_demo_with_ui_stubs
@@ -110,3 +111,24 @@ def test_tester_renders_mcp_image_content_as_rich_image_not_base64_json(monkeypa
     assert any("data:image/png;base64,QUJD" in value for value, _kwargs in markdown_calls)
     assert any(kwargs.get("unsafe_allow_html") is True for _value, kwargs in markdown_calls)
     assert code_calls == []
+
+
+def test_a_tool_that_may_write_has_no_execute_form(monkeypatch):
+    demo, streamlit_stub = _import_demo_with_ui_stubs(monkeypatch)
+    said: list[str] = []
+    monkeypatch.setattr(demo, "get_hitl_settings", lambda: {})
+    streamlit_stub.radio = lambda _label, options, **kwargs: options[kwargs["index"]]
+    streamlit_stub.columns = lambda count: [nullcontext() for _ in range(count)]
+    streamlit_stub.info = said.append
+
+    def no_form(**_kwargs):
+        raise AssertionError("the tester offered to run a tool that may write")
+
+    streamlit_stub.form = no_form
+
+    demo._render_mcp_tool_tester(
+        {"name": "save", "serverName": "files", "readOnly": False, "argsSchema": {}},
+        "files::save",
+    )
+
+    assert "chat" in said[0]

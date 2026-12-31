@@ -2,11 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import json
+import logging
+from collections.abc import Iterable, Iterator
 from copy import copy
+from functools import lru_cache
+from itertools import islice
 from typing import Any
 
+from jsonschema import Draft4Validator, Draft7Validator, Draft202012Validator
+from jsonschema.exceptions import SchemaError, ValidationError
+from jsonschema.validators import validator_for
 from pydantic import BaseModel as PydanticBaseModel
+from referencing import Registry
+from referencing.exceptions import Unresolvable
+from referencing.jsonschema import DRAFT202012
+
+logger = logging.getLogger(__name__)
 
 
 class FailedToolContent(list[Any]):
@@ -23,6 +35,161 @@ def keep_failure_status(tool: Any) -> Any:
     if callable(describe):
         tool.handle_tool_error = lambda error: FailedToolContent(describe(error))
     return tool
+
+
+class InvalidToolArgumentsError(ValueError):
+    """Arguments a tool's own schema refuses, so the tool was not called.
+
+    The message names fields and rules, never a value: it goes to the model, to
+    the trace and to API clients.
+    """
+
+    rejected_before_effect = True
+
+
+#: Tried in order for a schema that does not name its dialect.
+#: :func:`sanitize_mcp_schema` drops the name, because models refuse it.
+_DIALECTS = (Draft202012Validator, Draft7Validator, Draft4Validator)
+_MAX_REPORTED_PROBLEMS = 5
+_MAX_PROBLEM_CHARS = 500
+#: Keywords whose value is data, where ``$ref`` is not a reference.
+_DATA_KEYWORDS = frozenset({"const", "default", "enum", "example", "examples"})
+
+
+def mcp_schema_problem(schema: dict[str, Any]) -> str | None:
+    """Why arguments cannot be checked against ``schema``; ``None`` when they can."""
+    checked = _validator(json.dumps(schema, default=str))
+    return checked if isinstance(checked, str) else None
+
+
+def has_usable_schema(qualified_id: str, schema: dict[str, Any]) -> bool:
+    """Whether a tool just loaded may be offered; logs why when it may not."""
+    problem = mcp_schema_problem(schema)
+    if problem is None:
+        return True
+    logger.warning("MCP tool '%s' is not offered. Its schema: %s", qualified_id, problem)
+    return False
+
+
+def prepare_mcp_arguments(schema: dict[str, Any], arguments: Any) -> dict[str, Any]:
+    """The arguments to send, or :class:`InvalidToolArgumentsError`.
+
+    A field declared as an object or array may arrive as its JSON text. Models
+    send that for a parameter whose fields are not declared.
+    """
+    validator = _validator(json.dumps(schema, default=str))
+    if isinstance(validator, str):
+        raise InvalidToolArgumentsError(f"The tool's own schema cannot be used: {validator}")
+    if isinstance(arguments, dict):
+        arguments = _with_json_text_read(schema, arguments)
+    try:
+        problems = [
+            _describe(error)
+            for error in islice(validator.iter_errors(arguments), _MAX_REPORTED_PROBLEMS)
+        ]
+    except RecursionError:
+        raise InvalidToolArgumentsError(
+            "The tool's own schema cannot be used: it refers to itself without end"
+        ) from None
+    if problems:
+        text = "; ".join(dict.fromkeys(problems))
+        if len(text) > _MAX_PROBLEM_CHARS:
+            text = f"{text[:_MAX_PROBLEM_CHARS]}..."
+        raise InvalidToolArgumentsError(f"Invalid arguments: {text}")
+    return arguments
+
+
+@lru_cache(maxsize=1024)
+def _validator(schema_json: str) -> Any:
+    """A validator for the schema, or the reason why there is none."""
+    schema = json.loads(schema_json)
+    if "$schema" in schema:
+        named = validator_for(schema, default=None)
+        if named is None:
+            return "it names an unknown JSON Schema dialect"
+        dialects = (named,)
+    else:
+        dialects = _DIALECTS
+    usable = next((dialect for dialect in dialects if _accepts(dialect, schema)), None)
+    if usable is None:
+        return "it is not a valid JSON Schema"
+
+    # An empty registry never fetches: only references inside the schema resolve.
+    registry: Registry = Registry()
+    resolver = registry.resolver_with_root(DRAFT202012.create_resource(schema))
+    for reference in _references(schema):
+        try:
+            resolver.lookup(reference)
+        except Unresolvable:
+            return "it refers to a definition it does not contain"
+    return usable(schema, registry=registry)
+
+
+def _accepts(dialect: Any, schema: dict[str, Any]) -> bool:
+    try:
+        dialect.check_schema(schema)
+    except SchemaError:
+        return False
+    return True
+
+
+def _references(node: Any) -> Iterator[str]:
+    if isinstance(node, list):
+        for item in node:
+            yield from _references(item)
+    elif isinstance(node, dict):
+        for key, value in node.items():
+            if key == "$ref" and isinstance(value, str):
+                yield value
+            elif key not in _DATA_KEYWORDS or isinstance(value, dict):
+                yield from _references(value)
+
+
+def _with_json_text_read(schema: dict[str, Any], arguments: dict[str, Any]) -> dict[str, Any]:
+    declared = schema.get("properties")
+    if not isinstance(declared, dict):
+        return arguments
+    read: dict[str, Any] = {}
+    for name, value in arguments.items():
+        field = declared.get(name)
+        wanted = {"object": dict, "array": list}.get(
+            str(field.get("type")) if isinstance(field, dict) else ""
+        )
+        if wanted is None or not isinstance(value, str):
+            continue
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            continue
+        if isinstance(parsed, wanted):
+            read[name] = parsed
+    return {**arguments, **read}
+
+
+def _describe(error: ValidationError) -> str:
+    """One problem as ``field: rule``, without the value or an unknown field name."""
+    # Only names the schema declares are known to be the schema's and not the sender's.
+    declared = {part for part in error.absolute_schema_path if isinstance(part, str)}
+    path = ""
+    for part in error.absolute_path:
+        if isinstance(part, int):
+            path += f"[{part}]"
+        else:
+            path += f"{'.' if path else ''}{part if part in declared else '?'}"
+
+    rule = error.validator_value
+    if error.validator == "required":
+        # One error per missing field; only its message says which one.
+        missing = next((name for name in rule if error.message.startswith(repr(name))), "a field")
+        return f"{path}{'.' if path else ''}{missing}: is required"
+    if error.validator == "type":
+        wanted = " or ".join(rule) if isinstance(rule, list) else rule
+        reason = f"must be of type {wanted}"
+    elif error.validator == "enum":
+        reason = f"must be one of {', '.join(json.dumps(item, default=str) for item in rule)}"
+    else:
+        reason = f"breaks the schema rule '{error.validator}'"
+    return f"{path or 'arguments'}: {reason}"
 
 
 def default_mcp_input_schema() -> dict[str, Any]:

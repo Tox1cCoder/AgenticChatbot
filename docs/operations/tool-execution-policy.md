@@ -84,6 +84,21 @@ Interactive turns and approvals do not depend on it.
 Legacy top-level `execution_timeout_seconds` metadata is ignored for every
 origin.
 
+## Arguments an MCP tool refuses
+
+The arguments of an MCP or device tool are checked against its own JSON Schema before the
+call. A call that does not fit never reaches the tool, asks nobody for approval and leaves no
+receipt. The model reads which field broke which rule, never the value. The device checks
+again against the schema it has now, and answers `INVALID_ARGUMENTS`.
+
+- References resolve only inside the schema. Nothing is fetched.
+- A tool whose schema is invalid, or refers to something outside itself, is left out of the
+  catalog. The log names it: `MCP tool '<server>::<tool>' is not offered`.
+- An object or array sent as its JSON text is read. Other conversions a server may do itself,
+  such as `"5"` for a number, are refused.
+- `widget_create` and `widget_update` are checked by the widget server, which repairs some
+  malformed states.
+
 ## Deadline ordering and cancellation
 
 For client-runtime tools, deadlines always satisfy:
@@ -357,6 +372,7 @@ Sidecar error codes say whether the tool could have run:
 | Code | Ran? |
 |---|---|
 | `SESSION_REQUEST_REJECTED` | No: the request no longer matched the session catalog. |
+| `INVALID_ARGUMENTS` | No: the tool's current schema refuses the arguments. |
 | `TIMEOUT_NOT_STARTED` | No: the deadline passed while waiting for a slot. |
 | `TIMEOUT_CLIENT_EXECUTION` | Maybe: the device stopped waiting mid-call. |
 | `TOOL_CONNECTION_LOST` | Maybe: the MCP server exited mid-call. |

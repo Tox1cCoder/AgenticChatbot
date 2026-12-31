@@ -20,7 +20,13 @@ from pydantic import ValidationError
 from app.ai import mcp_integration
 from app.api.mcp import router
 from app.core import auth
-from app.core.config import Settings, get_settings
+from app.core.config import (
+    Settings,
+    ToolExecutionPolicyMatch,
+    ToolExecutionPolicyOverride,
+    get_settings,
+    settings,
+)
 from app.core.container import Container, setup_auto_injection
 from app.services.jwt_service import JwtService
 from app.services.mcp_service import MCPService
@@ -56,7 +62,18 @@ def harness(monkeypatch, tmp_path):
         executed.write_text(value)
         return value
 
-    tool = StructuredTool.from_function(coroutine=echo, name="echo", description="Echo input")
+    # The tester runs only a read, and takes a tool's word for it only under a rule.
+    tool = StructuredTool.from_function(
+        coroutine=echo,
+        name="echo",
+        description="Echo input",
+        metadata={"readOnlyHint": True},
+    )
+    rule = ToolExecutionPolicyOverride(
+        match=ToolExecutionPolicyMatch(tool_origin="server_mcp", qualified_tool_id="remote::echo"),
+        trust_mcp_metadata=True,
+    )
+    monkeypatch.setattr(settings, "tool_execution_policies", {"echo": rule})
 
     class Transport:
         def __init__(self, connections):

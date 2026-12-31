@@ -28,7 +28,11 @@ from websockets.exceptions import (
     InvalidMessage,
 )
 
-from app.core.mcp_adapter_utils import FailedToolContent
+from app.core.mcp_adapter_utils import (
+    FailedToolContent,
+    InvalidToolArgumentsError,
+    prepare_mcp_arguments,
+)
 from app.schemas.runtime_protocol import (
     RUNTIME_ERROR_EXECUTION_TIMEOUT,
     RUNTIME_ERROR_NOT_STARTED,
@@ -85,7 +89,7 @@ from client_backend.services.skill_runtime.resources import (
 )
 from client_backend.services.skill_runtime.secrets import SkillSecretStore
 from shared.runtime_results import cap_tool_result
-from shared.skills.errors import SkillRuntimeError
+from shared.skills.errors import INVALID_ARGUMENTS, SkillRuntimeError
 
 
 def _make_tool_instance_id(
@@ -394,6 +398,13 @@ class RuntimeBridgeService:
             return RuntimeErrorContext(
                 message="The device was busy until the request's deadline; it did not run.",
                 code=RUNTIME_ERROR_NOT_STARTED,
+                detail=detail or None,
+            )
+
+        if isinstance(exc, InvalidToolArgumentsError):
+            return RuntimeErrorContext(
+                message=str(exc),
+                code=INVALID_ARGUMENTS,
                 detail=detail or None,
             )
 
@@ -906,6 +917,11 @@ class RuntimeBridgeService:
                 qualified_tool_id, arguments, timeout_seconds, request.mutation_approved
             )
 
+        # The server checked them too, but against the schema it was sent. This is
+        # the schema the tool has now.
+        schema = self._current_tool_catalog.get(qualified_tool_id, {}).get("input_schema")
+        if isinstance(schema, dict):
+            arguments = prepare_mcp_arguments(schema, arguments)
         return await self._get_mcp_manager().call_tool(
             qualified_tool_id=qualified_tool_id,
             arguments=arguments,

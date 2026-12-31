@@ -51,7 +51,7 @@ class _MarkerAnsweringModel(ScriptedChatModel):
 
     def _next_for(self, messages) -> AIMessage:
         if self.call_count < len(self.responses):
-            return self._next()
+            return self._next(messages)
         self.call_count += 1
         markers = [
             match

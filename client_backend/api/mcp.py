@@ -11,12 +11,27 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from mcp.shared.exceptions import McpError
+from mcp.types import CONNECTION_CLOSED
 from pydantic import ValidationError
 
+from app.core.mcp_adapter_utils import (
+    FailedToolContent,
+    InvalidToolArgumentsError,
+    prepare_mcp_arguments,
+)
+from app.schemas.runtime_protocol import (
+    DEFAULT_MAX_RESULT_MEDIA_BYTES,
+    DEFAULT_MAX_RESULT_TEXT_BYTES,
+    RUNTIME_ERROR_SENSITIVE_PATH,
+    RUNTIME_ERROR_TOOL_CONNECTION_LOST,
+)
 from client_backend.api.common import make_api_response
 from client_backend.core.auth import require_local_session
+from client_backend.core.logging import get_logger
 from client_backend.core.security import LocalSessionPayload
-from client_backend.schemas.mcp_config import MCPProfileScope
+from client_backend.schemas.mcp_config import MCPProfileScope, MCPToolExecuteRequest
+from client_backend.services.desktop_commander_policy import SensitivePathError
 from client_backend.services.local_mcp_manager import (
     LocalMCPManager,
     get_mcp_manager,
@@ -32,6 +47,9 @@ from client_backend.services.runtime_bridge import get_runtime_bridge
 from client_backend.services.sandbox import launch as sandbox_launch
 from client_backend.services.sandbox.mode import read_sandbox_mode, write_sandbox_mode
 from client_backend.services.server_api import AuthenticationError
+from shared.runtime_results import cap_tool_result
+
+logger = get_logger(__name__)
 
 
 def _catalog_version(tools: list[dict[str, Any]]) -> str:
@@ -125,6 +143,7 @@ def _tool_payload(tool: Any) -> dict[str, Any]:
         "argsSchema": tool.input_schema,
         "serverName": tool.server_name,
         "qualifiedId": tool.qualified_id,
+        "readOnly": tool.read_only,
     }
 
 
@@ -573,57 +592,83 @@ async def get_mcp_tool(
 @router.post("/tools/{tool_name}/execute")
 async def execute_mcp_tool(
     tool_name: str,
-    payload: dict[str, Any],
+    payload: MCPToolExecuteRequest,
     session: LocalSessionPayload = Depends(require_local_session),
 ):
+    """Run one read of this device's own servers, for the settings tester.
+
+    A tool that may change something is refused: only a chat can have it approved.
+    """
     manager = get_mcp_manager(_scope(session))
     await manager.initialize()
     tool = _resolve_manager_tool(
         manager,
         tool_name,
-        server_name=payload.get("serverName") or payload.get("server_name"),
-        qualified_tool_id=(payload.get("qualifiedToolId") or payload.get("qualified_tool_id")),
+        server_name=payload.server_name,
+        qualified_tool_id=payload.qualified_tool_id,
     )
     if tool is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="MCP tool not found",
         )
-    started_at = time.perf_counter()
+    if not tool["readOnly"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Tool '{tool_name}' does not say that it only reads, so it can only run "
+                "in a chat, where it can be approved"
+            ),
+        )
     try:
-        result = await manager.call_tool(
-            qualified_tool_id=tool["qualifiedId"],
-            arguments=payload.get("arguments") or {},
-        )
-        execution_time = time.perf_counter() - started_at
-        return make_api_response(
-            success=True,
-            message=f"Tool '{tool_name}' executed successfully",
-            data={
-                "success": True,
-                "result": result,
-                "error": None,
-                "executionTime": execution_time,
-                "toolName": tool_name,
-                "serverName": tool["serverName"],
-                "qualifiedId": tool["qualifiedId"],
-            },
-        )
+        arguments = prepare_mcp_arguments(tool["argsSchema"], payload.arguments)
+    except InvalidToolArgumentsError as exc:
+        raise HTTPException(
+            status_code=422, detail=str(exc)
+        ) from exc
+
+    started_at = time.perf_counter()
+    result = category = error = None
+    try:
+        result = await manager.call_tool(qualified_tool_id=tool["qualifiedId"], arguments=arguments)
     except Exception as exc:
-        execution_time = time.perf_counter() - started_at
-        return make_api_response(
-            success=False,
-            message=f"Tool '{tool_name}' execution failed: {exc}",
-            data={
-                "success": False,
-                "result": None,
-                "error": str(exc),
-                "executionTime": execution_time,
-                "toolName": tool_name,
-                "serverName": tool["serverName"],
-                "qualifiedId": tool["qualifiedId"],
-            },
-        )
+        logger.warning("Tester call of %s failed", tool["qualifiedId"], exc_info=True)
+        category = _failure_category(exc)
+        error = f"The tool did not answer ({category}). The sidecar log has the details."
+    if isinstance(result, FailedToolContent):
+        category, error = "tool_failure", "The tool reported a failure."
+    result, _ = cap_tool_result(
+        result,
+        max_text_bytes=DEFAULT_MAX_RESULT_TEXT_BYTES,
+        max_media_bytes=DEFAULT_MAX_RESULT_MEDIA_BYTES,
+    )
+    return make_api_response(
+        success=error is None,
+        message=(
+            f"Tool '{tool_name}' executed successfully"
+            if error is None
+            else f"Tool '{tool_name}' execution failed: {error}"
+        ),
+        data={
+            "success": error is None,
+            "result": result,
+            "error": error,
+            "errorCategory": category,
+            "executionTime": time.perf_counter() - started_at,
+            "toolName": tool_name,
+            "serverName": tool["serverName"],
+            "qualifiedId": tool["qualifiedId"],
+        },
+    )
+
+
+def _failure_category(exc: Exception) -> str:
+    """How a call broke, never with what text: that can hold a credential."""
+    if isinstance(exc, McpError) and exc.error.code == CONNECTION_CLOSED:
+        return RUNTIME_ERROR_TOOL_CONNECTION_LOST
+    if isinstance(exc, SensitivePathError):
+        return RUNTIME_ERROR_SENSITIVE_PATH
+    return type(exc).__name__
 
 
 @router.post("/reload", include_in_schema=False)

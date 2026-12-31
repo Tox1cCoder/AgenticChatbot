@@ -151,6 +151,11 @@ Routes (both): `GET /servers`, `GET /servers/{name}`, `POST /servers`,
 `GET /tools/{toolName}`, `POST /tools/{toolName}/execute`. The sidecar
 inventory also has `GET /sandbox` and `PUT /sandbox` (Sandbox mode, below).
 
+`POST /tools/{toolName}/execute` runs only a tool known to read, else `403`. Sidecar tools
+carry `readOnly`, so a client can leave the form out. Arguments the tool's schema refuses are
+`422`. A failed call is `success: false` with `errorCategory`: `tool_failure` when the tool
+itself reported it (its answer is in `result`), otherwise how the call broke.
+
 `GET /mcp/servers` → `data`:
 
 ```json
