@@ -345,6 +345,11 @@ class BraveImageSearchProvider:
             raise ProviderFailure("timeout", provider=self.name, retryable=True) from exc
         except httpx.TransportError as exc:
             raise ProviderFailure("transport", provider=self.name, retryable=True) from exc
+        except httpx.RequestError as exc:
+            # It answered, with something that cannot be read or followed.
+            raise ProviderFailure(
+                "invalid_response", provider=self.name, retryable=False
+            ) from exc
         if not response.is_success:
             raise _brave_refusal(response)
         try:
@@ -362,45 +367,55 @@ class BraveImageSearchProvider:
     ) -> list[ProviderImageCandidate]:
         records: list[ProviderImageCandidate] = []
         for rank, raw in enumerate(map(_object, results), start=1):
-            image, thumbnail = _object(raw.get("properties")), _object(raw.get("thumbnail"))
-            image_edge = _longest_edge(image.get("width"), image.get("height"))
-            thumbnail_edge = _longest_edge(thumbnail.get("width"), thumbnail.get("height"))
-            image_url, preview_url = _brave_renditions(
-                _text(image.get("url")),
-                _text(thumbnail.get("src")),
-                # Unknown dimensions are no reason to leave the proxy.
-                original_is_larger=image_edge is not None and image_edge > (thumbnail_edge or 0),
-            )
-            source_url = _text(raw.get("url"))
-            if not image_url or not source_url:
+            try:
+                record = self._candidate(rank, raw, allowed=allowed)
+            except ValueError:
+                # An address or a field outside every limit costs this result only.
+                logger.info("%s returned an image result that cannot be used", self.name)
                 continue
-            host = (
-                _text(_object(raw.get("meta_url")).get("hostname"))
-                or _text(raw.get("source"))
-                or urlsplit(source_url).hostname
-                or ""
-            )
-            if allowed and not any(host_matches(host, entry) for entry in allowed):
-                # include_domains is a restriction, not a preference: a
-                # disallowed result is dropped, never returned as a fallback.
-                continue
-            title = _text(raw.get("title"))
-            records.append(
-                ProviderImageCandidate(
-                    provider=self.name,
-                    image_url=image_url,
-                    preview_url=preview_url,
-                    source_url=source_url,
-                    title=title,
-                    description=(title or host)[:1000] or None,
-                    width=_pixels(image.get("width")),
-                    height=_pixels(image.get("height")),
-                    rank=rank,
-                    confidence=(_text(raw.get("confidence")) or "").lower() or None,
-                    source_domain=host or None,
-                )
-            )
+            if record is not None:
+                records.append(record)
         return records
+
+    def _candidate(
+        self, rank: int, raw: dict[str, Any], *, allowed: tuple[str, ...]
+    ) -> ProviderImageCandidate | None:
+        image, thumbnail = _object(raw.get("properties")), _object(raw.get("thumbnail"))
+        image_edge = _longest_edge(image.get("width"), image.get("height"))
+        thumbnail_edge = _longest_edge(thumbnail.get("width"), thumbnail.get("height"))
+        image_url, preview_url = _brave_renditions(
+            _text(image.get("url")),
+            _text(thumbnail.get("src")),
+            # Unknown dimensions are no reason to leave the proxy.
+            original_is_larger=image_edge is not None and image_edge > (thumbnail_edge or 0),
+        )
+        source_url = _text(raw.get("url"))
+        if not image_url or not source_url:
+            return None
+        host = (
+            _text(_object(raw.get("meta_url")).get("hostname"))
+            or _text(raw.get("source"))
+            or urlsplit(source_url).hostname
+            or ""
+        )
+        if allowed and not any(host_matches(host, entry) for entry in allowed):
+            # include_domains is a restriction, not a preference: a
+            # disallowed result is dropped, never returned as a fallback.
+            return None
+        title = _text(raw.get("title"))
+        return ProviderImageCandidate(
+            provider=self.name,
+            image_url=image_url,
+            preview_url=preview_url,
+            source_url=source_url,
+            title=title[:500] if title else None,
+            description=(title or host)[:1000] or None,
+            width=_pixels(image.get("width")),
+            height=_pixels(image.get("height")),
+            rank=rank,
+            confidence=(_text(raw.get("confidence")) or "").lower() or None,
+            source_domain=host or None,
+        )
 
 
 def _deduplicate_candidates(

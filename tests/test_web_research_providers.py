@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
+import logging
 from types import SimpleNamespace
 
 import httpx
@@ -386,3 +388,41 @@ async def test_a_batched_target_request_skips_the_supplemental_domain_probe() ->
     assert brave.calls[0]["country"] == "VN"
     assert images, "strict domain filtering still keeps the allowed results"
     assert all(image.source_domain in {"t1.gg", "www.t1.gg"} for image in images)
+
+
+@pytest.mark.asyncio
+async def test_an_answer_that_cannot_be_decoded_is_a_provider_failure() -> None:
+    broken = httpx.Response(
+        200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(b"not gzip")
+    )
+
+    with pytest.raises(ProviderFailure) as failure:
+        await Brave(broken).provider().search(_t1_request())
+
+    assert failure.value.code == "invalid_response"
+
+
+@pytest.mark.asyncio
+async def test_one_odd_result_does_not_cost_the_others() -> None:
+    long_title = result(title="x" * 501, url="https://t1.gg/long")
+    unusable = result(url="https://t1.gg/" + "x" * 5000)
+
+    brave = Brave(answer(unusable, long_title, result()))
+    found = await brave.provider().search(_t1_request())
+
+    assert [candidate.source_url for candidate in found] == [
+        "https://t1.gg/long",
+        "https://t1.gg/en/news/one",
+    ]
+    assert found[0].title == "x" * 500
+
+
+@pytest.mark.asyncio
+async def test_a_worker_does_not_log_what_was_searched_for(caplog) -> None:
+    """A worker logs at INFO, where httpx writes every address, query included."""
+    importlib.import_module("app.workers.celery_app")
+    caplog.set_level(logging.INFO)
+
+    await Brave().provider().search(_t1_request())
+
+    assert "q=" not in caplog.text

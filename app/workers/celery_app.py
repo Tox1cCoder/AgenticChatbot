@@ -1,3 +1,5 @@
+import logging
+
 from celery import Celery, signals
 from celery.schedules import crontab
 
@@ -6,6 +8,9 @@ from app.core.server_secrets import resolve_server_secrets
 
 settings = get_settings()
 
+# A worker logs at INFO, where httpx writes the address of every request. An image
+# search has the user's words in its address.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 celery_app = Celery("chatbot_tasks")
 

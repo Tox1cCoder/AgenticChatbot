@@ -731,6 +731,7 @@ class WebResearchSession:
             outcomes.update(read)
 
         pages = tuple(outcome for outcome in outcomes.values() if outcome is not None)
+        self._note_requested_page(pages)
         unread = [page for page in pages if page.status == "failed"]
         return self._bundle(
             operation_index,
@@ -754,6 +755,15 @@ class WebResearchSession:
             found=len(unread) < len(pages),
         )
 
+    def _note_requested_page(self, pages: Sequence[PageOutcome]) -> None:
+        """The user's own page counts as read as soon as any open has read it."""
+        requested = self.requested_page
+        if requested is None or requested.status != "failed":
+            return
+        for page in pages:
+            if page.status != "failed" and page.requested_url == requested.requested_url:
+                self.requested_page = page
+
     def _known_outcome(self, url: str, reads: PageReads) -> PageOutcome:
         if reads.failure is not None:
             return reads.failure.model_copy(update={"retryable": False})
@@ -768,11 +778,22 @@ class WebResearchSession:
         """Ask the providers for ``urls``, and account for every one of them."""
         for url in urls:
             self._pages.setdefault(url, PageReads()).attempts += 1
-        result, failures, providers = await self._call_chain(
-            self.resolver.openers,
-            operation="open",
-            invoke=lambda provider: provider.open(urls, question, query_index=operation_index),
-        )
+        try:
+            result, failures, providers = await self._call_chain(
+                self.resolver.openers,
+                operation="open",
+                invoke=lambda provider: provider.open(urls, question, query_index=operation_index),
+                retry_timeouts=False,
+            )
+        except asyncio.CancelledError:
+            # Nobody is told by this call, so the next one has to know that it was made.
+            for url in urls:
+                reads = self._pages[url]
+                if not reads.questions:
+                    reads.failure = _unread(
+                        url, "timeout", retryable=reads.attempts < _MAX_PAGE_ATTEMPTS
+                    )
+            raise
         if not isinstance(result, PageOpenResult):
             reason = failures[-1]
             result = PageOpenResult(
@@ -1743,6 +1764,7 @@ class WebResearchSession:
         operation: str,
         invoke: Callable[[Any], Awaitable[T]],
         attempts: int = 2,
+        retry_timeouts: bool = True,
     ) -> tuple[T | tuple[Any, ...], tuple[ResearchFailure, ...], tuple[str, ...]]:
         failures: list[ResearchFailure] = []
         used: list[str] = []
@@ -1780,6 +1802,9 @@ class WebResearchSession:
                     if exc.retryable:
                         self.service.health.record_failure(health_key)
                     if not exc.retryable or attempt == attempts - 1:
+                        break
+                    if exc.code == "timeout" and not retry_timeouts:
+                        # A second wait would outlast the time the tool call is given.
                         break
                     delayed = self.service.retry_backoff(attempt)
                     if inspect.isawaitable(delayed):

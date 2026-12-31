@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
+from langchain_core.messages import HumanMessage
 from pydantic import ValidationError
 
 from app.ai.research_budget import ResearchBudget
@@ -18,6 +20,7 @@ from app.ai.web_research.contracts import (
     ResearchRequest,
     ResearchScope,
 )
+from app.ai.web_research.model_context import inject_latest_web_evidence
 from app.ai.web_research.providers import (
     ProviderFailure,
     ProviderResolver,
@@ -389,3 +392,77 @@ async def test_a_search_needs_only_what_it_searches_for(asked):
 def test_a_search_with_no_subject_or_two_is_refused(asked):
     with pytest.raises(ValidationError):
         ProductWebSearchInput(objective="find it", **asked)
+
+
+# --- the page a message consists of, and pages that do not answer --------------------------
+
+
+class Hangs(Opener):
+    """Answers nothing until ``answers`` is set."""
+
+    answers = False
+
+    async def open(self, urls, question, *, query_index):
+        result = await super().open(urls, question, query_index=query_index)
+        if not self.answers:
+            await asyncio.sleep(60)
+        return result
+
+
+async def test_a_requested_page_read_at_the_second_try_is_no_longer_unread():
+    page = "https://docs.test/slow"
+    opener = Opener(slow=("timeout", True))
+    session = _session(opener)
+    await session.open_requested_page(page, timeout=5)
+    assert session.requested_page.status == "failed"
+
+    opener.failing.clear()
+    await session.open([page], QUESTION)
+
+    assert (session.requested_page.status, session.requested_page.source_id) == ("opened", "S1")
+    shown = inject_latest_web_evidence([HumanMessage(content=page)], session)[-1].content
+    assert "Answer to" in str(shown)
+    assert "could not open" not in str(shown)
+
+
+async def test_a_requested_page_stays_read_when_a_later_question_fails():
+    page = "https://docs.test/slow"
+    opener = Opener()
+    session = _session(opener)
+    await session.open_requested_page(page, timeout=5)
+
+    opener.failing[page] = ("timeout", True)
+    await session.open([page], QUESTION)
+
+    assert session.requested_page.status == "opened"
+
+
+async def test_a_page_that_hangs_is_asked_for_twice_and_then_reported():
+    page = "https://docs.test/hangs"
+    opener = Hangs()
+    session = _session(opener)
+    for _ in range(2):
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await session.open([page], QUESTION)
+
+    bundle = await session.open([page], QUESTION)
+
+    assert _told(bundle) == [(page, "failed", "timeout")]
+    assert len(opener.calls) == 2
+
+
+async def test_a_timeout_is_reported_before_it_is_tried_again():
+    """A second wait inside one call would outlast the time a tool call is given."""
+
+    class TimesOut(Opener):
+        async def open(self, urls, question, *, query_index):
+            await super().open(urls, question, query_index=query_index)
+            raise ProviderFailure("timeout", provider="tavily", retryable=True)
+
+    opener = TimesOut()
+    bundle = await _session(opener).open(["https://docs.test/a"], QUESTION)
+
+    assert len(opener.calls) == 1
+    assert _told(bundle) == [("https://docs.test/a", "failed", "timeout")]
+    assert bundle.pages[0].retryable is True
