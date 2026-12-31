@@ -23,7 +23,7 @@ from mcp.types import (
 from app.ai import client_runtime_tools
 from app.ai.client_runtime_tools import ClientRuntimeToolSpec, _build_tool
 from app.ai.tool_context import tool_execution_context
-from app.core.mcp_adapter_utils import clone_mcp_tool
+from app.core.mcp_adapter_utils import clone_mcp_tool, preserve_mcp_error_details
 from app.schemas.runtime_protocol import ToolDispatchRequest
 from client_backend.services.local_mcp_manager import LocalMCPManager
 from client_backend.services.runtime_bridge import RuntimeBridgeService
@@ -61,7 +61,7 @@ async def _office(answer: CallToolResult, *, output_schema=None):
     # Not ``@server.call_tool()``, which would check the answer before it is sent.
     server.request_handlers[CallToolRequest] = call
     async with create_connected_server_and_client_session(server) as session:
-        (loaded,) = await load_mcp_tools(session)
+        (loaded,) = await load_mcp_tools(session, tool_interceptors=[preserve_mcp_error_details])
         yield loaded, ran
 
 
@@ -136,7 +136,9 @@ async def test_a_typed_partial_result_is_partial_and_keeps_its_fields(through):
     async with _office(answer, output_schema=SCHEMA) as (loaded, _ran):
         text, artifact = await through(loaded)
 
-    assert text == TEXT[0].text
+    summary, typed_text = text.split("\n\n", 1)
+    assert summary == TEXT[0].text
+    assert json.loads(typed_text) == PARTIAL
     assert artifact["result_status"] == "partial"
     assert artifact["render"]["structured_content"] == PARTIAL
 
@@ -147,6 +149,18 @@ async def test_a_typed_result_without_text_is_what_the_model_reads(through):
 
     assert json.loads(text) == PARTIAL
     assert artifact["result_status"] == "partial"
+
+
+async def test_a_json_text_copy_is_not_sent_to_the_model_twice(through):
+    summary = json.dumps(PARTIAL, indent=2)
+    answer = CallToolResult(
+        content=[TextContent(type="text", text=summary)], structuredContent=PARTIAL
+    )
+    async with _office(answer) as (loaded, _ran):
+        text, artifact = await through(loaded)
+
+    assert text == summary
+    assert artifact["render"]["structured_content"] == PARTIAL
 
 
 async def test_a_result_that_breaks_its_own_schema_is_not_passed_on(through):
@@ -182,6 +196,18 @@ async def test_a_failure_the_server_flags_stays_one(through):
     assert artifact["reported_failure"] is True
 
 
+async def test_a_protocol_error_keeps_typed_details_even_without_text(through):
+    details = {"result_status": "partial", "reason": "mailbox_full"}
+    answer = CallToolResult(content=[], structuredContent=details, isError=True)
+    async with _office(answer, output_schema=SCHEMA) as (loaded, ran):
+        text, artifact = await through(loaded)
+
+    assert ran == [1]
+    assert "mailbox_full" in text
+    assert artifact["result_status"] == "error"
+    assert artifact["render"]["structured_content"] == details
+
+
 async def test_plain_text_wrapped_by_its_server_is_not_shown_twice(through):
     """FastMCP sends a tool's plain text once more as ``{"result": text}``."""
     wrapped = CallToolResult(content=TEXT, structuredContent={"result": TEXT[0].text})
@@ -205,12 +231,13 @@ async def test_a_picture_crosses_the_bridge_whole_beside_typed_data(monkeypatch)
     assert artifact["render"]["structured_content"] == PARTIAL
 
 
-async def test_typed_data_over_the_budget_is_dropped_but_not_its_status(monkeypatch):
-    big = {**PARTIAL, "rows": ["x" * 50] * 100}
+async def test_typed_data_over_the_budget_has_a_preview_and_its_status(monkeypatch):
+    big = {**PARTIAL, "rows": ["first-row", "x" * 5000, "last-row"]}
     answer = CallToolResult(content=TEXT, structuredContent=big)
     async with _office(answer) as (loaded, _ran):
         text, artifact = await _through_a_device(loaded, monkeypatch, max_result_text_bytes=1000)
 
-    assert text == TEXT[0].text
+    assert TEXT[0].text in text
+    assert "first-row" in text and "last-row" in text
     assert artifact["result_status"] == "partial"
-    assert "rows" not in artifact["render"]["structured_content"]
+    assert artifact["render"]["structured_content"]["_truncated"] is True

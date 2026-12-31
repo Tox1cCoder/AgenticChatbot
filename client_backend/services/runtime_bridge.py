@@ -29,8 +29,8 @@ from websockets.exceptions import (
 )
 
 from app.core.mcp_adapter_utils import (
-    FailedToolContent,
     InvalidToolArgumentsError,
+    mcp_result_failed,
     prepare_mcp_arguments,
 )
 from app.schemas.runtime_protocol import (
@@ -830,7 +830,7 @@ class RuntimeBridgeService:
 
         try:
             result = await self._run_before_deadline(request, deadline)
-            tool_failed = isinstance(result, FailedToolContent)
+            tool_failed = mcp_result_failed(result)
             result, truncated = cap_tool_result(
                 result,
                 max_text_bytes=request.max_result_text_bytes,

@@ -83,7 +83,7 @@ def harness(monkeypatch, tmp_path):
         async def session(self, server_name):
             yield object()
 
-    async def load_tools(session):
+    async def load_tools(session, **_kwargs):
         return [tool]
 
     monkeypatch.setattr(mcp_integration, "MultiServerMCPClient", Transport)

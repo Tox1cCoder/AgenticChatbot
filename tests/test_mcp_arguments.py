@@ -193,7 +193,7 @@ async def test_a_server_tool_with_an_unusable_schema_is_not_offered(monkeypatch,
     server = {"transport": "http", "url": "https://mcp.example.invalid/mcp", "enabled": True}
     config.write_text(json.dumps({"servers": {"remote": server}}))
 
-    async def load(_session):
+    async def load(_session, **_kwargs):
         return list(_LOADED)
 
     monkeypatch.setattr(mcp_integration, "MultiServerMCPClient", _Transport)
@@ -320,7 +320,7 @@ async def test_only_a_server_this_application_ships_vouches_for_its_reads(
     claimed.metadata = {"readOnlyHint": True, "application_bundled": True}
     changing = _loaded("set_clock", {"type": "object", "properties": {}})
 
-    async def load(_session):
+    async def load(_session, **_kwargs):
         return [claimed, changing]
 
     monkeypatch.setattr(mcp_integration, "MultiServerMCPClient", _Transport)

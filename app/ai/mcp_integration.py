@@ -23,6 +23,7 @@ from app.core.mcp_adapter_utils import (
     clone_mcp_tool,
     has_usable_schema,
     normalize_mcp_transport,
+    preserve_mcp_error_details,
     sanitize_mcp_schema,
 )
 from app.utils.cancellation import keep_until_done
@@ -342,7 +343,9 @@ class MCPManager:
                 "session": session,
             }
 
-            loaded_tools = list(await load_mcp_tools(session))
+            loaded_tools = list(
+                await load_mcp_tools(session, tool_interceptors=[preserve_mcp_error_details])
+            )
             bundled = self._is_bundled(server_name)
             cleaned_tools = [
                 tool

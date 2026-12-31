@@ -54,7 +54,7 @@ dependencies = [
     "langsmith>=0.16.4,<1.0.0",
     "langchain-google-genai>=4.3.1,<5.0.0",
     "langchain-openai>=1.2.2,<2.0.0",
-    "langchain-mcp-adapters>=0.2.2,<1.0.0",
+    "langchain-mcp-adapters>=0.3.0,<1.0.0",
     # Imported directly by app/ai/mcp_servers/*, not only through the adapters.
     "mcp>=1.28.1,<2.0.0",
     # `from google.genai import types, errors` in the agent layer.

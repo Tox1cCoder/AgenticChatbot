@@ -119,8 +119,7 @@ def test_an_answer_with_typed_data_within_budget_is_returned_unchanged():
     assert _cap(result) == (result, False)
 
 
-def test_typed_data_that_does_not_fit_gives_way_to_the_text():
-    """Half of it would not be JSON. Only the status stays, so that partial is not success."""
+def test_large_text_and_typed_data_share_the_budget():
     typed = {"result_status": "partial", "rows": ["x" * 50] * 100}
 
     capped, truncated = _cap(_typed("BEGIN " + "y" * 5_000 + " END", typed, _image(1_000)))
@@ -129,21 +128,34 @@ def test_typed_data_that_does_not_fit_gives_way_to_the_text():
     assert truncated is True
     assert (text["text"][:6], text["text"][-4:]) == ("BEGIN ", " END")
     assert picture == _image(1_000)
-    assert capped["structuredContent"] == {"result_status": "partial"}
+    details = capped["structuredContent"]
+    assert details["result_status"] == "partial"
+    assert details["_truncated"] is True
+    assert details["_preview"].startswith('{"result_status": "partial", "rows":')
     assert _wire_size({**capped, "content": [text]}) <= TEXT_BUDGET
     assert _cap(capped) == (capped, False)
 
 
-def test_typed_data_that_does_not_fit_is_read_as_text_when_there_is_no_other():
+def test_typed_data_uses_the_available_budget_when_there_is_no_text():
     capped, truncated = _cap(_typed("", {"rows": ["x" * 50] * 100, "total": 100}))
 
     assert truncated is True
-    assert capped[0]["text"].startswith('{"rows"')
-    assert capped[0]["text"].endswith('"total": 100}')
+    assert capped["content"] == []
+    assert capped["structuredContent"]["_preview"].startswith('{"rows"')
+    assert capped["structuredContent"]["_preview"].endswith('"total": 100}')
     assert _wire_size(capped) <= TEXT_BUDGET
 
 
 def test_a_status_as_long_as_a_text_is_no_status():
     capped, _ = _cap(_typed("ok", {"result_status": "x" * 50_000}))
 
-    assert capped == [{"type": "text", "text": "ok"}]
+    assert capped["content"] == [{"type": "text", "text": "ok"}]
+    assert "result_status" not in capped["structuredContent"]
+
+
+def test_small_typed_payload_survives_large_text():
+    details = {"result_status": "partial", "rows": [1]}
+    capped, truncated = _cap(_typed("BEGIN " + "y" * 5_000 + " END", details))
+    assert truncated is True
+    assert capped["structuredContent"] == details
+    assert _wire_size(capped) <= TEXT_BUDGET

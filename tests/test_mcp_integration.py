@@ -312,7 +312,7 @@ async def test_a_cancelled_tool_load_closes_the_session_it_opened(tmp_path, monk
         async def __aexit__(self, *exc_info):
             closed.append("slow")
 
-    async def load_tools_slowly(_session):
+    async def load_tools_slowly(_session, **_kwargs):
         loading.set()
         await asyncio.Event().wait()
 

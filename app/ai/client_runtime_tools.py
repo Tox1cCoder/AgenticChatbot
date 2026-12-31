@@ -10,7 +10,7 @@ from cachetools import TTLCache
 from langchain_core.tools import BaseTool, StructuredTool
 
 from app.core.config import settings
-from app.core.mcp_adapter_utils import FailedToolContent
+from app.core.mcp_adapter_utils import FailedToolContent, failed_text
 from app.services.client_device_service import ClientDeviceService
 from shared.runtime_results import cap_tool_result
 
@@ -325,8 +325,11 @@ def _build_tool(
             max_media_bytes=settings.client_runtime_max_tool_result_media_bytes,
         )
         if response.get("tool_failed"):
-            blocks = result if isinstance(result, list) else [{"type": "text", "text": str(result)}]
-            return FailedToolContent(blocks)
+            if isinstance(result, dict):
+                return {**result, "isError": True}
+            if isinstance(result, list):
+                return FailedToolContent(result)
+            return failed_text(str(result))
         return result
 
     description = (

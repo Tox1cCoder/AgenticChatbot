@@ -23,7 +23,9 @@ def test_normalizes_apps_sdk_template_result():
         tool_name="canva_create_presentation",
     )
 
-    assert normalized.model_content == "Created presentation: Quarterly Roadmap"
+    prose, typed_text = normalized.model_content.split("\n\n", 1)
+    assert prose == "Created presentation: Quarterly Roadmap"
+    assert json.loads(typed_text) == raw_result["structuredContent"]
     assert normalized.output_preview == "Created presentation: Quarterly Roadmap"
     assert normalized.render["version"] == 1
     assert normalized.render["type"] == "mcp_app"
@@ -43,6 +45,9 @@ def test_normalizes_snake_case_structured_content_and_resource_uri():
 
     normalized = normalize_tool_result_for_rendering(raw_result, tool_name="chart_tool")
 
+    prose, typed_text = normalized.model_content.split("\n\n", 1)
+    assert prose == "Dashboard ready"
+    assert json.loads(typed_text) == raw_result["structured_content"]
     assert normalized.render["type"] == "mcp_app"
     assert normalized.render["template_uri"] == "ui://charts/dashboard.html"
     assert normalized.render["structured_content"]["chart_type"] == "bar"

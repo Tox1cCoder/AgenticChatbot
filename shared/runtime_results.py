@@ -35,7 +35,12 @@ def cap_tool_result(
 
     if isinstance(result, list) and result and all(_is_block(item) for item in result):
         return _cap_blocks(result, max_text_bytes, max_media_bytes)
-    if isinstance(result, dict) and set(result) == {"content", "structuredContent"}:
+    if (
+        isinstance(result, dict)
+        and isinstance(result.get("content"), list)
+        and "structuredContent" in result
+        and result.keys() <= {"content", "structuredContent", "isError"}
+    ):
         return _cap_typed(result, max_text_bytes, max_media_bytes)
     if _wire_size(result) <= max_text_bytes:
         return result, False
@@ -50,27 +55,32 @@ def _cap_typed(
     max_text_bytes: int,
     max_media_bytes: int,
 ) -> tuple[Any, bool]:
-    """Cap an MCP answer with typed data, which is whole or absent: cut, it is not JSON.
-
-    The status in it stays, since a partial result must not read as a complete one.
-    """
+    """Keep the MCP envelope and share the text budget with the typed payload."""
     blocks, truncated = _cap_blocks(result["content"], max_text_bytes, max_media_bytes)
-    typed = result["structuredContent"]
-    if _typed_size(blocks, typed) <= max_text_bytes:
-        return {"content": blocks, "structuredContent": typed}, truncated
-
-    status = typed.get("result_status") if isinstance(typed, dict) else None
-    keeps_status = isinstance(status, str) and len(status) <= _MAX_STATUS_CHARS
-    kept = {"result_status": status} if keeps_status else {}
-    if not any(_block_text(block).strip() for block in blocks if not _is_media(block)):
-        blocks = [{"type": "text", "text": json.dumps(typed, ensure_ascii=False)}, *blocks]
-    blocks, _ = _cap_blocks(blocks, max_text_bytes - _typed_size([], kept), max_media_bytes)
-    return ({"content": blocks, "structuredContent": kept} if kept else blocks), True
-
-
-def _typed_size(blocks: list[dict[str, Any]], typed: Any) -> int:
     others = [block for block in blocks if not _is_media(block)]
-    return _wire_size({"content": others, "structuredContent": typed})
+    if _wire_size({**result, "content": others}) <= max_text_bytes:
+        return {**result, "content": blocks}, truncated
+
+    typed_budget = max(max_text_bytes // 2, max_text_bytes - _wire_size(others))
+    envelope = {**result, "content": []}
+    empty_content_size = _wire_size([])
+    if _wire_size(envelope) - empty_content_size > typed_budget:
+        typed = result["structuredContent"]
+        preview = {"_truncated": True, "_preview": ""}
+        status = typed.get("result_status") if isinstance(typed, dict) else None
+        if isinstance(status, str) and len(status) <= _MAX_STATUS_CHARS:
+            preview["result_status"] = status
+        envelope["structuredContent"] = preview
+        if _wire_size(envelope) > max_text_bytes:
+            return blocks, True
+        overhead = _wire_size(envelope) - empty_content_size - _wire_size("")
+        preview["_preview"] = _fit_text(
+            json.dumps(typed, ensure_ascii=False), typed_budget - overhead
+        )
+
+    remaining = max_text_bytes - _wire_size(envelope) + empty_content_size
+    blocks, _ = _cap_blocks(blocks, remaining, max_media_bytes)
+    return {**envelope, "content": blocks}, True
 
 
 def _cap_blocks(
@@ -97,9 +107,12 @@ def _cap_blocks(
     if _wire_size(others) <= max_text_bytes:
         return placed, truncated
 
+    media = [block for block in placed if _is_media(block)]
+    if max_text_bytes < _TEXT_BLOCK_OVERHEAD + _wire_size(""):
+        return media, True
     joined = "\n".join(_block_text(block) for block in others)
     fitted = {"type": "text", "text": _fit_text(joined, max_text_bytes - _TEXT_BLOCK_OVERHEAD)}
-    return [fitted, *(block for block in placed if _is_media(block))], True
+    return [fitted, *media], True
 
 
 def _fit_text(text: str, max_wire_bytes: int) -> str:

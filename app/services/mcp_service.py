@@ -9,6 +9,7 @@ from app.ai.hitl_config import resolve_call_identity
 from app.ai.mcp_integration import MCPManager, compute_catalog_version
 from app.ai.tool_effects import may_write
 from app.ai.tool_execution import invoke_tool_with_policy
+from app.ai.tool_result_rendering import read_tool_outcome
 from app.core.config import settings
 from app.core.exceptions import AuthorizationException
 from app.core.exceptions.mcp import (
@@ -18,7 +19,6 @@ from app.core.exceptions.mcp import (
     ToolNotFoundError,
 )
 from app.core.mcp_adapter_utils import (
-    FailedToolContent,
     InvalidToolArgumentsError,
     normalize_mcp_transport,
     prepare_mcp_arguments,
@@ -332,7 +332,7 @@ class MCPService:
                 failure["exception_type"],
                 failure["diagnostic"],
             )
-        elif isinstance(result, FailedToolContent):
+        elif read_tool_outcome(result).status == "error":
             category, error = "tool_failure", "The tool reported a failure."
         result, _ = cap_tool_result(
             result,

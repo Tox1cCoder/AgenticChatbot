@@ -6,6 +6,7 @@ from typing import Any, Literal, get_args
 
 from app.ai.utils import make_json_safe
 from app.core.mcp_adapter_utils import FailedToolContent
+from shared.runtime_results import cap_tool_result
 
 _WIDGET_TOOLS = {"widget_create", "widget_update"}
 _CONTENT_BLOCK_TYPES = {
@@ -128,7 +129,8 @@ def normalize_tool_result_for_rendering(
     ui_meta = _extract_ui_meta(safe_result)
     resources = _extract_resources(safe_result)
     template_uri = _extract_template_uri(ui_meta, resources)
-    text = _extract_text(content_blocks)
+    block_text = _extract_text(content_blocks)
+    text = block_text
 
     if _only_repeats(structured_content, text):
         structured_content = None
@@ -148,6 +150,18 @@ def normalize_tool_result_for_rendering(
             error=error,
         )
 
+    model_content = text
+    if (
+        structured_content is not None
+        and isinstance(safe_result, dict)
+        and "content" in safe_result
+        and ("structuredContent" in safe_result or "structured_content" in safe_result)
+        and (block_text or error)
+        and _json_object(block_text) != structured_content
+    ):
+        typed_text = json.dumps(structured_content, ensure_ascii=False)
+        model_content = f"{text}\n\n{typed_text}"
+
     render_type = _infer_render_type(
         tool_name=tool_name,
         error=error,
@@ -161,7 +175,7 @@ def normalize_tool_result_for_rendering(
     render: dict[str, Any] = {
         "version": 1,
         "type": render_type,
-        "model_content": text,
+        "model_content": model_content,
         "text": text,
     }
 
@@ -184,7 +198,7 @@ def normalize_tool_result_for_rendering(
         render["error"] = _clean_error_text(error)
 
     return NormalizedToolRender(
-        model_content=text,
+        model_content=model_content,
         output_preview=_preview_text(text),
         render=render,
     )
@@ -440,13 +454,12 @@ def _redact_large_inline_data(blocks: list[dict[str, Any]]) -> list[dict[str, An
 
 
 def _cap_structured_content(value: Any) -> Any:
-    try:
-        encoded = json.dumps(value, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
-        return value
-    if len(encoded) <= _MAX_STRUCTURED_CHARS:
-        return value
-    return {"_truncated": True, "_original_size": len(encoded)}
+    capped, _ = cap_tool_result(
+        {"content": [], "structuredContent": value},
+        max_text_bytes=_MAX_STRUCTURED_CHARS,
+        max_media_bytes=0,
+    )
+    return capped["structuredContent"]
 
 
 def _infer_render_type(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 from copy import copy
 from functools import lru_cache
 from itertools import islice
@@ -15,6 +15,8 @@ from uuid import uuid4
 from jsonschema import Draft4Validator, Draft7Validator, Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 from jsonschema.validators import validator_for
+from langchain_mcp_adapters.interceptors import MCPToolCallRequest, MCPToolCallResult
+from mcp.types import CallToolResult
 from pydantic import BaseModel as PydanticBaseModel
 from pydantic import ValidationError as InputValidationError
 from referencing import Registry
@@ -37,6 +39,18 @@ def failed_text(message: str) -> FailedToolContent:
     return FailedToolContent([{"type": "text", "text": message}])
 
 
+def mcp_result_failed(result: Any) -> bool:
+    """Whether the MCP server reported a failure in its flag or typed result."""
+    if isinstance(result, FailedToolContent):
+        return True
+    if not isinstance(result, dict):
+        return False
+    typed = result.get("structuredContent")
+    return result.get("isError") is True or (
+        isinstance(typed, dict) and typed.get("result_status") == "error"
+    )
+
+
 class InvalidToolResultError(RuntimeError):
     """A result that breaks the output schema of the tool that gave it.
 
@@ -57,6 +71,31 @@ _REFUSED_RESULT = re.compile(
 )
 
 
+class _ReportedMCPError(dict[str, Any]):
+    """Typed details the MCP server returned with its failure flag."""
+
+
+async def preserve_mcp_error_details(
+    request: MCPToolCallRequest,
+    handler: Callable[[MCPToolCallRequest], Awaitable[MCPToolCallResult]],
+) -> MCPToolCallResult:
+    result = await handler(request)
+    if (
+        isinstance(result, CallToolResult)
+        and result.isError
+        and result.structuredContent is not None
+    ):
+        # The adapter throws away the artifact on its error path. Let it convert
+        # the content blocks, and carry the failure flag in the in-process artifact.
+        return result.model_copy(
+            update={
+                "isError": False,
+                "structuredContent": _ReportedMCPError(result.structuredContent),
+            }
+        )
+    return result
+
+
 async def call_mcp_tool(tool: Any, arguments: dict[str, Any]) -> Any:
     """Run a tool the MCP adapter loaded and return all that its server answered.
 
@@ -74,7 +113,9 @@ async def call_mcp_tool(tool: Any, arguments: dict[str, Any]) -> Any:
         content = answer.content
         return failed_text(content) if isinstance(content, str) else FailedToolContent(content)
     typed = (answer.artifact or {}).get("structured_content")
-    if not typed:
+    if isinstance(typed, _ReportedMCPError):
+        return {"content": answer.content, "structuredContent": dict(typed), "isError": True}
+    if typed is None:
         return answer.content
     return {"content": answer.content, "structuredContent": typed}
 
@@ -267,9 +308,7 @@ def _accepted_types(field: Any, root: dict[str, Any], depth: int = 0) -> frozens
     if isinstance(choices := field.get("anyOf") or field.get("oneOf"), list):
         return frozenset().union(*(_accepted_types(each, root, depth + 1) for each in choices))
     if isinstance(parts := field.get("allOf"), list) and parts:
-        return frozenset.intersection(
-            *(_accepted_types(each, root, depth + 1) for each in parts)
-        )
+        return frozenset.intersection(*(_accepted_types(each, root, depth + 1) for each in parts))
     return unknown
 
 

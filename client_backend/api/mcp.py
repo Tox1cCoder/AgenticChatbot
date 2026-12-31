@@ -16,8 +16,8 @@ from mcp.types import CONNECTION_CLOSED
 from pydantic import ValidationError
 
 from app.core.mcp_adapter_utils import (
-    FailedToolContent,
     InvalidToolArgumentsError,
+    mcp_result_failed,
     prepare_mcp_arguments,
 )
 from app.schemas.runtime_protocol import (
@@ -634,9 +634,7 @@ async def execute_mcp_tool(
     try:
         arguments = prepare_mcp_arguments(tool["argsSchema"], payload.arguments)
     except InvalidToolArgumentsError as exc:
-        raise HTTPException(
-            status_code=422, detail=str(exc)
-        ) from exc
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     started_at = time.perf_counter()
     result = category = error = None
@@ -646,7 +644,7 @@ async def execute_mcp_tool(
         logger.warning("Tester call of %s failed", tool["qualifiedId"], exc_info=True)
         category = _failure_category(exc)
         error = f"The tool did not answer ({category}). The sidecar log has the details."
-    if isinstance(result, FailedToolContent):
+    if error is None and mcp_result_failed(result):
         category, error = "tool_failure", "The tool reported a failure."
     result, _ = cap_tool_result(
         result,

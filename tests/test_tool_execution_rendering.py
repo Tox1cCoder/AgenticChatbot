@@ -41,15 +41,17 @@ async def test_execute_tool_calls_returns_model_text_and_render_artifact():
         tool_map={"canva_create_presentation": _FakeTool()},
     )
 
+    model_content = 'Created presentation\n\n{"presentation_id": "deck_123"}'
     assert outputs == [
         {
             "tool_call_id": "tool-call-1",
             "name": "canva_create_presentation",
-            "content": "Created presentation",
+            "content": model_content,
             "render": artifacts[0]["render"],
         }
     ]
-    assert artifacts[0]["output"] == "Created presentation"
+    assert artifacts[0]["output"] == model_content
+    assert artifacts[0]["render"]["text"] == "Created presentation"
     assert artifacts[0]["render"]["type"] == "mcp_app"
     assert artifacts[0]["render"]["template_uri"] == "ui://canva/presentation-viewer.html"
     assert artifacts[0]["render"]["structured_content"]["presentation_id"] == "deck_123"
