@@ -60,7 +60,7 @@ def read_tool_outcome(result: Any, *, server_owned: bool = False) -> ToolOutcome
         structured.get("result_status") if isinstance(structured, dict) else None
     )
     flagged = payload.get("isError") is True or payload.get("is_error") is True
-    if declared in _RESULT_STATUSES and not flagged:
+    if isinstance(declared, str) and declared in _RESULT_STATUSES and not flagged:
         error = _error_summary(_describe_failure(payload)) if declared == "error" else None
         return ToolOutcome(declared, error, declared=True)
     if flagged or payload.get("error"):

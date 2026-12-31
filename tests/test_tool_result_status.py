@@ -73,6 +73,9 @@ OUTCOMES = [
     pytest.param(
         _Tool({"result_status": "wonderful", "results": []}), "success", id="unknown-value"
     ),
+    pytest.param(
+        _Tool({"result_status": {"code": "error"}}), "success", id="a-field-of-another-meaning"
+    ),
 ]
 
 

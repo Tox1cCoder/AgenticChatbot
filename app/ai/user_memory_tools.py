@@ -95,6 +95,12 @@ def format_memories_for_prompt(rows: list[Any]) -> str:
     )
 
 
+class _NothingChangedError(Exception):
+    """A save or a deletion that was not made, so it may be asked for again."""
+
+    rejected_before_effect = True
+
+
 def _unconfirmed(operation: str, exc: Exception) -> RuntimeError:
     """A write that failed on the way, so it may have happened.
 
@@ -137,9 +143,9 @@ def create_user_memory_tools(
             project_id = _resolve_project_id()
         except Exception as exc:
             logger.warning("Could not resolve project for memory save: %s", type(exc).__name__)
-            return failed_text(
-                "Error: this conversation's project could not be read. Nothing was saved."
-            )
+            raise _NothingChangedError(
+                "This conversation's project could not be read. Nothing was saved."
+            ) from None
         try:
             record = repository.create(
                 user_id=user_id, content=content, source=_SOURCE, project_id=project_id
@@ -191,15 +197,17 @@ def create_user_memory_tools(
             project_id = _resolve_project_id()
         except Exception as exc:
             logger.warning("Could not resolve project for memory deletion: %s", type(exc).__name__)
-            return failed_text(
-                "Error: this conversation's project could not be read. Nothing was deleted."
-            )
+            raise _NothingChangedError(
+                "This conversation's project could not be read. Nothing was deleted."
+            ) from None
         try:
             deleted = repository.delete_for_user(memory_id, user_id, project_id=project_id)
         except Exception as exc:
             raise _unconfirmed("deletion", exc) from None
         if not deleted:
-            return failed_text("Memory not found. Call list_memories for the current ids.")
+            raise _NothingChangedError(
+                "Memory not found. Call list_memories for the current ids."
+            )
         return {"result_status": "success", "message": "Memory removed."}
 
     return [

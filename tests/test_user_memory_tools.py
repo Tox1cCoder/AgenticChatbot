@@ -220,6 +220,7 @@ class TestForgetByFullId:
         result = tools["forget_memory"].invoke({"memory_id": str(uuid4())})
         assert "Memory not found." in result
         assert tools["forget_memory"].artifact["status"] == "error"
+        assert tools["forget_memory"].artifact["rejected_before_effect"] is True
 
     def test_forget_is_scoped_to_the_conversations_project(self):
         repo = FakeMemoryRepository({"conv-a": "project-a", "conv-b": "project-b"})
@@ -242,11 +243,15 @@ class TestForgetByFullId:
         user_id = str(uuid4())
         repo.create(user_id=user_id, content="keep", source="test")
 
-        result = _tools(repo, user_id, "conv-1")["forget_memory"].invoke(
-            {"memory_id": str(repo.rows[0]["id"])}
-        )
+        tools = _tools(repo, user_id, "conv-1")
+        result = tools["forget_memory"].invoke({"memory_id": str(repo.rows[0]["id"])})
+        saved = tools["remember_memory"].invoke({"content": "new"})
 
         assert "Nothing was deleted" in result
+        assert "Nothing was saved" in saved
+        assert len(repo.rows) == 1
+        for name in ("forget_memory", "remember_memory"):
+            assert tools[name].artifact["rejected_before_effect"] is True
         assert repo.delete_calls == []
 
 
