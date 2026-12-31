@@ -260,19 +260,38 @@ def _brave_reset_seconds(headers: httpx.Headers) -> int | None:
 _BRAVE_IMAGE_COUNT = 10
 
 
+#: The values Brave's image search accepts, as its own refusal lists them
+#: (2026-12-31). Anything else is a 422 that loses the whole search.
+_BRAVE_COUNTRIES = frozenset(
+    {
+        "AR", "AU", "AT", "BE", "BR", "CA", "CL", "DK", "FI", "FR", "DE", "GR", "HK", "IN", "ID",
+        "IT", "JP", "KR", "MY", "MX", "NL", "NZ", "NO", "CN", "PL", "PT", "PH", "RU", "SA", "ZA",
+        "ES", "SE", "CH", "TW", "TR", "GB", "US",
+    }
+)
+_BRAVE_LANGUAGES = frozenset(
+    {
+        "ar", "eu", "bn", "bg", "ca", "zh-hans", "zh-hant", "hr", "cs", "da", "nl", "en", "en-gb",
+        "et", "fi", "fr", "gl", "de", "el", "gu", "he", "hi", "hu", "is", "it", "ja", "kn", "ko",
+        "lv", "lt", "ms", "ml", "mr", "nb", "pl", "pt-br", "pt-pt", "pa", "ro", "ru", "sr", "sk",
+        "sl", "es", "sv", "ta", "te", "th", "tr", "uk", "vi",
+    }
+)
+
+
 def _brave_locale(locale: str | None) -> dict[str, str]:
     """Split a BCP-47 hint into Brave's own two arguments.
 
-    Anything that is not a two-letter subtag is dropped rather than guessed:
-    forwarding a bad ``country`` narrows the search to nothing.
+    The locale only tunes the results, so a part Brave does not accept is left out.
     """
 
-    parts = str(locale or "").replace("_", "-").split("-")
+    tag = str(locale or "").replace("_", "-").lower()
+    language, _, region = tag.partition("-")
     args: dict[str, str] = {}
-    if parts and len(parts[0]) == 2:
-        args["search_lang"] = parts[0].lower()
-    if len(parts) > 1 and len(parts[1]) == 2:
-        args["country"] = parts[1].upper()
+    if accepted := next((name for name in (tag, language) if name in _BRAVE_LANGUAGES), None):
+        args["search_lang"] = accepted
+    if region.upper() in _BRAVE_COUNTRIES:
+        args["country"] = region.upper()
     return args
 
 

@@ -61,7 +61,7 @@ async def test_brave_forwards_locale_and_enforces_domain_restrictions() -> None:
 
     images = await brave.provider().search(
         # Deliberately written as a URL, because that is what a model sends.
-        _t1_request(locale="vi-VN", include_domains=("https://T1.gg/",))
+        _t1_request(locale="ja-JP", include_domains=("https://T1.gg/",))
     )
 
     assert brave.calls[0] == {
@@ -69,8 +69,8 @@ async def test_brave_forwards_locale_and_enforces_domain_restrictions() -> None:
         "count": "10",
         "safesearch": "strict",
         "spellcheck": "true",
-        "country": "VN",
-        "search_lang": "vi",
+        "country": "JP",
+        "search_lang": "ja",
     }
     assert brave.calls[1]["q"].endswith(" site:t1.gg")
     assert {image.source_domain for image in images} == {"t1.gg", "www.t1.gg"}
@@ -192,6 +192,30 @@ async def test_an_unparseable_locale_forwards_no_locale_arguments() -> None:
 
     assert "country" not in brave.calls[0]
     assert "search_lang" not in brave.calls[0]
+
+
+@pytest.mark.parametrize(
+    ("locale", "sent"),
+    [
+        ("vi-VN", {"search_lang": "vi"}),
+        ("vi-vn", {"search_lang": "vi"}),
+        ("id-ID", {"country": "ID"}),
+        ("pt-BR", {"search_lang": "pt-br", "country": "BR"}),
+        ("en-GB", {"search_lang": "en-gb", "country": "GB"}),
+        ("zh-TW", {"country": "TW"}),
+        ("en_US", {"search_lang": "en", "country": "US"}),
+        ("km-KH", {}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_brave_is_sent_only_the_locale_values_it_accepts(locale, sent) -> None:
+    """Brave refuses the whole search over one value outside its lists."""
+    brave = Brave()
+
+    await brave.provider().search(_t1_request(locale=locale))
+
+    (call,) = brave.calls
+    assert {key: call[key] for key in ("search_lang", "country") if key in call} == sent
 
 
 @pytest.mark.asyncio
@@ -378,14 +402,14 @@ async def test_a_batched_target_request_skips_the_supplemental_domain_probe() ->
 
     images = await brave.provider().search(
         _t1_request(
-            locale="vi-VN",
+            locale="ja-JP",
             include_domains=("t1.gg",),
             allow_image_domain_probe=False,
         )
     )
 
     assert len(brave.calls) == 1
-    assert brave.calls[0]["country"] == "VN"
+    assert brave.calls[0]["country"] == "JP"
     assert images, "strict domain filtering still keeps the allowed results"
     assert all(image.source_domain in {"t1.gg", "www.t1.gg"} for image in images)
 
