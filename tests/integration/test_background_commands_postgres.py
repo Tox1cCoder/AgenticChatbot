@@ -43,6 +43,7 @@ from app.repositories.hitl_interrupt import HITLInterruptRepository
 from app.schemas.generation import CreateGeneration
 from app.schemas.message import MessageCreate
 from app.services.background_runner import RunnerTiming
+from app.services.client_runtime_store import InMemoryClientRuntimeStore
 from app.services.generation_control_bus import InMemoryGenerationControlBus
 from app.services.generation_control_service import (
     ContinuationUnavailable,
@@ -733,6 +734,10 @@ async def _waiting_for_a_device(chat, monkeypatch) -> tuple[UUID, Script, list]:
     device_id = _device(chat)
     sessions: list = [None]
     monkeypatch.setattr(settings, "enable_client_runtime_bridge", True)
+    # Checking the request reads the shared store, which would be the configured Redis.
+    monkeypatch.setattr(
+        "app.services.client_runtime_store._store", InMemoryClientRuntimeStore()
+    )
     for service in ("background_turn", "background_generation"):
         monkeypatch.setattr(
             f"app.services.{service}.get_active_client_runtime_session",
