@@ -17,6 +17,7 @@ import logging
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import reduce
 from types import SimpleNamespace
 from typing import Annotated, Any, Literal, NotRequired
 from uuid import UUID, uuid4
@@ -29,6 +30,8 @@ from langchain.agents.middleware import (
 )
 from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 from langchain_core.runnables.config import var_child_runnable_config
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.constants import CONFIG_KEY_CHECKPOINTER
 from langgraph.errors import GraphBubbleUp, GraphInterrupt
 from langgraph.types import Command, interrupt
 from pydantic import ValidationError
@@ -785,7 +788,33 @@ def _latest_evidence(
     """Of two snapshots of one session, the later. Parallel calls each write one."""
     if not current or not new:
         return new or current
-    return new if new["operation_index"] >= current["operation_index"] else current
+    return new if new["revision"] >= current["revision"] else current
+
+
+async def _evidence_of_finished_calls(runtime: Any) -> list[dict[str, Any]]:
+    """What calls that ran beside this one had saved when their worker was lost.
+
+    LangGraph keeps the writes of a finished call and does not run it again, but puts
+    them into the state only once every call of the step is done. A call that is
+    repeated has to look them up, or it would give their source IDs to other pages.
+    """
+    execution = getattr(runtime, "execution_info", None)
+    configurable = (getattr(runtime, "config", None) or {}).get("configurable") or {}
+    saver = configurable.get(CONFIG_KEY_CHECKPOINTER)
+    if execution is None or not isinstance(saver, BaseCheckpointSaver):
+        return []
+    step = await saver.aget_tuple(
+        {
+            "configurable": {
+                "thread_id": execution.thread_id,
+                # The task's own namespace is one level below that of its graph.
+                "checkpoint_ns": execution.checkpoint_ns.rpartition("|")[0],
+                "checkpoint_id": execution.checkpoint_id,
+            }
+        }
+    )
+    writes = (step.pending_writes if step is not None else None) or ()
+    return [value for _task, channel, value in writes if channel == "web_evidence"]
 
 
 class _WebEvidenceState(AgentState):
@@ -814,10 +843,11 @@ class WebEvidenceMiddleware(AgentMiddleware):
         self._session = session
         self._requested_page = requested_page
         self._restored = False
+        self._restoring = asyncio.Lock()
 
-    def _restore(self, state: Any) -> None:
+    def _restore(self, state: Any, finished: Sequence[dict[str, Any]] = ()) -> None:
         """Take over what an earlier process gathered, before anything adds to it."""
-        saved = (state or {}).get("web_evidence")
+        saved = reduce(_latest_evidence, finished, (state or {}).get("web_evidence"))
         if saved and not self._restored:
             self._session.restore(saved)
         self._restored = True
@@ -833,7 +863,12 @@ class WebEvidenceMiddleware(AgentMiddleware):
         return {"web_evidence": self._session.snapshot()}
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
-        self._restore(getattr(request, "state", None))
+        async with self._restoring:
+            if not self._restored:
+                # No model call came first, so this process picked the run up in the
+                # middle of its tool calls.
+                finished = await _evidence_of_finished_calls(getattr(request, "runtime", None))
+                self._restore(getattr(request, "state", None), finished)
         answer = await handler(request)
         if request.tool_call["name"] not in SERVER_ONLY_WEB_TOOL_NAMES or not isinstance(
             answer, ToolMessage

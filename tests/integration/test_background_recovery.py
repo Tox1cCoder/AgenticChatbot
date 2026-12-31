@@ -261,6 +261,33 @@ def test_a_link_is_opened_once_even_when_the_worker_is_lost_after_it(stack, room
     assert page in room.answer(ended)["content"]
 
 
+def test_pages_opened_side_by_side_keep_their_numbers_when_the_worker_is_lost(stack, room):
+    """One page was read and the other not yet; the first is neither lost nor read again."""
+    # Without the marker of the case, which would make a page look like a new question.
+    forum = f"https://forum.example.com/{room.case.removeprefix('case-')}"
+    calls = [("web_open", {"urls": [f"{forum}?id={n}"], "question": "Why?"}) for n in (1, 2)]
+    room.model([calls, "They agree [[source:S1]] and [[source:S2]]."])
+    gate = stack.world.gate("open", f"{forum}:2")
+    job = room.submit()
+    gate.wait()
+    # Either call may be the first to go.
+    read, waiting = [url for url in stack.world.opened if forum in url]
+    saved = "SELECT 1 FROM checkpoint_writes WHERE channel = 'web_evidence' AND thread_id LIKE :run"
+    _until(lambda: stack.rows(saved, run=f"%{room.conversation}%"))
+    room.kill_at(gate, job)
+
+    ended = room.person.follow(job)
+
+    assert (ended["phase"], ended["status"]) == ("finished", "completed")
+    assert stack.lease(job["generationId"])["recovery_count"] == 1
+    assert [url for url in stack.world.opened if forum in url] == [read, waiting, waiting]
+    shown = " ".join(stack.world.asked(room.case)[-1].results).replace("\\", "")
+    for number, url in (("S1", read), ("S2", waiting)):
+        assert f'"requested_url": "{url}", "status": "opened", "source_id": "{number}"' in shown
+    content = room.answer(ended)["content"]
+    assert read in content and waiting in content
+
+
 def test_a_document_is_read(stack, room):
     document = room.document("contract.txt", f"The deposit is 42 euros. {room.case}")
     read = {"action": "read_document", "document_id": document}

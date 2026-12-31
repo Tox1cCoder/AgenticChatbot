@@ -383,6 +383,9 @@ def _web(world: World) -> list[Route]:
     async def extract(request: Request) -> Response:
         urls = (await request.json())["urls"]
         world.opened.extend(urls)
+        site = urls[0].partition("?")[0]
+        count = sum(url.startswith(site) for url in world.opened)
+        await world.arrive("open", f"{site}:{count}")
         read = [{"url": url, "raw_content": "The thread asks for a book."} for url in urls]
         return JSONResponse({"results": read, "failed_results": []})
 

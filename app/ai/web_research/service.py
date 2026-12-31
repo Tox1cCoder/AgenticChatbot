@@ -313,6 +313,7 @@ class WebResearchSession:
         self._publish_active_image_sources = False
         self._omitted_source_urls: set[str] = set()
         self._operation_index = 0
+        self._snapshots_taken = 0
         #: Prepared images plus the latest provider cohort, ranked on demand.
         #: Insertion-ordered on purpose: equal priority tuples fall back to the
         #: order the providers returned them in.
@@ -396,13 +397,20 @@ class WebResearchSession:
         return mapping
 
     def snapshot(self) -> dict[str, Any]:
-        """The evidence and what it cost, as plain data for the checkpoint."""
+        """The evidence and what it cost, as plain data for the checkpoint.
+
+        ``revision`` orders the snapshots of one session: evidence is only ever added,
+        so the later one holds everything the earlier one does.
+        """
+        self._snapshots_taken += 1
         return {
+            "revision": self._snapshots_taken,
             "operation_index": self._operation_index,
             "sources": [
                 record.model_dump(mode="json") for record in self.source_registry.records
             ],
             "image_only_source_ids": sorted(self._image_only_source_ids),
+            "next_candidate_index": self._next_candidate_index,
             "pages": {
                 url: {
                     **asdict(reads),
@@ -416,12 +424,17 @@ class WebResearchSession:
         }
 
     def restore(self, saved: Mapping[str, Any]) -> None:
-        """Go on from another process's snapshot. Source IDs stay what they were."""
+        """Go on from another process's snapshot. Source IDs stay what they were.
+
+        The images themselves are gone, but none of their IDs is given to another one.
+        """
 
         def outcome(value: Any) -> PageOutcome | None:
             return PageOutcome.model_validate(value) if value else None
 
+        self._snapshots_taken = int(saved["revision"])
         self._operation_index = int(saved["operation_index"])
+        self._next_candidate_index = int(saved["next_candidate_index"])
         records = [SourceRecord.model_validate(record) for record in saved["sources"]]
         self.source_registry.restore(records)
         self._image_only_source_ids = set(saved["image_only_source_ids"])

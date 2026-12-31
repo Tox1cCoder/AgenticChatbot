@@ -229,6 +229,27 @@ async def test_abort_releases_all_pending_references() -> None:
     assert service.released == reference_ids
 
 
+@pytest.mark.asyncio
+async def test_a_restored_session_gives_no_image_id_twice() -> None:
+    """The transcript may name an image that was lost with its worker."""
+    first, _bundle, _service = await _session((b"one", b"two"))
+    saved = first.snapshot()
+    later = first.service.new_session(first.scope, ResearchBudget(), mode="quick")
+    later.restore(saved)
+
+    bundle = await later.search(
+        ResearchRequest(
+            query="another image",
+            objective="find another image",
+            mode="quick",
+            visual_intent="comparison",
+            image_query="another interface",
+        )
+    )
+
+    assert [image.candidate_id for image in bundle.images] == ["I3", "I4"]
+
+
 # -- named targets through the real tool, evidence, grounding and publication --
 
 
