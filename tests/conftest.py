@@ -168,6 +168,20 @@ def pytest_asyncio_loop_factories(config, item):
 
 
 @pytest.fixture
+def create_server_app():
+    """``app.main.create_app``, without the trace it leaves in the process.
+
+    Building an app points the class-wide injector map at the global container. Later
+    tests expect it to name the providers of the ``Container`` class, as it does at first.
+    """
+    from app.core.container import Container, setup_auto_injection
+    from app.main import create_app  # The first import builds an app of its own.
+
+    yield create_app
+    setup_auto_injection(Container)
+
+
+@pytest.fixture
 def require_test_database() -> None:
     """Skip a test (or the DB fixture that requests this) without a test database."""
     database_isolation.skip_unless_test_database()

@@ -19,11 +19,9 @@ async def _private_network_preflight(app, path: str) -> httpx.Response:
 
 
 @pytest.mark.asyncio
-async def test_server_allows_private_network_preflight_for_lan_frontend():
-    from app.main import create_app
-
+async def test_server_allows_private_network_preflight_for_lan_frontend(create_server_app):
     response = await _private_network_preflight(
-        create_app(),
+        create_server_app(),
         "/ai/conversations/5ce46cff-af1f-4723-9608-83ebbcaf01ba",
     )
 
