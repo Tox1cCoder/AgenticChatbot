@@ -29,7 +29,10 @@ _CUSTOM_ADAPTER = TypeAdapter(CustomServerDefinition)
 
 #: Scripts of servers this product used to bundle. A profile written then still names
 #: them; as a custom server each would only fail to start.
-_RETIRED_SCRIPTS = ("mcp_servers/tavily_server.py",)
+_RETIRED_SCRIPTS = (
+    "mcp_servers/tavily_server.py",
+    "mcp_servers/brave_image_search_server.py",
+)
 
 
 class MCPConfigMigrationConflictError(ValueError):

@@ -51,8 +51,8 @@ from app.ai.web_research.contracts import ResearchScope
 from app.ai.web_research.grounding import GroundingParser, GroundingResolution
 from app.ai.web_research.policy import bare_public_url
 from app.ai.web_research.providers import (
-    BraveImageSearchProvider,
     ProviderResolver,
+    brave_providers,
     tavily_providers,
 )
 from app.ai.workflow.background_tools import BackgroundToolGate, LoadedToolsMiddleware
@@ -805,27 +805,18 @@ class SpecialistFactory:
         if self._web_research_available(
             definition.model_config_key, request.conversation_id, request.user_id
         ):
-            provider_tools = {
-                tool.name: tool
-                for tool in (getattr(definition.agent, "tools", None) or ())
-                if getattr(tool, "name", None)
-            }
-            image_tool = provider_tools.get("brave_image_search")
             health_partition = hashlib.sha256(
                 f"{request.user_id}:{request.device_id or 'server'}".encode()
             ).hexdigest()[:16]
+            allowlist = effective_tool_allowlist(definition.model_config_key)
             text, openers = tavily_providers(
-                self._settings,
-                health_key=f"tavily:{health_partition}",
-                allowlist=effective_tool_allowlist(definition.model_config_key),
+                self._settings, health_key=f"tavily:{health_partition}", allowlist=allowlist
             )
             resolver = ProviderResolver(
                 text=text,
-                images=(
-                    BraveImageSearchProvider(image_tool, health_key=f"brave:{health_partition}"),
-                )
-                if image_tool
-                else (),
+                images=brave_providers(
+                    self._settings, health_key=f"brave:{health_partition}", allowlist=allowlist
+                ),
                 openers=openers,
             )
             logical_turn_id = _extra_str(request, "turn_id") or request.conversation_id

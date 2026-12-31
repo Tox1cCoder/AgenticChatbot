@@ -28,8 +28,9 @@ from .tool_scope import is_client_only_scope
 
 logger = logging.getLogger(__name__)
 
-#: Providers the product web tools own end to end. ``web_search``, ``web_open``
-#: carry the turn budget, date anchoring, evidence bounds, and validated image
+#: Names a provider's own MCP server gives its tools. The application calls these
+#: providers itself; a server a deployment adds may still offer them. ``web_search`` and
+#: ``web_open`` carry the turn budget, date anchoring, evidence bounds, and validated image
 #: preparation; a model that can reach the raw tool bypasses all of them.
 #: Unqualified names on purpose — exclusions compare bare raw and public names,
 #: so a ``server::tool`` spec here would match nothing.
@@ -51,20 +52,10 @@ REASON_NOT_BINDABLE = "not_bindable"
 
 def ordinary_excluded_tool_names(
     excluded_tool_names: set[str] | frozenset[str] | None = None,
-    *,
-    allow_raw_web_tools: bool = False,
 ) -> set[str]:
-    """Merge the raw-provider denylist into a caller's exclusions.
+    """Merge the raw-provider denylist into a caller's exclusions."""
 
-    ``allow_raw_web_tools`` is the authorized diagnostic opt-in. It is a
-    server-side keyword rather than a request field on purpose: nothing a model
-    or a client sends can set it.
-    """
-
-    excluded = set(excluded_tool_names or ())
-    if not allow_raw_web_tools:
-        excluded |= RAW_WEB_TOOL_NAMES
-    return excluded
+    return set(excluded_tool_names or ()) | RAW_WEB_TOOL_NAMES
 
 
 @dataclass(frozen=True)
@@ -72,21 +63,16 @@ class ToolLoadingPolicy:
     """Which deferred tools one request may see and load.
 
     ``None`` allowlists are unrestricted; empty ones admit nothing. Raw web
-    providers are always excluded unless ``allow_raw_web_tools`` is set.
+    providers are always excluded.
     """
 
     server_allowlist: tuple[str, ...] | None = None
     client_allowlist: tuple[str, ...] | None = None
     excluded_tool_names: frozenset[str] = frozenset()
-    allow_raw_web_tools: bool = False
 
     @property
     def exclusions(self) -> frozenset[str]:
-        return frozenset(
-            ordinary_excluded_tool_names(
-                self.excluded_tool_names, allow_raw_web_tools=self.allow_raw_web_tools
-            )
-        )
+        return frozenset(ordinary_excluded_tool_names(self.excluded_tool_names))
 
 
 def loading_policy(
@@ -94,14 +80,12 @@ def loading_policy(
     server_allowlist: list[str] | tuple[str, ...] | None = None,
     client_allowlist: list[str] | tuple[str, ...] | None = None,
     excluded_tool_names: set[str] | frozenset[str] | None = None,
-    allow_raw_web_tools: bool = False,
 ) -> ToolLoadingPolicy:
     """Build a policy from the list-typed allowlists agents already carry."""
     return ToolLoadingPolicy(
         server_allowlist=None if server_allowlist is None else tuple(server_allowlist),
         client_allowlist=None if client_allowlist is None else tuple(client_allowlist),
         excluded_tool_names=frozenset(excluded_tool_names or ()),
-        allow_raw_web_tools=allow_raw_web_tools,
     )
 
 

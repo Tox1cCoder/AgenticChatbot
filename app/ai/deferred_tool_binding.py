@@ -293,7 +293,6 @@ def build_deferred_tool_list(
     internal_tools: list[BaseTool] | None = None,
     allowlist: list[str] | None = None,
     excluded_tool_names: set[str] | frozenset[str] | None = None,
-    allow_raw_web_tools: bool = False,
 ) -> list[BaseTool]:
     """
     Build the complete tool list for an agent with deferred loading enabled.
@@ -311,17 +310,13 @@ def build_deferred_tool_list(
         all_mcp_tools: All available tools from MCP
         internal_tools: Non-MCP internal tools to include
         allowlist: Optional allowlist for filtering (applies to tool_search)
-        allow_raw_web_tools: Authorized diagnostic opt-in that keeps the raw
-            Tavily/Brave tools eligible. Off for every ordinary request.
 
     Returns:
         List of BaseTool objects to bind to the model
     """
     result_tools: list[BaseTool] = []
     seen_names: set[str] = set()
-    excluded = ordinary_excluded_tool_names(
-        excluded_tool_names, allow_raw_web_tools=allow_raw_web_tools
-    )
+    excluded = ordinary_excluded_tool_names(excluded_tool_names)
 
     # 1. Add internal tools first
     if internal_tools:
@@ -334,7 +329,6 @@ def build_deferred_tool_list(
     tool_search = create_tool_search_tool(
         allowlist=allowlist,
         excluded_tool_names=excluded,
-        allow_raw_web_tools=allow_raw_web_tools,
     )
     if tool_search.name not in seen_names:
         result_tools.append(tool_search)

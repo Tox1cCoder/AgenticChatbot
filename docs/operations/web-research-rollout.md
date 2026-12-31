@@ -55,6 +55,29 @@ affected direct calls to the bundled server, and are ignored if still set.
 Device bundles built from this version have no Tavily server either. A device's saved
 on/off choice for it is ignored.
 
+## Brave image search
+
+`web_search` looks for images by calling Brave's API itself. There is no Brave MCP server
+any more. Without Brave, answers have no web images; text search is not affected.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `WEB_RESEARCH_BRAVE_ENABLED` | `true` | `false` keeps Brave off even with a key configured. |
+| `BRAVE_SEARCH_API_KEY` | empty | Without a key, Brave is off. |
+| `BRAVE_IMAGE_SEARCH_MAX_COUNT` | `20` | Lowers the 10 results one search asks for. |
+| `BRAVE_IMAGE_SEARCH_TIMEOUT_SECONDS` | `2.5` | How long one request may take. |
+
+In a non-empty agent allowlist, `brave_image_search` allows it. Safe search is always `strict`.
+
+Before upgrading from the bundled server, look at the `brave_image_search` entry in the
+deployed `app/ai/mcp_config.json`. If it is switched off or was removed, set
+`WEB_RESEARCH_BRAVE_ENABLED=false`; otherwise the key alone would switch Brave on. If you merge
+a customized file, delete the entry. The only user of the server was `web_search`: its tool was
+hidden from every agent, and still is when another server offers one with that name.
+`BRAVE_SEARCH_API_KEY` is no longer copied into the environment of MCP servers.
+`BRAVE_IMAGE_SEARCH_DEFAULT_COUNT` and `BRAVE_IMAGE_SEARCH_DEFAULT_SAFESEARCH` never reached
+`web_search`; they are gone and are ignored if still set.
+
 ## Evidence and publication
 
 The answer model receives only MIME-validated, dimension-checked image bytes,
@@ -350,6 +373,6 @@ Release check:
   --output output/audits/web-research-eval.json
 ```
 
-Rollback by disabling `WEB_RESEARCH_ENABLED`, or only Tavily with
-`WEB_RESEARCH_TAVILY_ENABLED=false`. Raw Tavily and Brave tools remain excluded from
+Rollback by disabling `WEB_RESEARCH_ENABLED`, or one provider with
+`WEB_RESEARCH_TAVILY_ENABLED=false` or `WEB_RESEARCH_BRAVE_ENABLED=false`. Raw Tavily and Brave tools remain excluded from
 ordinary agent binding.

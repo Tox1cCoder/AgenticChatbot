@@ -44,6 +44,7 @@ os.environ["LANGCHAIN_TRACING_V2"] = "false"
 # A key is all the web search needs to reach its provider, and a developer has one.
 # Set before the settings are read, as above. A test that wants a provider brings one.
 os.environ["TAVILY_API_KEY"] = ""
+os.environ["BRAVE_SEARCH_API_KEY"] = ""
 
 # An unset key is resolved from the ``server_secrets`` table (app/core/server_secrets.py),
 # and a configured one always wins. Fixed test values keep every token and cipher in the

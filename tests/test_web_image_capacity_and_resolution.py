@@ -7,9 +7,7 @@ the provider's 500px proxy over the original, and neither loss was reported.
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
-from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -24,23 +22,10 @@ from app.ai.web_research.contracts import (
     ResearchScope,
 )
 from app.ai.web_research.grounding import GroundingParser
-from app.ai.web_research.providers import BraveImageSearchProvider, ProviderResolver
+from app.ai.web_research.providers import ProviderResolver
 from app.ai.web_research.service import WebResearchService
 from app.services.web_image_service import FetchedWebImage, WebImageRejected
-
-FIXTURES = Path(__file__).parent / "fixtures" / "web_research"
-
-
-def _brave(name: str) -> dict:
-    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
-
-
-class _Tool:
-    def __init__(self, payload: object) -> None:
-        self.payload = payload
-
-    async def ainvoke(self, _args: dict) -> str:
-        return json.dumps(self.payload)
+from tests.brave_support import Brave, recorded
 
 
 class SaturatingText:
@@ -609,9 +594,7 @@ async def test_brave_adapter_prefers_the_original_over_the_proxy() -> None:
         image_query="graphics card photo",
     )
 
-    images = await BraveImageSearchProvider(_Tool(_brave("brave_images_success.json"))).search(
-        request
-    )
+    images = await Brave(recorded("brave_images_success.json")).provider().search(request)
 
     assert images[0].image_url.startswith("https://")
     assert "imgs.search.brave.com" not in images[0].image_url
@@ -630,9 +613,7 @@ async def test_brave_adapter_keeps_the_proxy_when_the_original_is_smaller() -> N
         image_query="release interface screenshot",
     )
 
-    images = await BraveImageSearchProvider(
-        _Tool(_brave("brave_images_small_original.json"))
-    ).search(request)
+    images = await Brave(recorded("brave_images_small_original.json")).provider().search(request)
 
     assert "imgs.search.brave.com" in images[0].image_url
 

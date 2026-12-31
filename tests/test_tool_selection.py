@@ -168,13 +168,6 @@ def test_caller_exclusions_apply_to_public_client_names():
     assert selection.excluded == ["client__files__read_text"]
 
 
-def test_diagnostic_opt_in_makes_raw_web_tools_selectable():
-    selection = _resolve(["tavily_search"], allow_raw_web_tools=True)
-
-    assert [ref.tool_name for ref in selection.server_refs] == ["tavily_search"]
-    assert selection.excluded == []
-
-
 def test_a_forbidden_excluded_name_is_not_found_rather_than_excluded():
     selection = _resolve(["tavily_search"], server_allowlist=("files",))
 

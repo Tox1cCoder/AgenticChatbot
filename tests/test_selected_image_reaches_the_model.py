@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -25,15 +24,7 @@ from app.ai.workflow.specialists import (
 from app.core.response_constants import build_bot_metadata
 from app.core.rich_placement import finalize_article_content
 from app.services.web_image_service import FetchedWebImage
-
-
-class _ProviderTool:
-    def __init__(self, name: str, payload: dict) -> None:
-        self.name = name
-        self.payload = payload
-
-    async def ainvoke(self, _args):
-        return json.dumps(self.payload)
+from tests.brave_support import Brave, answer, result
 
 
 class _ImageService:
@@ -127,24 +118,19 @@ async def test_invalid_image_draft_is_repaired_with_the_same_validated_pixels(
         "tavily_client",
         lambda _key: SimpleNamespace(search=AsyncMock(return_value={"results": [found]})),
     )
-    image_tool = _ProviderTool(
-        "brave_image_search",
-        {
-            "images": [
-                {
-                    "thumbnail_url": "https://images.test/red.png",
-                    "source_url": "https://source.test/release",
-                    "title": "Red interface",
-                },
-                {
-                    "thumbnail_url": "https://images.test/blue.png",
-                    "source_url": "https://source.test/release",
-                    "title": "Blue interface",
-                },
-            ]
-        },
+    page = {"url": "https://source.test/release", "properties": None}
+    brave = Brave(
+        answer(
+            result(title="Red interface", thumbnail={"src": "https://images.test/red.png"}, **page),
+            result(
+                title="Blue interface", thumbnail={"src": "https://images.test/blue.png"}, **page
+            ),
+        )
     )
-    owner = SimpleNamespace(tools=[image_tool], agent_config_key="chat")
+    monkeypatch.setattr(
+        providers, "BraveImageSearchProvider", lambda _key, **_options: brave.provider()
+    )
+    owner = SimpleNamespace(tools=[], agent_config_key="chat")
     model = _GroundingRepairModel()
     definition = SpecialistDefinition(
         agent_id="chat_agent",
@@ -180,6 +166,7 @@ async def test_invalid_image_draft_is_repaired_with_the_same_validated_pixels(
             generation_hard_tool_calls_per_epoch=4,
             generation_soft_tool_calls_per_epoch=3,
             tavily_api_key="test-key",
+            brave_search_api_key="test-key",
         ),
     )
     request = SpecialistRequest(

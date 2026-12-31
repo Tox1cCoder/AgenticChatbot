@@ -123,15 +123,3 @@ async def test_unexcluded_web_tools_still_reach_discovery():
 
     returned = {item["tool_name"] for item in result.get("results", [])}
     assert "tavily_map" in returned
-
-
-@pytest.mark.asyncio
-async def test_an_authorized_diagnostic_scope_can_still_reach_the_raw_tools():
-    """Operators debugging a provider need the real thing. ``allow_raw_web_tools``
-    is the explicit opt-in, and only server code can set it."""
-    result = await _execute_tool_search(
-        query="search the web for current news", allow_raw_web_tools=True
-    )
-
-    returned = {item["tool_name"] for item in result.get("results", [])}
-    assert "tavily_search" in returned

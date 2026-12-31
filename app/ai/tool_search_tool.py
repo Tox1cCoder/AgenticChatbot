@@ -289,7 +289,6 @@ def _factory_policy(
     server_allowlist: list[str] | None | object,
     client_allowlist: list[str] | None | object,
     excluded_tool_names: set[str] | frozenset[str] | None,
-    allow_raw_web_tools: bool,
 ) -> ToolLoadingPolicy:
     """The loading policy a tool_search factory's arguments describe.
 
@@ -302,7 +301,6 @@ def _factory_policy(
         server_allowlist=shared if server_allowlist is _ALLOWLIST_UNSET else server_allowlist,
         client_allowlist=shared if client_allowlist is _ALLOWLIST_UNSET else client_allowlist,
         excluded_tool_names=excluded_tool_names,
-        allow_raw_web_tools=allow_raw_web_tools,
     )
 
 
@@ -767,7 +765,7 @@ def _hides_raw_web_match(
     request: _SearchRequest, snapshot: ToolCatalogSnapshot, policy: ToolLoadingPolicy
 ) -> bool:
     """Whether an excluded raw web provider would have matched this query."""
-    if policy.allow_raw_web_tools or not request.query:
+    if not request.query:
         return False
     hidden = [
         tool
@@ -880,7 +878,6 @@ async def _execute_tool_search(
     server_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
     client_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
     excluded_tool_names: set[str] | frozenset[str] | None = None,
-    allow_raw_web_tools: bool = False,
 ) -> dict[str, Any]:
     """Run one tool_search request: select, inventory, or discovery.
 
@@ -893,7 +890,6 @@ async def _execute_tool_search(
         server_allowlist=server_allowlist,
         client_allowlist=client_allowlist,
         excluded_tool_names=excluded_tool_names,
-        allow_raw_web_tools=allow_raw_web_tools,
     )
     if select is not None:
         return await _execute_selection(select, policy=policy)
@@ -1014,7 +1010,6 @@ def create_tool_search_tool(
     server_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
     client_allowlist: list[str] | None | object = _ALLOWLIST_UNSET,
     excluded_tool_names: set[str] | frozenset[str] | None = None,
-    allow_raw_web_tools: bool = False,
 ):
     """
     Create a tool_search tool with a specific allowlist baked in.
@@ -1026,8 +1021,6 @@ def create_tool_search_tool(
         allowlist: List of allowed tool names or server names; empty is unrestricted
         server_allowlist: Optional server-only allowlist; ``None`` allows all
         client_allowlist: Optional client-only allowlist; ``None`` allows all
-        allow_raw_web_tools: Server-side diagnostic opt-in that keeps the raw web
-            providers selectable. Never a model input.
 
     Returns:
         A LangChain tool configured for tool search
@@ -1077,7 +1070,6 @@ def create_tool_search_tool(
             client_allowlist=client_allowlist,
             excluded_tool_names=excluded_tool_names,
             select=select,
-            allow_raw_web_tools=allow_raw_web_tools,
         )
         return _serialize_tool_search_output(result)
 

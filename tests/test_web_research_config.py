@@ -14,6 +14,17 @@ def test_web_research_has_structural_limits_without_search_call_ceiling() -> Non
     assert "web_research_total_deadline_seconds" not in fields
 
 
+def test_brave_has_its_own_switch_and_keeps_no_setting_nothing_reads() -> None:
+    fields = Settings.model_fields
+
+    assert fields["web_research_brave_enabled"].default is True
+    assert {name for name in fields if name.startswith("brave_")} == {
+        "brave_search_api_key",
+        "brave_image_search_max_count",
+        "brave_image_search_timeout_seconds",
+    }
+
+
 def test_tavily_has_its_own_switch_and_keeps_no_setting_nothing_reads() -> None:
     fields = Settings.model_fields
 

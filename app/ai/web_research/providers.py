@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-import json
+import contextlib
 import logging
-import re
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, Protocol
@@ -14,7 +13,6 @@ import httpx
 from tavily import AsyncTavilyClient
 from tavily import errors as tavily_errors
 
-from app.ai.tool_result_rendering import provider_result_text
 from app.ai.web_query_contract import (
     NormalizedWebSearch,
     bare_host,
@@ -32,20 +30,6 @@ from .contracts import (
 from .source_registry import canonicalize_public_url
 
 logger = logging.getLogger(__name__)
-
-_UNSAFE_CODE_CHARS = re.compile(r"[^a-z0-9_]+")
-_RETRYABLE_CODES = frozenset(
-    {
-        "rate_limit",
-        "rate_limited",
-        "server_error",
-        "timeout",
-        "transport",
-        "transport_error",
-        "upstream",
-    }
-)
-
 
 class ProviderFailure(RuntimeError):
     def __init__(
@@ -109,39 +93,6 @@ def _datetime(value: Any) -> datetime | None:
         return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
-
-
-async def _payload(tool: Any, args: dict[str, Any], *, provider: str) -> dict[str, Any]:
-    try:
-        result = await tool.ainvoke(args)
-    except Exception as exc:
-        raise ProviderFailure("transport_error", provider=provider, retryable=True) from exc
-    text = provider_result_text(result, tool_name=provider)
-    try:
-        payload = json.loads(text)
-    except (TypeError, json.JSONDecodeError) as exc:
-        raise ProviderFailure("invalid_response", provider=provider, retryable=False) from exc
-    if not isinstance(payload, dict):
-        raise ProviderFailure("invalid_response", provider=provider, retryable=False)
-    error = payload.get("error")
-    if error:
-        raw_code = str(payload.get("error_type") or "provider_error").strip().lower()
-        # ResearchFailure.code is ``^[a-z0-9_]+$``; an unfiltered code would
-        # raise a ValidationError out of the chain instead of a bounded failure.
-        code = _UNSAFE_CODE_CHARS.sub("_", raw_code).strip("_")[:64] or "provider_error"
-        # Both bundled servers state ``retryable`` explicitly, in a vocabulary
-        # (``rate_limit``, ``upstream``, ``transport``) that differs from any
-        # fixed code list; the declared flag is the authoritative signal.
-        declared = payload.get("retryable")
-        retryable = declared if isinstance(declared, bool) else code in _RETRYABLE_CODES
-        reset = payload.get("retry_after_seconds")
-        raise ProviderFailure(
-            code,
-            provider=provider,
-            retryable=retryable,
-            retry_after_seconds=reset if type(reset) is int and reset >= 0 else None,
-        )
-    return payload
 
 
 #: How the Tavily SDK reports a refusal, as (code, whether asking again can help).
@@ -231,35 +182,77 @@ class TavilyTextSearchProvider:
         return tuple(records.values())
 
 
-def _brave_renditions(raw: dict[str, Any]) -> tuple[str | None, str | None]:
+def _brave_renditions(
+    original: str | None, thumbnail: str | None, *, original_is_larger: bool
+) -> tuple[str | None, str | None]:
     """Pick what to publish and what to fall back to, from one Brave result.
 
-    Brave returns the page's own image (``original_image_url``) alongside its
-    proxied thumbnail, which is capped near 500px on the long edge. The original
-    is usually far larger and is the one worth publishing -- but not always: a
-    Wikipedia page hands Brave a 250px rendition, and preferring it blindly
-    would publish a smaller image than the proxy already offers. Compare the
-    declared dimensions and take the larger, treating unknown dimensions as
-    "no reason to switch".
+    Brave returns the page's own image alongside its proxied thumbnail, which is
+    capped near 500px on the long edge. The original is usually far larger and is
+    the one worth publishing -- but not always: a Wikipedia page hands Brave a 250px
+    rendition, and preferring it blindly would publish a smaller image than the proxy
+    already offers.
     """
-
-    thumbnail = raw.get("thumbnail_url") or None
-    original = raw.get("original_image_url") or None
-    if not original:
-        return (thumbnail or raw.get("url") or raw.get("image_url"), None)
-    if not thumbnail:
-        return (original, None)
-
-    original_edge = _longest_edge(raw.get("width"), raw.get("height"))
-    thumbnail_edge = _longest_edge(raw.get("thumbnail_width"), raw.get("thumbnail_height"))
-    if original_edge is None or (thumbnail_edge is not None and original_edge <= thumbnail_edge):
-        return (thumbnail, original)
-    return (original, thumbnail)
+    if original and thumbnail:
+        return (original, thumbnail) if original_is_larger else (thumbnail, original)
+    return original or thumbnail, None
 
 
 def _longest_edge(width: Any, height: Any) -> int | None:
-    values = [value for value in (width, height) if isinstance(value, int) and value > 0]
-    return max(values) if values else None
+    return max(filter(None, (_pixels(width), _pixels(height))), default=None)
+
+
+def _pixels(value: Any) -> int | None:
+    return value if type(value) is int and value > 0 else None
+
+
+def _object(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _text(value: Any) -> str | None:
+    return value.strip() or None if isinstance(value, str) else None
+
+
+_BRAVE_IMAGES_URL = "https://api.search.brave.com/res/v1/images/search"
+#: What a refusal's status means, as (code, whether asking again can help).
+_BRAVE_REFUSALS = {
+    400: ("invalid_request", False),
+    401: ("authentication", False),
+    403: ("subscription", False),
+    404: ("invalid_request", False),
+    422: ("invalid_request", False),
+    429: ("rate_limit", True),
+}
+
+
+def _brave_refusal(response: httpx.Response) -> ProviderFailure:
+    """The kind of refusal. What the provider said is not repeated."""
+    status = response.status_code
+    code, retryable = _BRAVE_REFUSALS.get(
+        status, ("upstream", True) if status >= 500 else ("provider_error", False)
+    )
+    retry_after = None
+    if status == 429:
+        with contextlib.suppress(ValueError):
+            if _object(_object(response.json()).get("error")).get("code") == "QUOTA_LIMITED":
+                retryable = False
+        if retryable:
+            retry_after = _brave_reset_seconds(response.headers)
+    return ProviderFailure(
+        code, provider="brave", retryable=retryable, retry_after_seconds=retry_after
+    )
+
+
+def _brave_reset_seconds(headers: httpx.Headers) -> int | None:
+    """When the longest of the used-up windows opens again."""
+    try:
+        remaining = [int(part) for part in headers["X-RateLimit-Remaining"].split(",")]
+        resets = [int(part) for part in headers["X-RateLimit-Reset"].split(",")]
+        waits = [reset for left, reset in zip(remaining, resets, strict=True) if left <= 0]
+    except (KeyError, ValueError):
+        return None
+    return max(0, *waits) if waits else None
 
 
 #: Results asked of Brave per call. Also the threshold below which a
@@ -286,19 +279,31 @@ def _brave_locale(locale: str | None) -> dict[str, str]:
 class BraveImageSearchProvider:
     name = "brave"
 
-    def __init__(self, tool: Any, *, health_key: str = "brave:default") -> None:
-        self.tool = tool
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        health_key: str = "brave:default",
+        max_count: int = _BRAVE_IMAGE_COUNT,
+        timeout: float = 2.5,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._api_key = api_key
         self.health_key = health_key
+        self.count = min(_BRAVE_IMAGE_COUNT, max_count)
+        self.timeout = timeout
+        self.transport = transport
 
     async def search(self, request: ResearchRequest) -> tuple[ProviderImageCandidate, ...]:
         query = str(request.image_query or request.query).strip()
-        args: dict[str, Any] = {
-            "query": query,
-            "count": _BRAVE_IMAGE_COUNT,
+        params: dict[str, Any] = {
+            "q": query,
+            "count": self.count,
             "safesearch": "strict",
+            "spellcheck": True,
+            **_brave_locale(request.locale),
         }
-        args.update(_brave_locale(request.locale))
-        payload = await _payload(self.tool, args, provider=self.name)
+        results = await self._results(params)
 
         # ``include_domains`` carries whatever the model typed -- often a full
         # URL. Normalize once here; every later comparison and the probe query
@@ -306,16 +311,15 @@ class BraveImageSearchProvider:
         allowed = tuple(
             dict.fromkeys(host for host in map(bare_host, request.include_domains) if host)
         )
-        records = self._candidates(payload, allowed=allowed)
+        records = self._candidates(results, allowed=allowed)
 
-        if allowed and request.allow_image_domain_probe and len(records) < _BRAVE_IMAGE_COUNT:
+        if allowed and request.allow_image_domain_probe and len(records) < self.count:
             # The bare host, because ``host_matches`` accepts the apex and every
             # subdomain: probing ``site:www.t1.gg`` would ask Brave for strictly
             # less than the restriction actually allows.
             probe_host = allowed[0].removeprefix("www.")
-            probe = {**args, "query": f"{query} site:{probe_host}"}
             try:
-                extra = await _payload(self.tool, probe, provider=self.name)
+                extra = await self._results({**params, "q": f"{query} site:{probe_host}"})
             except ProviderFailure as exc:
                 # The broad call already produced usable allowed-domain results;
                 # losing the supplement must not lose them too.
@@ -330,39 +334,69 @@ class BraveImageSearchProvider:
 
         return _deduplicate_candidates(records)
 
+    async def _results(self, params: dict[str, Any]) -> list[Any]:
+        headers = {"Accept": "application/json", "X-Subscription-Token": self._api_key}
+        try:
+            async with httpx.AsyncClient(
+                timeout=self.timeout, transport=self.transport
+            ) as client:
+                response = await client.get(_BRAVE_IMAGES_URL, params=params, headers=headers)
+        except httpx.TimeoutException as exc:
+            raise ProviderFailure("timeout", provider=self.name, retryable=True) from exc
+        except httpx.TransportError as exc:
+            raise ProviderFailure("transport", provider=self.name, retryable=True) from exc
+        if not response.is_success:
+            raise _brave_refusal(response)
+        try:
+            results = response.json().get("results", [])
+        except (AttributeError, ValueError) as exc:
+            raise ProviderFailure(
+                "invalid_response", provider=self.name, retryable=False
+            ) from exc
+        if not isinstance(results, list):
+            raise ProviderFailure("invalid_response", provider=self.name, retryable=False)
+        return results
+
     def _candidates(
-        self, payload: dict[str, Any], *, allowed: tuple[str, ...]
+        self, results: list[Any], *, allowed: tuple[str, ...]
     ) -> list[ProviderImageCandidate]:
         records: list[ProviderImageCandidate] = []
-        for fallback_rank, raw in enumerate(payload.get("images") or (), start=1):
-            if not isinstance(raw, dict):
-                continue
-            image_url, preview_url = _brave_renditions(raw)
-            source_url = raw.get("source_url") or raw.get("page_url")
+        for rank, raw in enumerate(map(_object, results), start=1):
+            image, thumbnail = _object(raw.get("properties")), _object(raw.get("thumbnail"))
+            image_edge = _longest_edge(image.get("width"), image.get("height"))
+            thumbnail_edge = _longest_edge(thumbnail.get("width"), thumbnail.get("height"))
+            image_url, preview_url = _brave_renditions(
+                _text(image.get("url")),
+                _text(thumbnail.get("src")),
+                # Unknown dimensions are no reason to leave the proxy.
+                original_is_larger=image_edge is not None and image_edge > (thumbnail_edge or 0),
+            )
+            source_url = _text(raw.get("url"))
             if not image_url or not source_url:
                 continue
-            host = str(
-                raw.get("source_domain") or urlsplit(str(source_url)).hostname or ""
+            host = (
+                _text(_object(raw.get("meta_url")).get("hostname"))
+                or _text(raw.get("source"))
+                or urlsplit(source_url).hostname
+                or ""
             )
             if allowed and not any(host_matches(host, entry) for entry in allowed):
                 # include_domains is a restriction, not a preference: a
                 # disallowed result is dropped, never returned as a fallback.
                 continue
+            title = _text(raw.get("title"))
             records.append(
                 ProviderImageCandidate(
                     provider=self.name,
-                    image_url=str(image_url),
-                    preview_url=str(preview_url) if preview_url else None,
-                    source_url=str(source_url),
-                    title=str(raw["title"]) if raw.get("title") else None,
-                    description=(
-                        str(raw.get("description") or raw.get("alt_text") or "")[:1000] or None
-                    ),
-                    width=raw.get("width"),
-                    height=raw.get("height"),
-                    rank=max(1, int(raw.get("result_rank") or fallback_rank)),
-                    published_at=_datetime(raw.get("published_at")),
-                    confidence=str(raw["confidence"]).lower() if raw.get("confidence") else None,
+                    image_url=image_url,
+                    preview_url=preview_url,
+                    source_url=source_url,
+                    title=title,
+                    description=(title or host)[:1000] or None,
+                    width=_pixels(image.get("width")),
+                    height=_pixels(image.get("height")),
+                    rank=rank,
+                    confidence=(_text(raw.get("confidence")) or "").lower() or None,
                     source_domain=host or None,
                 )
             )
@@ -497,6 +531,25 @@ def tavily_providers(
     )
 
 
+def brave_providers(
+    settings: Any, *, health_key: str, allowlist: Sequence[str]
+) -> tuple[BraveImageSearchProvider, ...]:
+    """Brave's image search, on the same terms as :func:`tavily_providers`."""
+    api_key = getattr(settings, "brave_search_api_key", "")
+    if not api_key or not getattr(settings, "web_research_brave_enabled", True):
+        return ()
+    if allowlist and "brave_image_search" not in allowlist:
+        return ()
+    return (
+        BraveImageSearchProvider(
+            api_key,
+            health_key=health_key,
+            max_count=getattr(settings, "brave_image_search_max_count", _BRAVE_IMAGE_COUNT),
+            timeout=getattr(settings, "brave_image_search_timeout_seconds", 2.5),
+        ),
+    )
+
+
 __all__ = [
     "BraveImageSearchProvider",
     "ImageSearchProvider",
@@ -506,6 +559,7 @@ __all__ = [
     "TavilyTextSearchProvider",
     "TavilyPageOpenProvider",
     "TextSearchProvider",
+    "brave_providers",
     "tavily_client",
     "tavily_providers",
 ]

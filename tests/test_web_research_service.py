@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
+import httpx
 import pytest
 
 from app.ai.research_budget import ResearchBudget
@@ -16,6 +17,7 @@ from app.ai.web_research.contracts import (
 )
 from app.ai.web_research.providers import ProviderFailure, ProviderResolver
 from app.ai.web_research.service import ProviderHealthRegistry, WebResearchService
+from tests.brave_support import Brave, answer, result
 from tests.test_web_image_capacity_and_resolution import RecordingImageService
 
 SCOPE = ResearchScope(conversation_id="c", user_id="u", logical_turn_id="t")
@@ -567,52 +569,35 @@ async def test_rate_limit_stops_the_batch_and_keeps_completed_cohorts() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reset_seconds", [1, 3600])
 async def test_target_batch_recovers_only_when_the_provider_reset_fits(reset_seconds) -> None:
-    import json
-
-    from app.ai.web_research.providers import BraveImageSearchProvider
-
-    class Tool:
-        def __init__(self):
-            self.queries = []
-
-        async def ainvoke(self, args):
-            query = args["query"]
-            self.queries.append(query)
-            if self.queries == [QUERIES[0], QUERIES[1]]:
-                return json.dumps(
-                    {
-                        "error": "rate limited",
-                        "error_type": "rate_limit",
-                        "retryable": True,
-                        "retry_after_seconds": reset_seconds,
-                    }
-                )
-            return json.dumps(
-                {
-                    "images": [
-                        {
-                            "url": "https://pages.test/art.png",
-                            "source_url": "https://pages.test/source",
-                        }
-                    ]
-                }
-            )
-
+    refused = httpx.Response(
+        429,
+        json={"error": {"code": "RATE_LIMITED"}},
+        headers={"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": str(reset_seconds)},
+    )
+    found = answer(
+        result(
+            url="https://pages.test/source",
+            meta_url={"hostname": "pages.test"},
+            thumbnail=None,
+            properties={"url": "https://pages.test/art.png"},
+        )
+    )
     clock = FakeClock()
-    tool = Tool()
-    session = _target_session(BraveImageSearchProvider(tool), clock)
+    brave = Brave(found, refused, found)
+    session = _target_session(brave.provider(), clock)
 
     cohorts, failures, _providers = await session._search_image_targets(
         _target_request(*QUERIES[:3])
     )
 
+    asked = [call["q"] for call in brave.calls]
     if reset_seconds == 1:
-        assert tool.queries == [QUERIES[0], QUERIES[1], QUERIES[1], QUERIES[2]]
+        assert asked == [QUERIES[0], QUERIES[1], QUERIES[1], QUERIES[2]]
         assert [target.query for target, _candidates in cohorts] == list(QUERIES[:3])
         assert len(clock.sleeps) == 3
         assert failures == ()
     else:
-        assert tool.queries == list(QUERIES[:2])
+        assert asked == list(QUERIES[:2])
         assert [target.query for target, _candidates in cohorts] == [QUERIES[0]]
         assert len(clock.sleeps) == 1
         assert [failure.code for failure in failures] == ["rate_limit"]

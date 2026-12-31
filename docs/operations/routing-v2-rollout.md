@@ -289,19 +289,15 @@ into an unbounded label space. `tests/test_web_tools.py` asserts this directly.
 
 ### Verify provider trace ancestry
 
-A conversation-owned Brave call must appear beneath the product tool that made it.
-It is a child, not a sibling and not a root. Tavily is called through its SDK and has no
-run of its own: its results and failures are in the output of `web_search` and `web_open`.
+The app calls Tavily and Brave itself, so they have no runs of their own: their results and
+failures are in the output of `web_search` and `web_open`. A tool of an MCP server does have a
+run, and it must appear beneath the turn that called it. It is a child, not a root.
 
-1. Start one chat turn that calls `web_search` with an image query.
+1. Start one chat turn that calls a tool of an MCP server, such as `get_current_time`.
 2. Open the conversation trace in LangSmith.
-3. Check each `brave_image_search` run
-   sits **directly beneath its product tool run**. A provider run that is a
-   sibling of its product tool — same parent, one level too high — means
+3. Check that the tool's run sits beneath the turn. One that sits a level too high means
    someone started passing an explicit `config` to a nested `ainvoke`.
-4. Query the same window for root runs with that name. Expect zero
-   conversation-owned roots. Diagnostic roots are acceptable only when tagged
-   `diagnostic`.
+4. Query the same window for root runs with that name. Expect zero.
 5. **Exclude local test traffic from that window.** The test suite inherits
    `LANGSMITH_TRACING=true` and the workspace API key from the environment
    file, so it writes into the same project as real turns. An unfiltered query

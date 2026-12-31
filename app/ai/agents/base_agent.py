@@ -683,7 +683,6 @@ class BaseAgent(ABC):
         tool_scope: str | None = None,
         include_hand_off: bool | None = None,
         excluded_tool_names: set[str] | frozenset[str] | None = None,
-        allow_raw_web_tools: bool = False,
     ) -> list[BaseTool]:
         """
         Get the tools to bind to the model for this invocation.
@@ -710,9 +709,7 @@ class BaseAgent(ABC):
         # so it covers deferred discovery, pinned tools, and the traditional
         # bind-everything path alike. A tool hidden from one and not the others
         # is not hidden.
-        excluded_tool_names = ordinary_excluded_tool_names(
-            excluded_tool_names, allow_raw_web_tools=allow_raw_web_tools
-        )
+        excluded_tool_names = ordinary_excluded_tool_names(excluded_tool_names)
 
         internal_tools = (
             self._internal_tools_for_binding(
@@ -737,7 +734,6 @@ class BaseAgent(ABC):
                 internal_tools=internal_tools,
                 allowlist=self._get_allowlist(),
                 excluded_tool_names=excluded_tool_names,
-                allow_raw_web_tools=allow_raw_web_tools,
             )
             remote_tools = self._loaded_client_tools(
                 remote_tools,

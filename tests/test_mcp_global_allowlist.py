@@ -3,7 +3,11 @@
 import json
 from pathlib import Path
 
-GLOBAL_DEFAULT_SERVERS = {"widgets", "time", "brave_image_search"}
+import pytest
+
+from app.ai.mcp_integration import MCPManager
+
+GLOBAL_DEFAULT_SERVERS = {"widgets", "time"}
 MACHINE_SPECIFIC_SERVERS = ("desktop-commander", "mcp-server-for-revit", "excel")
 
 
@@ -24,17 +28,13 @@ def test_machine_specific_servers_are_not_in_the_server_config():
         assert name not in servers
 
 
-def test_brave_image_search_is_a_reserved_managed_server():
-    from app.ai.mcp_integration import MCPManager
-
-    assert "brave_image_search" in MCPManager.DEFAULT_SERVERS
-
-
-def test_the_servers_own_web_search_is_no_mcp_server():
-    """The name is free again: a deployment may add Tavily's official server under it."""
-    from app.ai.mcp_integration import MCPManager
-
-    assert "tavily" not in _load_config()["servers"]
-    assert "tavily" not in MCPManager.DEFAULT_SERVERS
+@pytest.mark.parametrize(
+    ("server", "script"),
+    [("tavily", "tavily_server.py"), ("brave_image_search", "brave_image_search_server.py")],
+)
+def test_the_application_s_own_web_providers_are_no_mcp_servers(server, script):
+    """The names are free again: a deployment may add a provider's official server."""
+    assert server not in _load_config()["servers"]
+    assert server not in MCPManager.DEFAULT_SERVERS
     root = Path(__file__).resolve().parents[1]
-    assert not (root / "app" / "ai" / "mcp_servers" / "tavily_server.py").exists()
+    assert not (root / "app" / "ai" / "mcp_servers" / script).exists()

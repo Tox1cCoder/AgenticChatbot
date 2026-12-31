@@ -117,26 +117,6 @@ def test_a_caller_supplied_exclusion_is_merged_not_replaced(monkeypatch):
     assert {tool.name for tool in tools} == {"web_search", "tool_search"}
 
 
-def test_an_authorized_diagnostic_caller_can_bind_the_raw_tools(monkeypatch):
-    """Provider debugging needs the real tool. The opt-in is an explicit
-    keyword only server code can pass — never a request field."""
-    from app.core.config import settings
-
-    monkeypatch.setattr(
-        settings, "mcp_tool_search_pinned_tools", ["tavily::tavily_search"], raising=False
-    )
-
-    tools = build_deferred_tool_list(
-        conversation_id="conversation-1",
-        agent_key="search",
-        mcp_manager=_manager(tavily_search="tavily"),
-        all_mcp_tools=_tools("tavily_search"),
-        allow_raw_web_tools=True,
-    )
-
-    assert "tavily_search" in {tool.name for tool in tools}
-
-
 def test_the_search_agent_no_longer_requires_a_time_pin():
     """The server injects the current date into the prompt and the Python
     normalizer anchors every search, so a time tool round trip before searching

@@ -2,7 +2,6 @@ import asyncio
 import hashlib
 import json
 import logging
-import os
 import re
 import sys
 from collections.abc import Iterable
@@ -79,7 +78,7 @@ _SERVER_MCP_ORIGIN = "server_mcp"
 class MCPManager:
     """Manages MCP server connections and tool loading"""
 
-    DEFAULT_SERVERS = {"calculator", "time", "widgets", "brave_image_search"}
+    DEFAULT_SERVERS = {"calculator", "time", "widgets"}
 
     def __init__(self, config_path: str | None = None):
         """
@@ -250,9 +249,6 @@ class MCPManager:
         )
 
     async def initialize(self) -> None:
-        if settings.brave_search_api_key:
-            os.environ["BRAVE_SEARCH_API_KEY"] = settings.brave_search_api_key
-
         self.config = self._load_config()
         server_config = self._build_server_config()
 

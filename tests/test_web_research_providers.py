@@ -1,44 +1,23 @@
 from __future__ import annotations
 
 import asyncio
-import json
-from pathlib import Path
+from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from app.ai.web_research.contracts import ResearchRequest
-from app.ai.web_research.providers import (
-    BraveImageSearchProvider,
-    ProviderFailure,
-)
-
-FIXTURES = Path(__file__).parent / "fixtures" / "web_research"
+from app.ai.web_research.providers import ProviderFailure, brave_providers
+from tests.brave_support import KEY, Brave, answer, recorded, result
 
 T1_IMAGE_QUERY = "T1 League of Legends current roster full team official team photo"
+SECRET = "sk-in-the-provider-text"
 
 
-class _Tool:
-    """Records every call and replays payloads in order.
-
-    The last payload repeats, so a single-payload construction behaves exactly
-    like the one-shot double this replaced. An ``Exception`` payload is raised
-    rather than returned, which is how a failing supplemental probe is staged.
-    """
-
-    def __init__(self, *payloads: object) -> None:
-        self.payloads = list(payloads)
-        self.calls: list[dict] = []
-
-    async def ainvoke(self, args: dict) -> str:
-        self.calls.append(args)
-        payload = self.payloads[min(len(self.calls) - 1, len(self.payloads) - 1)]
-        if isinstance(payload, Exception):
-            raise payload
-        return json.dumps(payload)
-
-
-def _json(name: str) -> dict:
-    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+def _mixed_then_official() -> Brave:
+    return Brave(
+        recorded("brave_images_mixed_domains.json"), recorded("brave_images_t1_official.json")
+    )
 
 
 def _t1_request(**overrides) -> ResearchRequest:
@@ -52,30 +31,6 @@ def _t1_request(**overrides) -> ResearchRequest:
     return ResearchRequest(**payload)
 
 
-def _image(**overrides) -> dict:
-    payload = {
-        "url": "https://imgs.search.brave.com/thumb/ELIDED",
-        "provider": "brave_image_search",
-        "result_rank": 1,
-        "confidence": "high",
-        "source_url": "https://t1.gg/en/news/one",
-        "thumbnail_url": "https://imgs.search.brave.com/thumb/ELIDED",
-        "original_image_url": "https://cdn.t1.gg/one.jpg",
-        "title": "One",
-        "source_domain": "t1.gg",
-        "width": 1200,
-        "height": 675,
-        "thumbnail_width": 500,
-        "thumbnail_height": 281,
-    }
-    payload.update(overrides)
-    return payload
-
-
-def _payload(*images: dict) -> dict:
-    return {"provider": "brave_image_search", "images": list(images), "total_results": len(images)}
-
-
 @pytest.mark.asyncio
 async def test_brave_adapter_returns_provider_neutral_candidates() -> None:
     request = ResearchRequest(
@@ -85,13 +40,13 @@ async def test_brave_adapter_returns_provider_neutral_candidates() -> None:
         image_query="version 9.2 interface",
     )
 
-    payload = _json("brave_images_success.json")
+    payload = recorded("brave_images_success.json")
 
-    images = await BraveImageSearchProvider(_Tool(payload)).search(request)
+    images = await Brave(payload).provider().search(request)
 
-    assert [image.provider for image in images] == ["brave"] * len(payload["images"])
+    assert [image.provider for image in images] == ["brave"] * len(payload["results"])
     assert [image.source_url for image in images] == [
-        raw["source_url"] for raw in payload["images"]
+        raw["url"] for raw in payload["results"]
     ]
     assert [image.rank for image in images] == [1, 2, 3]
 
@@ -100,21 +55,22 @@ async def test_brave_adapter_returns_provider_neutral_candidates() -> None:
 async def test_brave_forwards_locale_and_enforces_domain_restrictions() -> None:
     """The model supplied both; neither used to reach the provider."""
 
-    tool = _Tool(_json("brave_images_mixed_domains.json"), _json("brave_images_t1_official.json"))
+    brave = _mixed_then_official()
 
-    images = await BraveImageSearchProvider(tool).search(
+    images = await brave.provider().search(
         # Deliberately written as a URL, because that is what a model sends.
         _t1_request(locale="vi-VN", include_domains=("https://T1.gg/",))
     )
 
-    assert tool.calls[0] == {
-        "query": T1_IMAGE_QUERY,
-        "count": 10,
+    assert brave.calls[0] == {
+        "q": T1_IMAGE_QUERY,
+        "count": "10",
         "safesearch": "strict",
+        "spellcheck": "true",
         "country": "VN",
         "search_lang": "vi",
     }
-    assert tool.calls[1]["query"].endswith(" site:t1.gg")
+    assert brave.calls[1]["q"].endswith(" site:t1.gg")
     assert {image.source_domain for image in images} == {"t1.gg", "www.t1.gg"}
     assert all("reddit.com" not in image.source_url for image in images)
     assert all("dotesports.com" not in image.source_url for image in images)
@@ -122,9 +78,9 @@ async def test_brave_forwards_locale_and_enforces_domain_restrictions() -> None:
 
 @pytest.mark.asyncio
 async def test_brave_preserves_provider_quality_metadata() -> None:
-    tool = _Tool(_json("brave_images_mixed_domains.json"), _json("brave_images_t1_official.json"))
+    brave = _mixed_then_official()
 
-    images = await BraveImageSearchProvider(tool).search(
+    images = await brave.provider().search(
         _t1_request(include_domains=("t1.gg",))
     )
     official = next(image for image in images if image.source_domain == "www.t1.gg")
@@ -136,28 +92,28 @@ async def test_brave_preserves_provider_quality_metadata() -> None:
 
 @pytest.mark.asyncio
 async def test_brave_makes_at_most_one_probe_against_the_first_allowed_domain() -> None:
-    tool = _Tool(_json("brave_images_mixed_domains.json"), _json("brave_images_t1_official.json"))
+    brave = _mixed_then_official()
 
-    await BraveImageSearchProvider(tool).search(
+    await brave.provider().search(
         _t1_request(
             include_domains=("t1.gg", "lolesports.com", "x.com", "fourth.test"),
         )
     )
 
-    assert len(tool.calls) == 2
-    assert tool.calls[1]["query"] == f"{T1_IMAGE_QUERY} site:t1.gg"
+    assert len(brave.calls) == 2
+    assert brave.calls[1]["q"] == f"{T1_IMAGE_QUERY} site:t1.gg"
 
 
 @pytest.mark.asyncio
 async def test_brave_accepts_a_subdomain_of_an_allowed_host() -> None:
-    tool = _Tool(
-        _payload(
-            _image(source_url="https://shop.t1.gg/merch", source_domain="shop.t1.gg"),
-            _image(source_url="https://nott1.gg/page", source_domain="nott1.gg", result_rank=2),
+    brave = Brave(
+        answer(
+            result(url="https://shop.t1.gg/merch", meta_url={"hostname": "shop.t1.gg"}),
+            result(url="https://nott1.gg/page", meta_url={"hostname": "nott1.gg"}),
         )
     )
 
-    images = await BraveImageSearchProvider(tool).search(_t1_request(include_domains=("t1.gg",)))
+    images = await brave.provider().search(_t1_request(include_domains=("t1.gg",)))
 
     assert [image.source_domain for image in images] == ["shop.t1.gg"]
 
@@ -166,9 +122,9 @@ async def test_brave_accepts_a_subdomain_of_an_allowed_host() -> None:
 async def test_brave_deduplicates_repeats_preserving_first_provider_order() -> None:
     """The broad call and the probe overlap; the overlap must not double up."""
 
-    tool = _Tool(_json("brave_images_mixed_domains.json"), _json("brave_images_t1_official.json"))
+    brave = _mixed_then_official()
 
-    images = await BraveImageSearchProvider(tool).search(_t1_request(include_domains=("t1.gg",)))
+    images = await brave.provider().search(_t1_request(include_domains=("t1.gg",)))
     keys = [(image.source_url, image.image_url) for image in images]
 
     assert len(keys) == len(set(keys))
@@ -177,77 +133,79 @@ async def test_brave_deduplicates_repeats_preserving_first_provider_order() -> N
 
 @pytest.mark.asyncio
 async def test_a_failed_probe_does_not_erase_already_allowed_results() -> None:
-    tool = _Tool(
-        _json("brave_images_mixed_domains.json"),
-        ProviderFailure("rate_limited", provider="brave", retryable=True),
+    brave = Brave(
+        recorded("brave_images_mixed_domains.json"),
+        httpx.Response(429, json={}),
     )
 
-    images = await BraveImageSearchProvider(tool).search(_t1_request(include_domains=("t1.gg",)))
+    images = await brave.provider().search(_t1_request(include_domains=("t1.gg",)))
 
     assert [image.source_domain for image in images] == ["t1.gg"]
 
 
 @pytest.mark.asyncio
 async def test_a_first_call_failure_still_raises() -> None:
-    tool = _Tool(ProviderFailure("rate_limited", provider="brave", retryable=True))
+    brave = Brave(httpx.Response(429, json={}))
 
     with pytest.raises(ProviderFailure):
-        await BraveImageSearchProvider(tool).search(_t1_request(include_domains=("t1.gg",)))
+        await brave.provider().search(_t1_request(include_domains=("t1.gg",)))
 
 
 @pytest.mark.asyncio
 async def test_without_include_domains_the_adapter_makes_exactly_one_call() -> None:
-    tool = _Tool(_json("brave_images_mixed_domains.json"))
+    brave = Brave(recorded("brave_images_mixed_domains.json"))
 
-    images = await BraveImageSearchProvider(tool).search(_t1_request())
+    images = await brave.provider().search(_t1_request())
 
-    assert len(tool.calls) == 1
-    assert "site:" not in tool.calls[0]["query"]
+    assert len(brave.calls) == 1
+    assert "site:" not in brave.calls[0]["q"]
     assert len(images) == 4
 
 
 @pytest.mark.asyncio
 async def test_a_full_allowed_result_set_skips_the_probe() -> None:
-    tool = _Tool(
-        _payload(
+    brave = Brave(
+        answer(
             *(
-                _image(
-                    source_url=f"https://t1.gg/en/news/{index}",
-                    original_image_url=f"https://cdn.t1.gg/{index}.jpg",
-                    result_rank=index,
+                result(
+                    url=f"https://t1.gg/en/news/{index}",
+                    properties={"url": f"https://cdn.t1.gg/{index}.jpg"},
                 )
                 for index in range(1, 11)
             )
         )
     )
 
-    images = await BraveImageSearchProvider(tool).search(_t1_request(include_domains=("t1.gg",)))
+    images = await brave.provider().search(_t1_request(include_domains=("t1.gg",)))
 
-    assert len(tool.calls) == 1
+    assert len(brave.calls) == 1
     assert len(images) == 10
 
 
 @pytest.mark.asyncio
 async def test_an_unparseable_locale_forwards_no_locale_arguments() -> None:
-    tool = _Tool(_json("brave_images_mixed_domains.json"))
+    brave = Brave(recorded("brave_images_mixed_domains.json"))
 
-    await BraveImageSearchProvider(tool).search(_t1_request(locale="klingon"))
+    await brave.provider().search(_t1_request(locale="klingon"))
 
-    assert "country" not in tool.calls[0]
-    assert "search_lang" not in tool.calls[0]
+    assert "country" not in brave.calls[0]
+    assert "search_lang" not in brave.calls[0]
 
 
 @pytest.mark.asyncio
 async def test_provider_cancellation_is_not_normalized_as_a_failure() -> None:
-    class Blocking:
-        async def ainvoke(self, _args: dict) -> str:
-            await asyncio.Event().wait()
-            return "{}"
+    asked = asyncio.Event()
 
-    task = asyncio.create_task(
-        BraveImageSearchProvider(Blocking()).search(_t1_request())
-    )
-    await asyncio.sleep(0)
+    class Blocking(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            asked.set()
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    provider = Brave().provider()
+    provider.transport = Blocking()
+    task = asyncio.create_task(provider.search(_t1_request()))
+    await asked.wait()
     task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
@@ -255,42 +213,142 @@ async def test_provider_cancellation_is_not_normalized_as_a_failure() -> None:
 
 
 @pytest.mark.asyncio
-async def test_malformed_payload_has_a_bounded_failure() -> None:
+@pytest.mark.parametrize(
+    "reply",
+    [["not", "an", "object"], httpx.Response(200, text="<html>"), {"results": "none"}],
+    ids=["a_list", "no_json", "no_result_list"],
+)
+async def test_a_malformed_answer_is_a_bounded_failure(reply) -> None:
     with pytest.raises(ProviderFailure) as raised:
-        await BraveImageSearchProvider(_Tool(["not", "an", "object"])).search(_t1_request())
+        await Brave(reply).provider().search(_t1_request())
 
     assert raised.value.code == "invalid_response"
     assert raised.value.retryable is False
 
 
 @pytest.mark.asyncio
+async def test_an_answer_without_results_is_no_failure() -> None:
+    assert await Brave(answer()).provider().search(_t1_request()) == ()
+    assert await Brave({"type": "images"}).provider().search(_t1_request()) == ()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("payload", "code", "retryable"),
+    ("reply", "code", "retryable"),
     [
-        # brave_image_search_server._error vocabulary.
-        ({"error": "HTTP 503", "error_type": "upstream", "retryable": True}, "upstream", True),
-        ({"error": "HTTP 429", "error_type": "rate_limit", "retryable": True}, "rate_limit", True),
-        (
-            {"error": "HTTP 401", "error_type": "authentication", "retryable": False},
-            "authentication",
-            False,
-        ),
-        # No declared flag: the code decides.
-        ({"error": "slow", "error_type": "timeout"}, "timeout", True),
-        # A code outside ResearchFailure's pattern must not crash the search.
-        ({"error": "x", "error_type": "Rate-Limit Hit"}, "rate_limit_hit", False),
+        (httpx.Response(400, text=SECRET), "invalid_request", False),
+        (httpx.Response(401, text=SECRET), "authentication", False),
+        (httpx.Response(403, text=SECRET), "subscription", False),
+        (httpx.Response(404, text=SECRET), "invalid_request", False),
+        (httpx.Response(422, text=SECRET), "invalid_request", False),
+        (httpx.Response(429, text=SECRET), "rate_limit", True),
+        (httpx.Response(418, text=SECRET), "provider_error", False),
+        (httpx.Response(503, text=SECRET), "upstream", True),
+        (httpx.ReadTimeout(SECRET), "timeout", True),
+        (httpx.ConnectError(SECRET), "transport", True),
     ],
 )
-async def test_provider_error_payloads_keep_the_servers_retryable_signal(
-    payload: dict, code: str, retryable: bool
+async def test_a_failure_keeps_its_kind_and_not_the_provider_s_words(
+    reply, code: str, retryable: bool
 ) -> None:
-    """The server states ``retryable``; ignoring it disabled retry and the breaker."""
+    """Retry and the circuit breaker follow ``retryable``."""
+    with pytest.raises(ProviderFailure) as raised:
+        await Brave(reply).provider().search(_t1_request())
+
+    assert (raised.value.code, raised.value.retryable) == (code, retryable)
+    assert SECRET not in str(raised.value) and KEY not in str(raised.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("code", "remaining", "reset", "retry_after", "retryable"),
+    [
+        ("RATE_LIMITED", "0, 14523", "1, 3600", 1, True),
+        ("RATE_LIMITED", "0", "soon", None, True),
+        ("QUOTA_LIMITED", "0, 0", "1, 3600", None, False),
+    ],
+)
+async def test_a_short_rate_limit_says_when_to_ask_again_and_a_spent_quota_does_not(
+    code, remaining, reset, retry_after, retryable
+) -> None:
+    refused = httpx.Response(
+        429,
+        json={"error": {"code": code}},
+        headers={"X-RateLimit-Remaining": remaining, "X-RateLimit-Reset": reset},
+    )
 
     with pytest.raises(ProviderFailure) as raised:
-        await BraveImageSearchProvider(_Tool(payload)).search(_t1_request())
+        await Brave(refused).provider().search(_t1_request())
 
-    assert raised.value.code == code
+    assert raised.value.retry_after_seconds == retry_after
     assert raised.value.retryable is retryable
+
+
+@pytest.mark.asyncio
+async def test_the_key_travels_in_its_header_only() -> None:
+    brave = Brave()
+
+    await brave.provider().search(_t1_request())
+
+    (request,) = brave.asked
+    assert request.url.copy_with(query=None) == "https://api.search.brave.com/res/v1/images/search"
+    assert request.headers["X-Subscription-Token"] == KEY
+    assert KEY not in str(request.url)
+
+
+@pytest.mark.asyncio
+async def test_a_deployment_can_lower_the_number_of_results_and_set_the_timeout() -> None:
+    brave = Brave()
+
+    await brave.provider(max_count=4, timeout=1.5).search(_t1_request())
+
+    assert brave.calls[0]["count"] == "4"
+    assert brave.asked[0].extensions["timeout"]["read"] == 1.5
+
+
+@pytest.mark.asyncio
+async def test_an_image_is_attributed_to_its_page_and_measured_only_by_whole_numbers() -> None:
+    brave = Brave(
+        answer(
+            result(meta_url=None, title=None),
+            result(url=None),
+            result(thumbnail=None, properties=None),
+            "not a result",
+            result(
+                url="https://t1.gg/en/news/two",
+                thumbnail=None,
+                properties={"url": "https://cdn.t1.gg/two.jpg", "width": "wide", "height": 700},
+            ),
+        )
+    )
+
+    first, second = await brave.provider().search(_t1_request())
+
+    assert (first.source_url, first.source_domain) == ("https://t1.gg/en/news/one", "t1.gg")
+    assert (first.title, first.description) == (None, "t1.gg")
+    assert (second.rank, second.width, second.height) == (5, None, 700)
+    assert (second.image_url, second.preview_url) == ("https://cdn.t1.gg/two.jpg", None)
+
+
+@pytest.mark.parametrize(
+    ("settings", "allowlist", "offered"),
+    [
+        ({"brave_search_api_key": KEY}, [], True),
+        ({"brave_search_api_key": KEY}, ["brave_image_search", "widgets"], True),
+        ({"brave_search_api_key": KEY}, ["tavily"], False),
+        ({"brave_search_api_key": KEY, "web_research_brave_enabled": False}, [], False),
+        ({"brave_search_api_key": ""}, [], False),
+        ({}, [], False),
+    ],
+)
+def test_image_search_needs_a_key_a_switch_and_the_agent_s_permission(
+    settings, allowlist, offered
+) -> None:
+    providers = brave_providers(
+        SimpleNamespace(**settings), health_key="brave:test", allowlist=allowlist
+    )
+
+    assert bool(providers) is offered
 
 
 @pytest.mark.asyncio
@@ -301,22 +359,22 @@ async def test_the_probe_uses_the_bare_host_not_the_www_form() -> None:
     form would ask Brave for less than the request actually allows.
     """
 
-    tool = _Tool(_json("brave_images_mixed_domains.json"), _json("brave_images_t1_official.json"))
+    brave = _mixed_then_official()
 
-    await BraveImageSearchProvider(tool).search(
+    await brave.provider().search(
         _t1_request(include_domains=("https://www.T1.gg/",))
     )
 
-    assert tool.calls[1]["query"] == f"{T1_IMAGE_QUERY} site:t1.gg"
+    assert brave.calls[1]["q"] == f"{T1_IMAGE_QUERY} site:t1.gg"
 
 
 @pytest.mark.asyncio
 async def test_a_batched_target_request_skips_the_supplemental_domain_probe() -> None:
     """One target is one provider attempt; the probe would double every batch."""
 
-    tool = _Tool(_json("brave_images_mixed_domains.json"), _json("brave_images_t1_official.json"))
+    brave = _mixed_then_official()
 
-    images = await BraveImageSearchProvider(tool).search(
+    images = await brave.provider().search(
         _t1_request(
             locale="vi-VN",
             include_domains=("t1.gg",),
@@ -324,7 +382,7 @@ async def test_a_batched_target_request_skips_the_supplemental_domain_probe() ->
         )
     )
 
-    assert len(tool.calls) == 1
-    assert tool.calls[0]["country"] == "VN"
+    assert len(brave.calls) == 1
+    assert brave.calls[0]["country"] == "VN"
     assert images, "strict domain filtering still keeps the allowed results"
     assert all(image.source_domain in {"t1.gg", "www.t1.gg"} for image in images)

@@ -335,27 +335,13 @@ class Settings(BaseSettings):
     )
 
     # Brave Image Search budget/safety limits (operational, not behavior hardcoding)
-    brave_image_search_default_count: int = Field(
-        default=12,
-        description=(
-            "Default number of image results requested from Brave Image Search. "
-            "Confidence tiering, the recency window and deduplication all cut this "
-            "pool before two survivors are chosen, so a thin pool collapses to none. "
-            "Results are private to the server and never reach the model, so a larger "
-            "pool costs one response body and no tokens."
-        ),
-    )
     brave_image_search_max_count: int = Field(
         default=20,
-        description="Hard cap on image results returned per Brave Image Search call.",
+        description="Most image results one Brave image search asks for. The search wants 10.",
     )
     brave_image_search_timeout_seconds: float = Field(
         default=2.5,
         description="Brave image search request timeout.",
-    )
-    brave_image_search_default_safesearch: str = Field(
-        default="strict",
-        description="Default Brave safesearch level. Brave supports 'off' and 'strict'.",
     )
 
     # Tavily retrieval budget/safety limits (operational, not behavior hardcoding)
@@ -1922,6 +1908,13 @@ class Settings(BaseSettings):
             "with TAVILY_API_KEY configured."
         ),
     )
+    web_research_brave_enabled: bool = Field(
+        default=True,
+        description=(
+            "Whether web_search may look for images with Brave. False keeps it off even "
+            "with BRAVE_SEARCH_API_KEY configured."
+        ),
+    )
     web_research_max_candidate_pool: int = Field(default=8, ge=1, le=12)
     #: Candidates one session retains across all its image searches. The
     #: active vision window is a small slice of this; the rest stay ranked
@@ -2053,7 +2046,6 @@ class Settings(BaseSettings):
         "celery_worker_soft_time_limit",
         "celery_broker_health_check_interval",
         "celery_broker_visibility_timeout",
-        "brave_image_search_default_count",
         "brave_image_search_max_count",
         "conversation_summary_timeout_seconds",
         "conversation_summary_max_attempts",
@@ -2092,17 +2084,6 @@ class Settings(BaseSettings):
         if v <= 0:
             raise ValueError("Value must be positive")
         return v
-
-    @field_validator("brave_image_search_default_safesearch", mode="before")
-    @classmethod
-    def _validate_brave_safesearch(cls, v: str) -> str:
-        allowed = {"off", "strict"}
-        value = str(v).strip().lower()
-        if value not in allowed:
-            raise ValueError(
-                f"brave_image_search_default_safesearch must be one of {sorted(allowed)}"
-            )
-        return value
 
     @field_validator(
         "tavily_search_max_results",
