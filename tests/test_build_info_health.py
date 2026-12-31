@@ -124,24 +124,27 @@ def test_build_sha_is_unknown_not_an_error_without_env_or_git(monkeypatch, tmp_p
     assert info == {"build_sha": "unknown", "build_source": "unknown"}
 
 
-def test_canonical_health_reports_the_build(monkeypatch):
+def test_canonical_health_reports_the_build(monkeypatch, create_server_app):
     monkeypatch.setenv("BUILD_SHA", "abc1234")
     build_info.resolve_build_info.cache_clear()
 
-    from app.main import app, settings
+    from app.core.config import settings
 
     monkeypatch.setattr(settings, "background_chat_enabled", False)
 
-    body = TestClient(app).get("/health").json()
+    body = TestClient(create_server_app()).get("/health").json()
 
     assert body["status"] == "healthy"
     assert body["build_sha"] == "abc1234"
     assert body["build_source"] == "env"
 
 
-def test_canonical_health_requires_checkpoints_when_background_chat_is_enabled(monkeypatch):
-    from app.main import app, settings
+def test_canonical_health_requires_checkpoints_when_background_chat_is_enabled(
+    monkeypatch, create_server_app
+):
+    from app.core.config import settings
 
+    app = create_server_app()
     monkeypatch.setattr(settings, "background_chat_enabled", True)
     monkeypatch.setattr(app.state, "checkpoints_ready", False, raising=False)
 

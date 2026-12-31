@@ -458,17 +458,16 @@ def create_app() -> FastAPI:
     app.include_router(chat_images_router)
     app.include_router(web_images_router)
     app.include_router(widgets_router)
+    app.add_api_route("/", root, methods=["GET"])
+    app.add_api_route("/health", health_check, methods=["GET"])
+    app.add_api_route("/health/celery", health_check_celery, methods=["GET"])
+    app.add_api_route("/health/redis", health_check_redis, methods=["GET"])
+    app.add_api_route("/health/qdrant", health_check_qdrant, methods=["GET"])
+    app.add_api_route("/health/all", health_check_all, methods=["GET"])
 
     return app
 
 
-# Create the FastAPI app instance
-app = create_app()
-
-engine = get_engine()
-
-
-@app.get("/")
 async def root():
     """Root endpoint"""
     return {
@@ -479,7 +478,6 @@ async def root():
     }
 
 
-@app.get("/health")
 async def health_check(request: Request):
     """Basic health check, including the build this process is running.
 
@@ -587,24 +585,20 @@ def _probe_qdrant() -> dict[str, Any]:
             client.close()
 
 
-@app.get("/health/celery")
 async def health_check_celery():
     """Check Celery worker health"""
     return await asyncio.to_thread(_probe_celery)
 
 
-@app.get("/health/redis")
 async def health_check_redis():
     """Check Redis connection health"""
     return await asyncio.to_thread(_probe_redis)
 
 
-@app.get("/health/qdrant")
 async def health_check_qdrant():
     return await asyncio.to_thread(_probe_qdrant)
 
 
-@app.get("/health/all")
 async def health_check_all():
     """Check health of all services"""
     timestamp = datetime.now(UTC).isoformat()
@@ -631,6 +625,10 @@ async def health_check_all():
         },
         "message": ("All services healthy" if all_healthy else "One or more services unhealthy"),
     }
+
+
+app = create_app()
+engine = get_engine()
 
 
 if __name__ == "__main__":
