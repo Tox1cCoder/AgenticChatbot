@@ -168,3 +168,37 @@ async def test_a_failed_write_todos_call_does_not_mark_later_calls_failed(monkey
     statuses = [(message.tool_call_id, message.status) for message in outcome.tool_messages]
     assert statuses == [("call-1", "error"), ("call-2", "success")]
     assert outcome.had_error is True
+
+
+@pytest.mark.asyncio
+async def test_a_refused_plan_edit_is_an_error_and_not_an_applied_action():
+    """The rubric grades, and the phase moves, on what the plan says was applied."""
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+    todo = {"id": "t1", "description": "Do it", "status": "pending", "order": 0}
+    calls = [
+        {"id": "call-1", "name": "write_todos", "args": {"action": "start_todo", "todo_id": "x"}},
+        {"id": "call-2", "name": "write_todos", "args": {"action": "add_todo", "todo": todo}},
+    ]
+
+    outcome = await workflow._planning_apply_todo_actions({"messages": [], "todos": [todo]}, calls)
+
+    assert [message.status for message in outcome.tool_messages] == ["error", "error"]
+    assert outcome.actions == ()
+    assert outcome.todos == [todo]
+    assert outcome.had_error is True
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_plan_failure_does_not_show_its_text(monkeypatch):
+    def _fail(**kwargs: Any):
+        raise RuntimeError("password=SECRET123")
+
+    monkeypatch.setattr(todo_actions, "apply_write_todos_action", _fail)
+    workflow = MultiAgentWorkflow.__new__(MultiAgentWorkflow)
+
+    outcome = await workflow._planning_apply_todo_actions(
+        {"messages": []}, [{"id": "c", "name": "write_todos", "args": {"action": "add_todo"}}]
+    )
+
+    assert "SECRET123" not in outcome.tool_messages[0].content
+    assert "RuntimeError" in outcome.tool_messages[0].content

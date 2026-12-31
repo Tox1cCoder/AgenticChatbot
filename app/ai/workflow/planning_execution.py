@@ -417,10 +417,14 @@ def collect_worker_results(
     Synthesis reads the plan in the order it was written; completion order is
     an accident of latency and would make the same plan synthesize differently
     on different runs. Results from another wave are not this dispatch's to
-    collect.
+    collect. A task that ran again after a crash counts once, with its last result.
     """
-    mine = [result for result in results if result.dispatch_id == dispatch.dispatch_id]
-    return sorted(mine, key=lambda result: result.position)
+    mine = {
+        result.position: result
+        for result in results
+        if result.dispatch_id == dispatch.dispatch_id
+    }
+    return [mine[position] for position in sorted(mine)]
 
 
 class PlanningWorkerRuntime:

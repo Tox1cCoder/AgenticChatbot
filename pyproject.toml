@@ -74,6 +74,8 @@ dependencies = [
 
     # Document Processing (PDF/DOCX/PPTX/HTML go through MinerU, run as a
     # separate CLI or service, so their parser libraries are not declared here)
+    # Pattern search in documents: ``re`` cannot be stopped once it backtracks.
+    "regex>=2024.5.15",
     "openpyxl>=3.1.2",
     "Pillow>=10.0.0",
     

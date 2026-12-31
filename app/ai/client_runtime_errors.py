@@ -5,6 +5,7 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from app.core.background_context import current_lease
+from app.core.mcp_adapter_utils import FailedToolContent, failed_text
 from app.schemas.runtime_protocol import (
     RUNTIME_ERROR_NOT_STARTED,
     RUNTIME_ERROR_REQUEST_REJECTED,
@@ -62,15 +63,15 @@ class ClientRuntimeToolError(RuntimeError):
         self.context = context
 
 
-def not_sent(message: str) -> str:
+def not_sent(message: str) -> FailedToolContent:
     """Answer a call the device was never sent.
 
-    An interactive turn reads ``message`` as the tool's answer and goes on. In a
+    An interactive turn reads ``message`` as the tool's failure and goes on. In a
     background turn nobody is there to see that the device is away, so the call
     fails as one that never ran, which lets it be sent when the device is back.
     """
     if current_lease() is None:
-        return message
+        return failed_text(message)
     raise ClientRuntimeToolError(
         RuntimeErrorContext(message=message, code=RUNTIME_ERROR_NOT_STARTED)
     )

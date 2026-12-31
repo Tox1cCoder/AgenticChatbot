@@ -1,9 +1,9 @@
 from enum import Enum
-from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast
+from typing import Annotated, Any, Literal, NotRequired, Self, TypedDict, cast
 
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.models.enums import PlanLifecycle
 
@@ -360,13 +360,34 @@ class TodoAction(str, Enum):
     START_TODO = "start_todo"  # Mark a todo as in progress
 
 
+#: How many todos one plan holds.
+MAX_TODOS = 50
+
+
 class TodoItem(BaseModel):
     """Represents a todo item in the planning workflow."""
 
-    id: str = Field(..., description="Unique identifier for the todo")
-    description: str = Field(..., description="What needs to be done")
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    id: str = Field(
+        ..., min_length=1, max_length=100, description="Unique identifier for the todo"
+    )
+    description: str = Field(
+        ..., min_length=1, max_length=4000, description="What needs to be done"
+    )
     status: TodoStatus = Field(default=TodoStatus.PENDING, description="Current status of the todo")
     order: int = Field(..., description="Order/position in the todo list (0-indexed)")
+
+
+#: The one field each write_todos action works on.
+TODO_OPERANDS: dict[TodoAction, str] = {
+    TodoAction.SET_TODOS: "todos",
+    TodoAction.ADD_TODO: "todo",
+    TodoAction.UPDATE_TODO: "todo",
+    TodoAction.COMPLETE_TODO: "todo_id",
+    TodoAction.REMOVE_TODO: "todo_id",
+    TodoAction.START_TODO: "todo_id",
+}
 
 
 class WriteTodosInput(BaseModel):
@@ -374,17 +395,33 @@ class WriteTodosInput(BaseModel):
 
     action: TodoAction = Field(..., description="The action to perform")
     todos: list[TodoItem] | None = Field(
-        None, description="For SET_TODOS: the complete list of todos to set"
+        None,
+        max_length=MAX_TODOS,
+        description=(
+            "For SET_TODOS: the complete list of todos to set, each with its own id. "
+            "An empty list clears the plan."
+        ),
     )
     todo: TodoItem | None = Field(None, description="For ADD_TODO, UPDATE_TODO: the todo item")
     todo_id: str | None = Field(
         None,
+        max_length=100,
         description="For COMPLETE_TODO, REMOVE_TODO, START_TODO: the ID of the todo to modify",
     )
     reason: str | None = Field(
         None,
         description="Optional reason for the action (e.g., why skipping/completing)",
     )
+
+    @model_validator(mode="after")
+    def _has_what_the_action_needs(self) -> Self:
+        operand = TODO_OPERANDS[self.action]
+        value = getattr(self, operand)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            raise ValueError(f"{operand} is required for {self.action.value}")
+        if operand == "todos" and len({todo.id for todo in value}) < len(value):
+            raise ValueError("todos: every id must be unique")
+        return self
 
 
 # === Document Exploration Schemas for search_documents tool ===
@@ -401,15 +438,33 @@ class DocumentAction(str, Enum):
     VIEW_IMAGES = "view_images"  # Get images from a document
 
 
+#: What each search_documents action cannot run without.
+DOCUMENT_OPERANDS: dict[DocumentAction, tuple[str, ...]] = {
+    DocumentAction.READ_DOCUMENT: ("document_id",),
+    DocumentAction.SEARCH_CHUNKS: ("query",),
+    DocumentAction.GREP_DOCUMENT: ("document_id", "pattern"),
+    DocumentAction.VIEW_IMAGES: ("document_id",),
+}
+
+
 class SearchDocumentsInput(BaseModel):
     """Input schema for the search_documents tool."""
 
     action: DocumentAction = Field(..., description="The action to perform")
     document_id: str | None = Field(
-        None, description="For READ_DOCUMENT, GREP_DOCUMENT: target document ID"
+        None,
+        max_length=300,
+        description=(
+            "For READ_DOCUMENT, GREP_DOCUMENT, VIEW_IMAGES: target document ID. "
+            "For SEARCH_CHUNKS: optional, searches only that document"
+        ),
     )
-    query: str | None = Field(None, description="For SEARCH_CHUNKS: semantic search query")
-    pattern: str | None = Field(None, description="For GREP_DOCUMENT: regex pattern to search")
+    query: str | None = Field(
+        None, max_length=2000, description="For SEARCH_CHUNKS: semantic search query"
+    )
+    pattern: str | None = Field(
+        None, max_length=500, description="For GREP_DOCUMENT: regex pattern to search"
+    )
     page: int = Field(default=1, ge=1, description="Page number for SCAN_ALL or LIST_DOCUMENTS")
     page_size: int = Field(
         default=10,
@@ -429,3 +484,14 @@ class SearchDocumentsInput(BaseModel):
         description="Maximum chunks for READ_DOCUMENT or GREP_DOCUMENT",
     )
     reason: str | None = Field(None, description="Reasoning for the action (displayed to user)")
+
+    @model_validator(mode="after")
+    def _has_what_the_action_needs(self) -> Self:
+        missing = [
+            name
+            for name in DOCUMENT_OPERANDS.get(self.action, ())
+            if not (getattr(self, name) or "").strip()
+        ]
+        if missing:
+            raise ValueError(f"{self.action.value} requires {' and '.join(missing)}")
+        return self

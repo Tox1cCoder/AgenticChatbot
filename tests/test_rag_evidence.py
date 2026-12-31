@@ -627,7 +627,7 @@ async def test_search_action_emits_only_bounded_pack_and_returns_structured_arti
         retriever=SimpleNamespace(chunk_repository=None),
     )
 
-    result, action, evidence = await execute_search_documents_action(
+    result, action, evidence, _ = await execute_search_documents_action(
         rag_agent=rag_agent,
         conversation_id=str(UUID(int=9)),
         user_id="owner",
@@ -666,7 +666,7 @@ async def test_search_action_without_authoritative_allowance_fails_closed() -> N
         retriever=SimpleNamespace(chunk_repository=None),
     )
 
-    result, _, evidence = await execute_search_documents_action(
+    result, _, evidence, _ = await execute_search_documents_action(
         rag_agent=rag_agent,
         conversation_id=str(UUID(int=9)),
         user_id="owner",

@@ -278,7 +278,7 @@ async def test_execute_search_documents_action_returns_compact_error_for_unknown
 
     from app.ai.rag_tool_actions import execute_search_documents_action
 
-    result, action, evidence = await execute_search_documents_action(
+    result, action, evidence, _ = await execute_search_documents_action(
         rag_agent=SimpleNamespace(),
         conversation_id="conv-1",
         user_id="user-1",
@@ -313,7 +313,7 @@ async def test_an_unexpected_action_failure_is_compact_and_hides_the_raw_message
         )
     )
 
-    result, action, _ = await execute_search_documents_action(
+    result, action, _, _ = await execute_search_documents_action(
         rag_agent=rag_agent,
         conversation_id="conv-1",
         user_id="user-1",
@@ -347,7 +347,7 @@ async def test_list_documents_returns_one_server_bounded_page_with_total_count()
     }
     rag_agent = SimpleNamespace(list_conversation_documents=AsyncMock(return_value=documents_page))
 
-    result, action, evidence = await execute_search_documents_action(
+    result, action, evidence, _ = await execute_search_documents_action(
         rag_agent=rag_agent,
         conversation_id="conv-1",
         user_id="user-1",
@@ -390,7 +390,7 @@ async def test_list_documents_empty_page_still_returns_pagination():
         )
     )
 
-    result, _, evidence = await execute_search_documents_action(
+    result, _, evidence, _ = await execute_search_documents_action(
         rag_agent=rag_agent,
         conversation_id="conv-1",
         user_id="user-1",
@@ -434,7 +434,7 @@ async def test_retrieval_actions_reject_missing_server_scope_without_querying(
     else:
         tool_args["document_id"] = "doc-1"
 
-    result, normalized_action, evidence = await execute_search_documents_action(
+    result, normalized_action, evidence, _ = await execute_search_documents_action(
         rag_agent=rag_agent,
         conversation_id=conversation_id,
         user_id=user_id,

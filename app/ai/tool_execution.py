@@ -14,7 +14,11 @@ from langgraph.errors import GraphBubbleUp
 from pydantic import BaseModel, ValidationError
 
 from ..core.config import settings
-from ..core.mcp_adapter_utils import InvalidToolArgumentsError, prepare_mcp_arguments
+from ..core.mcp_adapter_utils import (
+    InvalidToolArgumentsError,
+    invalid_input,
+    prepare_mcp_arguments,
+)
 from ..core.rich_response import (
     GENERIC_IMAGE_ALT_TEXT,
     RichDisplayPolicy,
@@ -1672,10 +1676,7 @@ async def invoke_tool_with_policy(
             # turn; a control decision is neither broken nor the model's to see.
             raise outcome.exception
 
-        reached_tool = reached_tool or not (
-            _is_closed_send_stream(outcome.exception, policy)
-            or _arguments_were_rejected(current_tool, tool_args, outcome.exception)
-        )
+        reached_tool = reached_tool or not _is_closed_send_stream(outcome.exception, policy)
         summary = classify_tool_error(
             outcome.exception,
             tool_name=tool_name,
@@ -1777,26 +1778,6 @@ def _is_closed_send_stream(exc: BaseException, policy: ToolExecutionPolicy) -> b
     return (
         isinstance(exc, ClosedResourceError) and policy.identity.tool_origin == "server_mcp"
     )
-
-
-def _arguments_were_rejected(tool: Any, tool_args: Any, exc: BaseException) -> bool:
-    """Whether the tool's own schema refuses these arguments, so its body never ran.
-
-    The exception alone cannot say: a body may raise ``ValidationError`` too,
-    after its effect.
-    """
-    schema = getattr(tool, "args_schema", None)
-    if not (
-        isinstance(exc, ValidationError)
-        and isinstance(schema, type)
-        and issubclass(schema, BaseModel)
-    ):
-        return False
-    try:
-        schema.model_validate(tool_args)
-    except ValidationError:
-        return True
-    return False
 
 
 def _tool_invocation_kind(tool: Any) -> str:
@@ -2082,17 +2063,26 @@ def _device_binding_refusal(
 _SELF_REPAIRING_TOOLS = frozenset({"widgets::widget_create", "widgets::widget_update"})
 
 
-def _checked_schema(tool: Any) -> dict[str, Any] | None:
-    """The JSON Schema calls of ``tool`` are checked against here, if any.
-
-    A Pydantic schema is applied by the tool itself, before its body.
-    """
+def _checked_arguments(tool: Any, arguments: Any) -> Any:
+    """``arguments`` as they are sent, or :class:`InvalidToolArgumentsError`."""
     schema = getattr(tool, "args_schema", None)
-    if not isinstance(schema, dict):
-        return None
-    metadata = getattr(tool, "metadata", None)
-    qualified_id = metadata.get("qualified_tool_id") if isinstance(metadata, dict) else None
-    return None if qualified_id in _SELF_REPAIRING_TOOLS else schema
+    if isinstance(schema, dict):
+        metadata = getattr(tool, "metadata", None)
+        qualified_id = metadata.get("qualified_tool_id") if isinstance(metadata, dict) else None
+        if qualified_id in _SELF_REPAIRING_TOOLS:
+            return arguments
+        return prepare_mcp_arguments(schema, arguments or {})
+    if (
+        isinstance(schema, type)
+        and issubclass(schema, BaseModel)
+        # Such a tool words its own refusal, and gives it without running.
+        and not getattr(tool, "handle_validation_error", False)
+    ):
+        try:
+            schema.model_validate(arguments or {})
+        except ValidationError as exc:
+            raise invalid_input(exc) from None
+    return arguments
 
 
 def _argument_refusal(exc: InvalidToolArgumentsError) -> _ToolCallRefusal:
@@ -2112,13 +2102,10 @@ def refused_arguments(
     For the steps before the pipeline: such a call is never sent, so nobody is asked
     to approve it and no receipt is reserved for it.
     """
-    schema = _checked_schema(tool)
-    if schema is None:
-        return None
     name = str(tool_call.get("name") or "")
     arguments = _bind_widget_session_args(name, tool_call.get("args") or {}, conversation_id)
     try:
-        prepare_mcp_arguments(schema, arguments)
+        _checked_arguments(tool, arguments)
     except InvalidToolArgumentsError as exc:
         refusal = _argument_refusal(exc)
         content, _ = build_tool_error_payloads(
@@ -2408,10 +2395,9 @@ async def execute_tool_calls(
         tool_args = _bind_widget_session_args(tool_name or "", tool_args, conversation_id)
 
         tool, refusal = await _pre_check_tool_call(tool_call, tool_name, tool_args, context)
-        schema = None if refusal is not None else _checked_schema(tool)
-        if schema is not None:
+        if refusal is None:
             try:
-                tool_args = prepare_mcp_arguments(schema, tool_args or {})
+                tool_args = _checked_arguments(tool, tool_args)
             except InvalidToolArgumentsError as exc:
                 refusal = _argument_refusal(exc)
         if refusal is not None:

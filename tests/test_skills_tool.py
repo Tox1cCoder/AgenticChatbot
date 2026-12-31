@@ -18,6 +18,7 @@ from app.services.client_runtime_store import (
     InMemoryClientRuntimeStore,
     reset_client_runtime_store,
 )
+from tests.tool_call_support import acall_tool
 
 
 def _client_session(
@@ -98,8 +99,9 @@ async def test_activate_skill_unknown_name_returns_graceful_error(monkeypatch):
 
     tool = skills_tool.create_activate_skill_tool(user_id="user-1", device_id=device_id)
     # "find-skills" exists in this repo's skills/ folder; it must NOT resolve.
-    result = await tool.ainvoke({"skill_name": "find-skills"})
+    result, artifact = await acall_tool(tool, {"skill_name": "find-skills"})
 
+    assert artifact["status"] == "error"
     assert "not found" in result.lower()
     assert "client-skill" in result  # only this session's skills are offered
     assert dispatched == []
@@ -800,3 +802,106 @@ def test_only_unanswered_loading_calls_of_the_same_turn_are_waited_for():
     assert _pending_loading_call_ids(state, {"id": "c"}) == ["a"]
     assert _pending_loading_call_ids(state, {"id": "unknown"}) == []
     assert _pending_loading_call_ids(None, {"id": "c"}) == []
+
+
+# ---------------------------------------------------------------------------
+# Reading a skill's file: the same binding as activation, and honest failures
+# ---------------------------------------------------------------------------
+
+
+def _resource_tool(world, allowed_skill_refs=None):
+    return skills_tool.create_read_skill_resource_tool(
+        user_id=world.user_id, device_id=world.device_id, allowed_skill_refs=allowed_skill_refs
+    )
+
+
+_RESOURCE = {"skill_name": "take100", "resource_path": "references/api.md"}
+
+
+@pytest.mark.asyncio
+async def test_a_skill_file_is_read_from_the_bound_session(skill_device):
+    await skill_device.connect()
+
+    text, artifact = await acall_tool(_resource_tool(skill_device), _RESOURCE)
+
+    assert (text, artifact["result_status"]) == ("take100 instructions", "success")
+    assert skill_device.dispatched[0]["bound_session_id"] == "session-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "factory", ["create_activate_skill_tool", "create_read_skill_resource_tool"]
+)
+async def test_a_skill_bound_to_an_earlier_session_is_not_sent(skill_device, monkeypatch, factory):
+    await skill_device.connect()
+    tool = getattr(skills_tool, factory)(
+        user_id=skill_device.user_id, device_id=skill_device.device_id
+    )
+    resolve = skills_tool.resolve_runtime_skill_reference
+
+    def resolved_before_the_reconnect(**scope):
+        skill, error = resolve(**scope)
+        return skills_tool.dataclasses.replace(skill, bound_session_id="session-1"), error
+
+    monkeypatch.setattr(
+        skills_tool, "resolve_runtime_skill_reference", resolved_before_the_reconnect
+    )
+    await skill_device.connect(session_id="session-2")
+
+    text, artifact = await acall_tool(tool, _RESOURCE)
+
+    assert artifact["status"] == "error"
+    assert "session changed" in text
+    assert skill_device.dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_a_skill_file_is_not_read_when_the_device_is_away(skill_device):
+    await skill_device.connect()
+    tool = _resource_tool(skill_device)
+    reset_client_runtime_store()
+
+    _, artifact = await acall_tool(tool, _RESOURCE)
+
+    assert artifact["status"] == "error"
+    assert skill_device.dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_a_custom_agent_reads_files_only_of_the_skills_it_was_given(skill_device):
+    await skill_device.connect()
+
+    _, artifact = await acall_tool(_resource_tool(skill_device, allowed_skill_refs=[]), _RESOURCE)
+
+    assert artifact["status"] == "error"
+    assert skill_device.dispatched == []
+
+
+@pytest.mark.asyncio
+async def test_a_file_the_skill_does_not_have_is_a_failed_read(skill_device, monkeypatch):
+    await skill_device.connect()
+
+    async def refuse(**_kwargs):
+        reason = "resource_path: 'references/api.md' is not a file in this skill."
+        context = {"message": reason, "code": "INVALID_ARGUMENTS"}
+        return {"success": False, "error": reason, "error_context": context}
+
+    monkeypatch.setattr(ClientDeviceService, "dispatch_tool_call", refuse)
+
+    text, artifact = await acall_tool(_resource_tool(skill_device), _RESOURCE)
+
+    assert artifact["status"] == "error"
+    assert "not a file in this skill" in text
+
+
+@pytest.mark.asyncio
+async def test_a_blank_path_is_refused_before_it_is_sent(skill_device):
+    await skill_device.connect()
+
+    text, artifact = await acall_tool(
+        _resource_tool(skill_device), {"skill_name": "take100", "resource_path": " "}
+    )
+
+    assert artifact["rejected_before_effect"] is True
+    assert "resource_path" in text
+    assert skill_device.dispatched == []

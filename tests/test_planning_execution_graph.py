@@ -672,6 +672,23 @@ def test_collect_ignores_results_from_another_wave():
     assert [result.content for result in ordered] == ["result for t1"]
 
 
+def test_a_task_that_ran_again_after_a_resume_is_counted_once():
+    dispatch = _validate(_tool_call([_proposal("t1"), _proposal("t2")]))
+    ordered = collect_worker_results(
+        dispatch,
+        [
+            _result(dispatch.dispatch_id, "t1", 0, content="before the crash"),
+            _result(dispatch.dispatch_id, "t2", 1),
+            _result(dispatch.dispatch_id, "t1", 0, content="after the crash"),
+        ],
+    )
+
+    assert [(result.task_id, result.content) for result in ordered] == [
+        ("t1", "after the crash"),
+        ("t2", "result for t2"),
+    ]
+
+
 def test_worker_result_has_no_public_message_field():
     assert "public_messages" not in WorkerResult.model_fields
     assert "messages" not in WorkerResult.model_fields

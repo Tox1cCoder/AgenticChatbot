@@ -28,6 +28,8 @@ logger = logging.getLogger(__name__)
 class RetrievalScope:
     user_id: str
     conversation_id: UUID
+    #: Narrows a search to one of the conversation's documents.
+    document_id: UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -167,6 +169,7 @@ class RAGRetriever:
             active_generation_ids = self.chunk_repository.get_active_generation_ids_for_scope(
                 user_id=scope.user_id,
                 conversation_id=scope.conversation_id,
+                document_id=scope.document_id,
             )
         generation_ids = tuple(
             sorted(
@@ -387,6 +390,7 @@ class RAGRetriever:
                 query,
                 user_id=scope.user_id,
                 conversation_id=scope.conversation_id,
+                document_id=scope.document_id,
                 limit=lexical_limit,
             )
         except Exception:
@@ -544,6 +548,7 @@ class RAGRetriever:
             active_generation_ids = self.chunk_repository.get_active_generation_ids_for_scope(
                 user_id=scope.user_id,
                 conversation_id=scope.conversation_id,
+                document_id=scope.document_id,
             )
         generation_ids = tuple(
             self._coerce_uuid(generation_id) for generation_id in active_generation_ids

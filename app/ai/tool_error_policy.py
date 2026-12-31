@@ -8,6 +8,8 @@ from typing import Any
 from anyio import BrokenResourceError, ClosedResourceError
 from langchain_core.tools import ToolException
 
+from shared.skills.errors import INVALID_ARGUMENTS
+
 from .client_runtime_errors import (
     NEVER_RAN_CODES,
     REPORTED_FAILURE_CODES,
@@ -134,10 +136,15 @@ def classify_tool_error(
                 "Do not repeat the same call without changing inputs or choosing another tool."
             ),
         }
+        message = messages[error_type]
+        if exc.context.code == INVALID_ARGUMENTS:
+            # The device names the field and the rule, never the value. Without
+            # them the model can only guess what to correct.
+            message = _clean_text(exc) or message
         return ToolErrorSummary(
             error_type=error_type,
             failure_retryable=failure_retryable,
-            message=messages[error_type],
+            message=message,
             hint=hints[error_type],
             attempts=attempts,
         )

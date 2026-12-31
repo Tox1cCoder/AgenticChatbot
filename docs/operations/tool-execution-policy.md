@@ -84,7 +84,14 @@ Interactive turns and approvals do not depend on it.
 Legacy top-level `execution_timeout_seconds` metadata is ignored for every
 origin.
 
-## Arguments an MCP tool refuses
+## Arguments a tool refuses
+
+The application's own tools check their input the same way, against their Pydantic schema:
+a call they refuse is never put to the user, reserves no receipt and names the field and the
+rule without repeating what was sent. `search_documents` and `write_todos` are applied by the
+document and planning graphs, which check what each action needs before they retrieve anything
+or change the plan. Anywhere else those two fail instead of reporting a result.
+
 
 The arguments of an MCP or device tool are checked against its own JSON Schema before the
 call. A call that does not fit never reaches the tool, asks nobody for approval and leaves no

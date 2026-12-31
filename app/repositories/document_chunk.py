@@ -28,6 +28,10 @@ def postgres_lexical_expressions(query_text: str):
     return vector.op("@@")(tsquery), func.ts_rank_cd(vector, tsquery).label("lexical_score")
 
 
+def _only_document(document_id: Any | None) -> tuple[Any, ...]:
+    return () if document_id is None else (Document.id == document_id,)
+
+
 class DocumentChunkRepository:
     def __init__(self, session_factory):
         self.session_factory = session_factory
@@ -361,6 +365,7 @@ class DocumentChunkRepository:
         *,
         user_id: Any | None = None,
         conversation_id: Any | None = None,
+        document_id: Any | None = None,
     ) -> list[UUID]:
         if not user_id or not conversation_id:
             return []
@@ -372,6 +377,7 @@ class DocumentChunkRepository:
                 .filter(Document.conversation_id == conversation_id)
                 .filter(Conversation.owner_id == user_id)
                 .filter(DocumentIndexGeneration.status == "active")
+                .filter(*_only_document(document_id))
                 .order_by(DocumentIndexGeneration.id.asc())
                 .all()
             )
@@ -383,6 +389,7 @@ class DocumentChunkRepository:
         *,
         user_id: Any | None = None,
         conversation_id: Any | None = None,
+        document_id: Any | None = None,
         limit: int = 40,
     ) -> list[tuple[DocumentChunk, float]]:
         """Return deterministic lexical candidates from active authorized rows."""
@@ -403,6 +410,7 @@ class DocumentChunkRepository:
                 .filter(Document.conversation_id == conversation_id)
                 .filter(Conversation.owner_id == user_id)
                 .filter(DocumentIndexGeneration.status == "active")
+                .filter(*_only_document(document_id))
             )
             if db.get_bind().dialect.name == "postgresql":
                 match, score = postgres_lexical_expressions(query_text)

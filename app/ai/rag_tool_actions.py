@@ -1,18 +1,21 @@
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import re
-from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any, NamedTuple
 from uuid import UUID
 
+import regex
 from langchain_core.messages import ToolMessage
+from pydantic import ValidationError
 
 from app.ai.tool_execution import apply_tool_output_offload, build_tool_artifact
+from app.ai.tool_result_rendering import ResultStatus
 from app.ai.utils import make_json_safe
+from app.core.mcp_adapter_utils import invalid_input
 from app.observability.rag import rag_metrics
 from app.services.rag_evidence import EvidenceAssembler
 from app.services.rag_retrieval import RetrievalScope
@@ -23,12 +26,16 @@ from ..core.rich_response import (
     RichItemType,
 )
 from .rich_image_selection import apply_rich_image_selection
-from .schemas import DocumentAction
+from .schemas import DocumentAction, SearchDocumentsInput
 from .tool_error_policy import ToolErrorKind, ToolErrorSummary
 
 logger = logging.getLogger(__name__)
 
 _RAG_ACTION_TOOL_NAMES = {action.value for action in DocumentAction}
+
+_GREP_SECONDS = 1.0
+_MAX_MATCHES = 50
+_MAX_MATCH_CHARS = 200
 
 
 def fit_rag_tool_message_content(
@@ -330,6 +337,300 @@ def merge_agentic_images(
     return added
 
 
+class DocumentActionResult(NamedTuple):
+    """What one ``search_documents`` action produced.
+
+    ``evidence`` carries the structured data the UI renders directly: chunks with
+    their sources, document listings. Empty when the action has none.
+    """
+
+    text: str
+    action: str
+    evidence: dict[str, Any]
+    result_status: ResultStatus
+
+
+@dataclass(frozen=True)
+class _DocumentCall:
+    """One validated action, with the server-owned scope it may read in."""
+
+    rag_agent: Any
+    request: SearchDocumentsInput
+    conversation_id: str
+    user_id: str
+    context: dict[str, Any]
+    max_agentic_images: int
+
+    @property
+    def scope(self) -> dict[str, str]:
+        return {"user_id": self.user_id, "conversation_id": self.conversation_id}
+
+
+@dataclass
+class _Found:
+    text: str = ""
+    result_status: ResultStatus = "success"
+    evidence: dict[str, Any] = field(default_factory=dict)
+    #: Passages that become a bounded evidence pack instead of ``text``.
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+    repository: Any = None
+    retrieval_scope: RetrievalScope | None = None
+
+
+class _ActionFailedError(Exception):
+    """A failure the model is told about, as its compact error text."""
+
+    def __init__(self, kind: ToolErrorKind, message: str, hint: str) -> None:
+        super().__init__(
+            compact_rag_tool_error(error_type=kind.value, message=message, hint=hint)
+        )
+
+
+def _document_not_found() -> _ActionFailedError:
+    # The same words for a missing document and for somebody else's.
+    return _ActionFailedError(
+        ToolErrorKind.NOT_FOUND,
+        "That document was not found in this conversation, or has no readable content there.",
+        "List available documents first, then use one by its exact id.",
+    )
+
+
+def _normalized_action(raw: Any) -> str:
+    return str(getattr(raw, "value", raw) or "").strip().lower()
+
+
+def _read_request(action: str, tool_args: dict[str, Any]) -> SearchDocumentsInput:
+    """The action's operands, checked before anything is retrieved."""
+    try:
+        return SearchDocumentsInput.model_validate(
+            {
+                "action": action,
+                "document_id": _tool_document_reference(tool_args),
+                "query": tool_args.get("query"),
+                "pattern": tool_args.get("pattern"),
+                "page": _bounded_int(
+                    tool_args.get("page"), default=1, minimum=1, maximum=1_000_000
+                ),
+                "page_size": _bounded_int(
+                    tool_args.get("page_size"), default=10, minimum=1, maximum=25
+                ),
+                "start_chunk": _bounded_int(
+                    tool_args.get("start_chunk"), default=0, minimum=0, maximum=1_000_000
+                ),
+                "max_chunks": _bounded_int(
+                    tool_args.get("max_chunks"), default=8, minimum=1, maximum=20
+                ),
+            }
+        )
+    except ValidationError as exc:
+        raise _ActionFailedError(
+            ToolErrorKind.ARGUMENT,
+            str(invalid_input(exc)),
+            "Correct the named fields, then call search_documents again.",
+        ) from None
+
+
+async def _document_id(call: _DocumentCall) -> str:
+    document_id = await _resolve_document_reference(
+        rag_agent=call.rag_agent, document_ref=call.request.document_id, **call.scope
+    )
+    if not document_id:
+        raise _document_not_found()
+    return document_id
+
+
+async def _chunk_window(call: _DocumentCall) -> tuple[str, dict[str, Any]]:
+    document_id = await _document_id(call)
+    window = await call.rag_agent.get_document_chunk_window(
+        document_id,
+        **call.scope,
+        start_chunk=call.request.start_chunk,
+        max_chunks=call.request.max_chunks,
+    )
+    if not window:
+        raise _document_not_found()
+    return document_id, window
+
+
+async def _scan_all(call: _DocumentCall) -> _Found:
+    text, shown = await call.rag_agent.scan_all_documents(
+        call.conversation_id,
+        user_id=call.user_id,
+        page=call.request.page,
+        page_size=call.request.page_size,
+    )
+    return _Found(text, "success" if shown else "no_results")
+
+
+async def _list_documents(call: _DocumentCall) -> _Found:
+    listing = await call.rag_agent.list_conversation_documents(
+        call.conversation_id,
+        user_id=call.user_id,
+        page=call.request.page,
+        page_size=call.request.page_size,
+    )
+    documents, page, total = listing["documents"], listing["page"], listing["total"]
+    evidence: dict[str, Any] = {
+        "pagination": {
+            "page": page,
+            "page_size": listing["page_size"],
+            "total": total,
+            "next_page": page + 1 if page * listing["page_size"] < total else None,
+        }
+    }
+    header = f"AVAILABLE DOCUMENTS: Page {page} with {len(documents)} of {total} documents\n\n"
+    if not documents:
+        return _Found(f"{header}No documents found on this page", "no_results", evidence)
+
+    evidence["documents"] = [
+        {
+            "rank": rank,
+            "filename": document.get("filename"),
+            "document_id": document.get("document_id"),
+            "chunk_count": document.get("chunk_count"),
+        }
+        for rank, document in enumerate(documents, 1)
+    ]
+    lines = [
+        f"{row['rank']}. {row['filename']} "
+        f"(ID: {row['document_id']}, Chunks: {row['chunk_count']})\n"
+        for row in evidence["documents"]
+    ]
+    return _Found(header + "".join(lines), evidence=evidence)
+
+
+async def _read_document(call: _DocumentCall) -> _Found:
+    document_id, window = await _chunk_window(call)
+    document = {key: value for key, value in window.items() if key != "chunks"}
+    document["document_id"] = document_id
+    if call.request.document_id != document_id:
+        document["requested_reference"] = call.request.document_id
+    # The scoped window is already bounded. Do not expand its neighbors.
+    candidates = [
+        {
+            **chunk,
+            "document_id": document_id,
+            "metadata": {"next_start_chunk": window.get("next_start_chunk")},
+        }
+        for chunk in window["chunks"]
+    ]
+    return _Found(evidence={"document": document}, candidates=candidates)
+
+
+async def _grep_document(call: _DocumentCall) -> _Found:
+    pattern = _compiled(call.request.pattern or "")
+    _, window = await _chunk_window(call)
+    matches = _matches(pattern, "\n\n".join(chunk["content"] for chunk in window["chunks"]))
+    next_chunk = window.get("next_start_chunk")
+    more = f"\n[next_start_chunk={next_chunk}]" if next_chunk is not None else ""
+    if not matches:
+        return _Found(f"No matches in this part of the document.{more}", "no_results")
+
+    shown = [
+        f"{number}. {match[:_MAX_MATCH_CHARS]}{'…' if len(match) > _MAX_MATCH_CHARS else ''}\n"
+        for number, match in enumerate(matches[:_MAX_MATCHES], 1)
+    ]
+    rest = len(matches) - len(shown)
+    if rest > 0:
+        shown.append(f"\n... and {rest} more matches")
+    return _Found("MATCHES in this part of the document:\n\n" + "".join(shown) + more)
+
+
+def _compiled(pattern: str) -> Any:
+    try:
+        return regex.compile(pattern, regex.MULTILINE | regex.IGNORECASE)
+    except regex.error:
+        raise _ActionFailedError(
+            ToolErrorKind.ARGUMENT,
+            "pattern: is not a valid regular expression",
+            "Escape special characters, or search for a plain word.",
+        ) from None
+
+
+def _matches(pattern: Any, text: str) -> list[str]:
+    """Whole matches. The time limit is why this is not ``re``.
+
+    A pattern can take practically forever on a short text, and the search holds up
+    every other turn of this process.
+    """
+    try:
+        found = pattern.finditer(text, timeout=_GREP_SECONDS)
+        return [match.group(0) for match in found if match.group(0)]
+    except TimeoutError:
+        raise _ActionFailedError(
+            ToolErrorKind.ARGUMENT,
+            "pattern: took too long to match",
+            "Use a simpler pattern without nested repetition.",
+        ) from None
+
+
+async def _search_chunks(call: _DocumentCall) -> _Found:
+    document_id = await _document_id(call) if call.request.document_id else None
+    results = await call.rag_agent._search(
+        call.request.query,
+        **call.scope,
+        document_id=document_id,
+        include_evidence_metadata=True,
+    )
+    if not results:
+        return _Found("No search results found", "no_results")
+
+    try:
+        conversation_id: Any = UUID(str(call.conversation_id))
+    except ValueError:
+        conversation_id = call.conversation_id
+    attached = await _attach_chunk_images(call, results)
+    return _Found(
+        evidence={"images_attached": attached} if attached else {},
+        candidates=results,
+        repository=getattr(getattr(call.rag_agent, "retriever", None), "chunk_repository", None),
+        retrieval_scope=RetrievalScope(
+            user_id=str(call.user_id), conversation_id=conversation_id
+        ),
+    )
+
+
+async def _attach_chunk_images(call: _DocumentCall, results: list[dict[str, Any]]) -> int:
+    try:
+        images = await call.rag_agent._fetch_images_for_chunks(results, **call.scope)
+        return merge_agentic_images(
+            context=call.context,
+            new_images=images,
+            max_agentic_images=call.max_agentic_images,
+        )
+    except Exception:
+        # Images are supplementary; the chunks still answer.
+        logger.debug("search_chunks image attachment failed", exc_info=True)
+        return 0
+
+
+async def _view_images(call: _DocumentCall) -> _Found:
+    images = await call.rag_agent.get_document_images(await _document_id(call), **call.scope)
+    if not images:
+        return _Found("No images were found for that document in this conversation.", "no_results")
+
+    attached = merge_agentic_images(
+        context=call.context, new_images=images, max_agentic_images=call.max_agentic_images
+    )
+    register_document_image_candidates(context=call.context, images=images)
+    text = f"IMAGES ({len(images)} found, {attached} added to context):\n\n"
+    for number, image in enumerate(images, 1):
+        rich_id = f"(id: image:document:{image['id']}) " if image.get("id") else ""
+        caption = image.get("caption") or "No caption"
+        text += f"[{number}] {rich_id}Page {image.get('page_number', '?')}: {caption}\n"
+    return _Found(text)
+
+
+_ACTIONS: dict[DocumentAction, Callable[[_DocumentCall], Awaitable[_Found]]] = {
+    DocumentAction.SCAN_ALL: _scan_all,
+    DocumentAction.LIST_DOCUMENTS: _list_documents,
+    DocumentAction.READ_DOCUMENT: _read_document,
+    DocumentAction.SEARCH_CHUNKS: _search_chunks,
+    DocumentAction.GREP_DOCUMENT: _grep_document,
+    DocumentAction.VIEW_IMAGES: _view_images,
+}
+
+
 async def execute_search_documents_action(
     *,
     rag_agent: Any,
@@ -345,322 +646,67 @@ async def execute_search_documents_action(
     evidence_model: str = "gemini-2.5-flash",
     evidence_token_counter: Any | None = None,
     allocate_id: Callable[[], str] | None = None,
-) -> tuple[str, str, dict[str, Any]]:
-    """
-    Execute one search_documents action.
-
-    Returns: (result, normalized_action, evidence) where ``evidence`` carries
-    structured per-action data the UI can render directly (chunks with source
-    references, document listings, image listings, etc.). Empty dict when the
-    action does not produce structured evidence.
-    """
-    action_raw = tool_args.get("action")
-    if isinstance(action_raw, str):
-        action = action_raw.strip().lower()
-    elif hasattr(action_raw, "value"):
-        action = action_raw.value
-    else:
-        action = str(action_raw or "").strip().lower()
-
-    result = ""
-    evidence: dict[str, Any] = {}
-    page = _bounded_int(tool_args.get("page"), default=1, minimum=1, maximum=1_000_000)
-    page_size = _bounded_int(tool_args.get("page_size"), default=10, minimum=1, maximum=25)
-    start_chunk = _bounded_int(
-        tool_args.get("start_chunk"), default=0, minimum=0, maximum=1_000_000
-    )
-    max_chunks = _bounded_int(tool_args.get("max_chunks"), default=8, minimum=1, maximum=20)
-
-    if action in _RAG_ACTION_TOOL_NAMES and (not user_id or not conversation_id):
-        return (
-            compact_rag_tool_error(
-                error_type=ToolErrorKind.VALIDATION.value,
-                message=("search_documents requires authenticated user and conversation context."),
-                hint="Retry within the authenticated conversation that owns the documents.",
-            ),
-            action,
-            evidence,
-        )
-
-    candidates = []
-    repository = None
-    scope = None
+) -> DocumentActionResult:
+    """Execute one search_documents action within the caller's own conversation."""
+    action = _normalized_action(tool_args.get("action"))
     try:
-        if action == DocumentAction.SCAN_ALL.value:
-            if conversation_id:
-                result = await rag_agent.scan_all_documents(
-                    conversation_id,
-                    user_id=user_id,
-                    page=page,
-                    page_size=page_size,
-                )
-            else:
-                result = compact_rag_tool_error(
-                    error_type=ToolErrorKind.VALIDATION.value,
-                    message="search_documents has no conversation context to scan.",
-                    hint="Retry within an active conversation that has uploaded documents.",
-                )
-
-        elif action == DocumentAction.READ_DOCUMENT.value:
-            if not conversation_id:
-                result = compact_rag_tool_error(
-                    error_type=ToolErrorKind.VALIDATION.value,
-                    message="read_document has no conversation context.",
-                    hint="Retry within the active conversation that owns the document.",
-                )
-                return result, action, evidence
-
-            document_ref = _tool_document_reference(tool_args)
-            if document_ref:
-                document_id = await _resolve_document_reference(
-                    rag_agent=rag_agent,
-                    document_ref=document_ref,
-                    conversation_id=conversation_id,
-                    user_id=user_id,
-                )
-                if not document_id:
-                    result = compact_rag_tool_error(
-                        error_type=ToolErrorKind.NOT_FOUND.value,
-                        message=f"Document {document_ref} was not found.",
-                        hint="List available documents first, then read one by its exact id.",
-                    )
-                    return result, action, evidence
-
-                window = await rag_agent.get_document_chunk_window(
-                    document_id,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    start_chunk=start_chunk,
-                    max_chunks=max_chunks,
-                )
-                if window:
-                    # The scoped window is already bounded. Do not expand its neighbors.
-                    candidates = [
-                        {
-                            **chunk,
-                            "document_id": document_id,
-                            "metadata": {"next_start_chunk": window.get("next_start_chunk")},
-                        }
-                        for chunk in window["chunks"]
-                    ]
-                    evidence["document"] = {
-                        key: value for key, value in window.items() if key != "chunks"
-                    }
-                    evidence["document"]["document_id"] = document_id
-                    if str(document_ref) != document_id:
-                        evidence["document"]["requested_reference"] = str(document_ref)
-                else:
-                    result = compact_rag_tool_error(
-                        error_type=ToolErrorKind.NOT_FOUND.value,
-                        message=f"Document {document_id} was found but has no readable content.",
-                        hint="Try another document or use search_chunks for relevant passages.",
-                    )
-            else:
-                result = compact_rag_tool_error(
-                    error_type=ToolErrorKind.ARGUMENT.value,
-                    message="read_document requires a document_id.",
-                    hint="Provide the document_id, or list documents first to find it.",
-                )
-
-        elif action == DocumentAction.SEARCH_CHUNKS.value:
-            query = tool_args.get("query")
-            if query:
-                search_results = await rag_agent._search(
-                    query,
-                    conversation_id=conversation_id,
-                    user_id=user_id,
-                    include_evidence_metadata=True,
-                )
-                if search_results:
-                    attached_count = 0
-                    try:
-                        images_for_chunks = await rag_agent._fetch_images_for_chunks(
-                            search_results,
-                            user_id=user_id,
-                            conversation_id=conversation_id,
-                        )
-                        attached_count = merge_agentic_images(
-                            context=context,
-                            new_images=images_for_chunks,
-                            max_agentic_images=max_agentic_images,
-                        )
-                    except Exception:
-                        # Images are supplementary; the chunks still answer.
-                        logger.debug("search_chunks image attachment failed", exc_info=True)
-                        attached_count = 0
-
-                    repository = getattr(
-                        getattr(rag_agent, "retriever", None),
-                        "chunk_repository",
-                        None,
-                    )
-                    candidates = search_results
-                    try:
-                        typed_conversation_id: Any = UUID(str(conversation_id))
-                    except (TypeError, ValueError, AttributeError):
-                        typed_conversation_id = conversation_id
-                    scope = RetrievalScope(
-                        user_id=str(user_id),
-                        conversation_id=typed_conversation_id,
-                    )
-                    if attached_count:
-                        evidence["images_attached"] = attached_count
-                else:
-                    result = "No search results found"
-            else:
-                result = compact_rag_tool_error(
-                    error_type=ToolErrorKind.ARGUMENT.value,
-                    message="search_chunks requires a query.",
-                    hint="Provide a non-empty query describing what to find.",
-                )
-
-        elif action == DocumentAction.GREP_DOCUMENT.value:
-            document_id = tool_args.get("document_id")
-            pattern = tool_args.get("pattern")
-            if document_id and pattern:
-                result = await rag_agent.grep_document(
-                    document_id,
-                    pattern,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    start_chunk=start_chunk,
-                    max_chunks=max_chunks,
-                )
-            else:
-                result = compact_rag_tool_error(
-                    error_type=ToolErrorKind.ARGUMENT.value,
-                    message="grep_document requires both document_id and pattern.",
-                    hint="Provide the document_id and a valid regex pattern.",
-                )
-
-        elif action == DocumentAction.LIST_DOCUMENTS.value:
-            if conversation_id:
-                listing_page = await rag_agent.list_conversation_documents(
-                    conversation_id,
-                    user_id=user_id,
-                    page=page,
-                    page_size=page_size,
-                )
-                documents = listing_page["documents"]
-                next_page = (
-                    listing_page["page"] + 1
-                    if listing_page["page"] * listing_page["page_size"] < listing_page["total"]
-                    else None
-                )
-                evidence["pagination"] = {
-                    "page": listing_page["page"],
-                    "page_size": listing_page["page_size"],
-                    "total": listing_page["total"],
-                    "next_page": next_page,
-                }
-                if documents:
-                    result = (
-                        f"AVAILABLE DOCUMENTS: Page {listing_page['page']} with "
-                        f"{len(documents)} of {listing_page['total']} documents\n\n"
-                    )
-                    listing: list[dict[str, Any]] = []
-                    for i, doc in enumerate(documents, 1):
-                        result += (
-                            f"{i}. {doc['filename']} "
-                            f"(ID: {doc['document_id']}, "
-                            f"Chunks: {doc['chunk_count']})\n"
-                        )
-                        listing.append(
-                            {
-                                "rank": i,
-                                "filename": doc.get("filename"),
-                                "document_id": doc.get("document_id"),
-                                "chunk_count": doc.get("chunk_count"),
-                            }
-                        )
-                    evidence["documents"] = listing
-                else:
-                    result = (
-                        f"AVAILABLE DOCUMENTS: Page {listing_page['page']} with 0 of "
-                        f"{listing_page['total']} documents\n\nNo documents found on this page"
-                    )
-            else:
-                result = compact_rag_tool_error(
-                    error_type=ToolErrorKind.VALIDATION.value,
-                    message="search_documents has no conversation context.",
-                    hint="Retry within an active conversation that has uploaded documents.",
-                )
-
-        elif action == DocumentAction.VIEW_IMAGES.value:
-            document_id = tool_args.get("document_id")
-            if document_id:
-                images = await rag_agent.get_document_images(
-                    document_id,
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                )
-                if images:
-                    attached_count = merge_agentic_images(
-                        context=context,
-                        new_images=images,
-                        max_agentic_images=max_agentic_images,
-                    )
-                    register_document_image_candidates(context=context, images=images)
-                    result = f"IMAGES ({len(images)} found, {attached_count} added to context):\n\n"
-                    for i, img in enumerate(images, 1):
-                        page = img.get("page_number", "?")
-                        caption = img.get("caption") or "No caption"
-                        img_id = img.get("id")
-                        rich_id = f"image:document:{img_id}" if img_id else ""
-                        if rich_id:
-                            result += f"[{i}] (id: {rich_id}) Page {page}: {caption}\n"
-                        else:
-                            result += f"[{i}] Page {page}: {caption}\n"
-                else:
-                    result = f"No images found for document {document_id}"
-            else:
-                result = compact_rag_tool_error(
-                    error_type=ToolErrorKind.ARGUMENT.value,
-                    message="view_images requires a document_id.",
-                    hint="Provide the document_id, or list documents first to find it.",
-                )
-
-        else:
-            result = compact_rag_tool_error(
-                error_type=ToolErrorKind.VALIDATION.value,
-                message="search_documents rejected the requested action.",
-                hint="Use one of the supported document exploration actions from the tool schema.",
+        if action not in _RAG_ACTION_TOOL_NAMES:
+            raise _ActionFailedError(
+                ToolErrorKind.VALIDATION,
+                "search_documents rejected the requested action.",
+                "Use one of the supported document exploration actions from the tool schema.",
             )
-
-        if candidates:
-            assembler = EvidenceAssembler(
+        if not user_id or not conversation_id:
+            raise _ActionFailedError(
+                ToolErrorKind.VALIDATION,
+                "search_documents requires authenticated user and conversation context.",
+                "Retry within the authenticated conversation that owns the documents.",
+            )
+        request = _read_request(action, tool_args)
+        found = await _ACTIONS[request.action](
+            _DocumentCall(
+                rag_agent=rag_agent,
+                request=request,
+                conversation_id=conversation_id,
+                user_id=user_id,
+                context=context,
+                max_agentic_images=max_agentic_images,
+            )
+        )
+        if found.candidates:
+            pack = await EvidenceAssembler(
                 token_counter=evidence_token_counter,
                 provider=evidence_provider,
                 model=evidence_model,
-                repository=repository,
+                repository=found.repository,
                 metrics=rag_metrics,
                 allocate_id=allocate_id,
-            )
-            pack = await assembler.assemble_exact(
-                question or str(tool_args.get("query") or ""),
-                candidates,
+            ).assemble_exact(
+                question or request.query or "",
+                found.candidates,
                 subquestions=subquestions,
                 max_tokens=evidence_max_tokens,
-                scope=scope,
+                scope=found.retrieval_scope,
             )
-            evidence.update(pack.to_dict())
-            result = evidence["tool_text"]
-
+            found.evidence.update(pack.to_dict())
+            found.text = found.evidence["tool_text"]
+            if not found.evidence["records"]:
+                # Passages were found, and the token budget had room for none.
+                found.result_status = "partial"
+    except _ActionFailedError as exc:
+        return DocumentActionResult(str(exc), action, {}, "error")
     except Exception as exc:
         # Logged, not forwarded: a raw driver or vector-store message can carry
         # hosts, SQL, and internal ids the model has no use for.
         logger.warning("search_documents action %r failed", action, exc_info=True)
-        result = compact_rag_tool_error(
+        text = compact_rag_tool_error(
             error_type=ToolErrorKind.UNKNOWN.value,
-            message=f"search_documents {action or 'action'} failed ({type(exc).__name__}).",
+            message=f"search_documents {action} failed ({type(exc).__name__}).",
             hint="Try a different action, or answer from the evidence already gathered.",
         )
+        return DocumentActionResult(text, action, {}, "error")
 
-    reason = tool_args.get("reason", "")
-    if reason:
-        logger.debug("RAG Agentic: %s - %s", action, reason)
-
-    return result, action, evidence
+    return DocumentActionResult(found.text, action, found.evidence, found.result_status)
 
 
 @dataclass(frozen=True)
@@ -705,7 +751,7 @@ async def execute_rag_search_tool_call(
     tool_id = tool_call.get("id")
     tool_args = tool_call.get("args", {})
 
-    result, _, evidence = await execute_search_documents_action(
+    result, _, evidence, result_status = await execute_search_documents_action(
         rag_agent=rag_agent,
         conversation_id=conversation_id,
         tool_args=tool_args,
@@ -720,13 +766,7 @@ async def execute_rag_search_tool_call(
         allocate_id=allocate_id,
     )
 
-    parsed_error: dict[str, Any] | None = None
-    if isinstance(result, str):
-        with contextlib.suppress(Exception):
-            candidate = json.loads(result)
-            if isinstance(candidate, dict) and candidate.get("status") == "error":
-                parsed_error = candidate
-    error = result if parsed_error or result.startswith("Error") else None
+    failure = json.loads(result) if result_status == "error" else None
 
     if evidence.get("records") is not None:
         public_text, blob_info = result, None
@@ -755,7 +795,8 @@ async def execute_rag_search_tool_call(
         tool_name=tool_name,
         tool_args=tool_args,
         output_text=public_text,
-        error=error,
+        error=result if failure else None,
+        result_status=result_status,
     )
     if budget_omitted:
         artifact.update(
@@ -765,9 +806,9 @@ async def execute_rag_search_tool_call(
                 "original_output_chars": len(str(result or "")),
             }
         )
-    if parsed_error:
-        artifact["error_type"] = parsed_error.get("error_type")
-        artifact["retryable"] = bool(parsed_error.get("retryable"))
+    if failure:
+        artifact["error_type"] = failure["error_type"]
+        artifact["retryable"] = failure["retryable"]
     if blob_info:
         artifact.update(blob_info)
     if evidence:

@@ -1445,39 +1445,33 @@ class MultiAgentWorkflow(
         The plan-mutation rules and the todo cap live in ``todo_actions``;
         reimplementing them in the graph layer is how they would drift.
         """
+        from app.core.mcp_adapter_utils import InvalidToolArgumentsError
+
         from .todo_actions import apply_write_todos_action
 
         todos = list(state.get("todos") or [])
         current_task_index = state.get("current_task_index")
-        max_todos = getattr(settings, "max_todos_per_plan", 50)
 
         messages: list[Any] = []
         actions: list[str] = []
         had_error = False
 
         for call in calls:
-            tool_args = call.get("args") or {}
-            call_failed = False
+            status = "error"
             try:
                 todos, current_task_index, result, action = apply_write_todos_action(
                     todos=todos,
                     current_task_index=current_task_index,
-                    tool_args=tool_args,
-                    max_todos=max_todos,
+                    tool_args=call.get("args"),
                 )
                 actions.append(action)
-                if action == "set_todos" and result.startswith("Error: Plan exceeds maximum"):
-                    logger.warning(
-                        "Rejected plan with %d todos (max: %d)",
-                        len(tool_args.get("todos", []) or []),
-                        max_todos,
-                    )
+                status = "success"
+            except InvalidToolArgumentsError as exc:
+                result = f"Error: {exc}"
             except Exception as exc:  # noqa: BLE001 - reported back to the model
-                raw_action = tool_args.get("action")
-                action = getattr(raw_action, "value", raw_action)
-                result = f"Error executing {action}: {exc}"
-                call_failed = True
-                had_error = True
+                logger.warning("write_todos failed", exc_info=True)
+                result = f"Error: write_todos failed ({type(exc).__name__}). The plan is unchanged."
+            had_error = had_error or status == "error"
 
             # Per call, not the running flag: one failed call must not mark the
             # successful calls after it as errors too.
@@ -1486,7 +1480,7 @@ class MultiAgentWorkflow(
                     content=result,
                     tool_call_id=str(call.get("id") or ""),
                     name=str(call.get("name") or "write_todos"),
-                    status="error" if call_failed else "success",
+                    status=status,
                 )
             )
 

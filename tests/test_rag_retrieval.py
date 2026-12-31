@@ -315,8 +315,29 @@ def test_hybrid_search_fuses_then_reauthorizes_winners_and_preserves_raw_scores(
     assert results[0].lexical_score == 0.031
     assert results[0].fused_score < 1
     repository.search_active_lexical_for_scope.assert_called_once_with(
-        "revenue", user_id=scope.user_id, conversation_id=scope.conversation_id, limit=40
+        "revenue",
+        user_id=scope.user_id,
+        conversation_id=scope.conversation_id,
+        document_id=None,
+        limit=40,
     )
+
+
+def test_a_search_scoped_to_one_document_asks_only_for_its_chunks() -> None:
+    from app.services.rag_retrieval import RetrievalScope
+
+    chunk_id = uuid4()
+    row = _chunk(chunk_id, content="shared")
+    retriever, _, _, repository = _retriever(points=[_point(chunk_id, 0.9)], hydrated=[row])
+    scope = RetrievalScope(user_id=str(uuid4()), conversation_id=uuid4(), document_id=uuid4())
+
+    retriever.search("revenue", scope)
+
+    for read in (
+        repository.get_active_generation_ids_for_scope,
+        repository.search_active_lexical_for_scope,
+    ):
+        assert read.call_args.kwargs["document_id"] == scope.document_id
 
 
 def test_retrieval_candidate_carries_production_block_provenance() -> None:
@@ -559,6 +580,25 @@ def test_lexical_sql_excludes_other_tenants_and_retired_generations():
             user_id=owner_id,
             conversation_id=conversation_id,
         ) == [active_id]
+        for document_id, expected in (
+            (owned_document_id, [active_id]),
+            (other_document_id, []),
+            (uuid4(), []),
+        ):
+            assert (
+                repository.get_active_generation_ids_for_scope(
+                    user_id=owner_id, conversation_id=conversation_id, document_id=document_id
+                )
+                == expected
+            )
+            assert len(
+                repository.search_active_lexical_for_scope(
+                    "quarterly revenue",
+                    user_id=owner_id,
+                    conversation_id=conversation_id,
+                    document_id=document_id,
+                )
+            ) == len(expected)
         assert [
             row.id
             for row in repository.get_active_by_ids_for_scope(

@@ -33,6 +33,10 @@ _TSQUERY_JOINER = " OR "
 _LANGUAGE = literal_column("'simple'")
 
 
+class AmbiguousConversationIdError(LookupError):
+    """A shortened id that fits more than one conversation the caller may read."""
+
+
 @dataclass(frozen=True)
 class ConversationHit:
     """One matching past conversation."""
@@ -185,8 +189,8 @@ class ConversationSearchRepository(RepositorySessionMixin):
     ) -> Callable[[Session], tuple[str | None, list[TranscriptLine], int] | None]:
         def work(session: Session) -> tuple[str | None, list[TranscriptLine], int] | None:
             reachable = cls._scoped_conversations(user_id, project_id)
-            # A prefix is what the model is shown, so a prefix is what it can
-            # pass back. Ownership still comes from ``reachable``. Escaped so
+            # A search shows full ids, but a person may quote only the start of
+            # one, so a prefix is still read. Ownership still comes from ``reachable``. Escaped so
             # a ``%`` or ``_`` from the model is a literal, not a wildcard that
             # resolves to whichever conversation happens to be the only match.
             conversation = session.execute(
@@ -199,8 +203,10 @@ class ConversationSearchRepository(RepositorySessionMixin):
                 )
                 .limit(2)
             ).all()
-            if len(conversation) != 1:
+            if not conversation:
                 return None
+            if len(conversation) > 1:
+                raise AmbiguousConversationIdError
 
             resolved_id, title = conversation[0]
             total = session.execute(
@@ -262,7 +268,10 @@ class ConversationSearchRepository(RepositorySessionMixin):
         max_messages: int = 30,
         max_chars_per_message: int = 600,
     ) -> tuple[str | None, list[TranscriptLine], int] | None:
-        """A bounded transcript, or None when not reachable in this scope."""
+        """A bounded transcript, or None when not reachable in this scope.
+
+        Raises :class:`AmbiguousConversationIdError` for a prefix of several.
+        """
         return self._run(
             self._read_work(
                 user_id, project_id, conversation_id, max_messages, max_chars_per_message
@@ -294,6 +303,7 @@ def _truncate(content: str, limit: int) -> str:
 
 
 __all__ = [
+    "AmbiguousConversationIdError",
     "ConversationHit",
     "ConversationSearchRepository",
     "TranscriptLine",

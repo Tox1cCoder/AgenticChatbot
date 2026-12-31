@@ -15,6 +15,7 @@ from app.ai.tool_error_policy import FailureEffect, failure_effect
 from app.ai.workflow.middleware import SpecialistToolScope
 from app.core.background_context import acting_under
 from app.core.config import ToolExecutionPolicyMatch, ToolExecutionPolicyOverride, settings
+from app.core.mcp_adapter_utils import FailedToolContent
 from app.schemas.generation import BackgroundLease
 from app.services.tool_execution_receipt_service import MutationNotAdmitted
 
@@ -214,7 +215,9 @@ def test_a_device_call_that_was_not_sent_is_an_answer_only_to_an_interactive_tur
     """In a background turn it is a call that never ran, so it may be sent later."""
     lease = BackgroundLease(generation_id=uuid4(), token=uuid4(), epoch=0)
 
-    assert not_sent("The device is away.") == "The device is away."
+    answer = not_sent("The device is away.")
+    assert isinstance(answer, FailedToolContent)
+    assert answer == [{"type": "text", "text": "The device is away."}]
     with acting_under(lease), pytest.raises(ClientRuntimeToolError) as failure:
         not_sent("The device is away.")
     assert failure_effect(failure.value) is FailureEffect.REJECTED

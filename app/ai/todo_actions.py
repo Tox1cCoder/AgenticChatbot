@@ -4,7 +4,11 @@ import json
 import uuid
 from typing import Any
 
-from .schemas import TodoAction, TodoStatus
+from pydantic import ValidationError
+
+from app.core.mcp_adapter_utils import InvalidToolArgumentsError, invalid_input
+
+from .schemas import MAX_TODOS, TODO_OPERANDS, TodoAction, TodoStatus, WriteTodosInput
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -74,153 +78,125 @@ def find_active_or_next_task(todos: list[dict[str, Any]], start_index: int = 0) 
     return None
 
 
+def _position(todos: list[dict[str, Any]], todo_id: Any) -> int:
+    for position, todo in enumerate(todos):
+        if str(todo.get("id")) == str(todo_id).strip():
+            return position
+    raise InvalidToolArgumentsError("That id is not in the plan. Use an id the plan lists.")
+
+
+def _read_request(tool_args: Any, todos: list[dict[str, Any]]) -> WriteTodosInput:
+    """The call as its schema reads it, or the refusal the model is told.
+
+    Only the field the action works on is judged: models fill the others with
+    empty values. What an item may leave out is filled in first.
+    """
+    args = _as_dict(tool_args)
+    action = _normalize_action(args.get("action"))
+    request: dict[str, Any] = {"action": action}
+    operand = TODO_OPERANDS.get(action)  # type: ignore[call-overload]  # a str enum's own value
+    if operand and (value := args.get(operand)):
+        if action == TodoAction.UPDATE_TODO:
+            given = {key: item for key, item in _as_dict(value).items() if item is not None}
+            if not given.get("id"):
+                raise InvalidToolArgumentsError("todo.id: is required for update_todo")
+            value = {**todos[_position(todos, given["id"])], **given}
+        if operand == "todo":
+            value = coerce_todo_item(value, fallback_order=len(todos))
+        elif isinstance(value, list):
+            value = [
+                coerce_todo_item(item, fallback_order=position)
+                for position, item in enumerate(value)
+            ]
+        request[operand] = value
+    elif operand == "todos":
+        request[operand] = value
+    try:
+        return WriteTodosInput.model_validate(request)
+    except ValidationError as exc:
+        raise invalid_input(exc) from None
+
+
+def _make_only_active(todos: list[dict[str, Any]], position: int) -> None:
+    for other, todo in enumerate(todos):
+        if other != position and _status_value(todo.get("status")) == TodoStatus.IN_PROGRESS.value:
+            todo["status"] = TodoStatus.PENDING.value
+
+
+def _set(todos, index, request):
+    todos = [todo.model_dump(mode="json") for todo in request.todos]
+    return todos, find_active_or_next_task(todos), f"Set {len(todos)} todos in the plan."
+
+
+def _add(todos, index, request):
+    added = request.todo.model_dump(mode="json")
+    if any(str(todo.get("id")) == added["id"] for todo in todos):
+        raise InvalidToolArgumentsError("todo.id: is already in the plan. Use update_todo.")
+    if len(todos) >= MAX_TODOS:
+        raise InvalidToolArgumentsError(
+            f"A plan holds at most {MAX_TODOS} todos. Nothing was added; remove or merge one first."
+        )
+    return [*todos, added], index, f"Added todo: {added['description']}"
+
+
+def _update(todos, index, request):
+    position = _position(todos, request.todo.id)
+    todos[position].update(request.todo.model_dump(mode="json"))
+    if request.todo.status is TodoStatus.IN_PROGRESS:
+        _make_only_active(todos, position)
+        index = position
+    return todos, index, f"Updated todo: {request.todo.id}"
+
+
+def _complete(todos, index, request):
+    position = _position(todos, request.todo_id)
+    todos[position]["status"] = TodoStatus.COMPLETED.value
+    if position == index:
+        index = find_active_or_next_task(todos, position)
+    return todos, index, f"Completed todo: {todos[position].get('description', request.todo_id)}"
+
+
+def _start(todos, index, request):
+    position = _position(todos, request.todo_id)
+    _make_only_active(todos, position)
+    todos[position]["status"] = TodoStatus.IN_PROGRESS.value
+    return todos, position, f"Started todo: {todos[position].get('description', request.todo_id)}"
+
+
+def _remove(todos, index, request):
+    position = _position(todos, request.todo_id)
+    todos.pop(position)
+    if index is not None and position < index:
+        index -= 1
+    elif position == index:
+        index = find_active_or_next_task(todos, max(0, position - 1))
+    return todos, index, f"Removed todo: {request.todo_id}"
+
+
+_ACTIONS = {
+    TodoAction.SET_TODOS: _set,
+    TodoAction.ADD_TODO: _add,
+    TodoAction.UPDATE_TODO: _update,
+    TodoAction.COMPLETE_TODO: _complete,
+    TodoAction.START_TODO: _start,
+    TodoAction.REMOVE_TODO: _remove,
+}
+
+
 def apply_write_todos_action(
     *,
     todos: list[dict[str, Any]],
     current_task_index: int | None,
     tool_args: Any,
-    max_todos: int = 50,
 ) -> tuple[list[dict[str, Any]], int | None, str, str]:
+    """Apply one ``write_todos`` call to a copy of ``todos``.
+
+    Returns ``(todos, current_task_index, result_message, action)``. Raises
+    :class:`InvalidToolArgumentsError` when the call cannot be applied as asked;
+    ``todos`` is never changed.
     """
-    Apply a single write_todos tool call to an in-memory todos list.
-
-    Returns: (todos, current_task_index, result_message, normalized_action)
-    """
-    args = _as_dict(tool_args)
-    action = _normalize_action(args.get("action"))
-    result = ""
-
-    if action == TodoAction.SET_TODOS.value:
-        new_todos = args.get("todos", [])
-        if not isinstance(new_todos, list):
-            return todos, current_task_index, "Error: Invalid todos payload", action
-
-        if len(new_todos) > max_todos:
-            msg = (
-                f"Error: Plan exceeds maximum of {max_todos} todos "
-                f"(requested {len(new_todos)}). Please reduce the number of tasks."
-            )
-            return todos, current_task_index, msg, action
-
-        coerced = [coerce_todo_item(t, fallback_order=i) for i, t in enumerate(new_todos)]
-        current_task_index = find_active_or_next_task(coerced, 0)
-        return (
-            coerced,
-            current_task_index,
-            f"Set {len(coerced)} todos in the plan.",
-            action,
-        )
-
-    if action == TodoAction.ADD_TODO.value:
-        new_todo_raw = args.get("todo")
-        if not new_todo_raw:
-            return (
-                todos,
-                current_task_index,
-                "Error: No todo provided for ADD_TODO",
-                action,
-            )
-
-        new_todo = coerce_todo_item(new_todo_raw, fallback_order=len(todos))
-        todos.append(new_todo)
-        if len(todos) > max_todos:
-            todos = todos[:max_todos]
-        return (
-            todos,
-            current_task_index,
-            f"Added todo: {new_todo.get('description', 'unknown')}",
-            action,
-        )
-
-    if action == TodoAction.COMPLETE_TODO.value:
-        todo_id = args.get("todo_id")
-        if not todo_id:
-            return (
-                todos,
-                current_task_index,
-                "Error: todo_id required for COMPLETE_TODO",
-                action,
-            )
-
-        for i, todo in enumerate(todos):
-            if str(todo.get("id")) == str(todo_id):
-                todo["status"] = TodoStatus.COMPLETED.value
-                result = f"Completed todo: {todo.get('description', todo_id)}"
-                if current_task_index is not None and i == current_task_index:
-                    current_task_index = find_active_or_next_task(todos, i)
-                return todos, current_task_index, result, action
-        return todos, current_task_index, f"Todo with id {todo_id} not found", action
-
-    if action == TodoAction.START_TODO.value:
-        todo_id = args.get("todo_id")
-        if not todo_id:
-            return (
-                todos,
-                current_task_index,
-                "Error: todo_id required for START_TODO",
-                action,
-            )
-
-        for todo in todos:
-            if _status_value(todo.get("status")) == TodoStatus.IN_PROGRESS.value:
-                todo["status"] = TodoStatus.PENDING.value
-
-        for i, todo in enumerate(todos):
-            if str(todo.get("id")) == str(todo_id):
-                todo["status"] = TodoStatus.IN_PROGRESS.value
-                current_task_index = i
-                return (
-                    todos,
-                    current_task_index,
-                    f"Started todo: {todo.get('description', todo_id)}",
-                    action,
-                )
-        return todos, current_task_index, f"Todo with id {todo_id} not found", action
-
-    if action == TodoAction.UPDATE_TODO.value:
-        updated_todo = _as_dict(args.get("todo"))
-        todo_id = updated_todo.get("id")
-        if not todo_id:
-            return (
-                todos,
-                current_task_index,
-                "Error: todo.id required for UPDATE_TODO",
-                action,
-            )
-
-        for i, todo in enumerate(todos):
-            if str(todo.get("id")) == str(todo_id):
-                todos[i] = {**todo, **updated_todo}
-                if _status_value(todos[i].get("status")) == TodoStatus.IN_PROGRESS.value:
-                    for j, other in enumerate(todos):
-                        if (
-                            j != i
-                            and _status_value(other.get("status")) == TodoStatus.IN_PROGRESS.value
-                        ):
-                            other["status"] = TodoStatus.PENDING.value
-                    current_task_index = i
-                return todos, current_task_index, f"Updated todo: {todo_id}", action
-        return todos, current_task_index, f"Todo with id {todo_id} not found", action
-
-    if action == TodoAction.REMOVE_TODO.value:
-        todo_id = args.get("todo_id")
-        if not todo_id:
-            return (
-                todos,
-                current_task_index,
-                "Error: todo_id required for REMOVE_TODO",
-                action,
-            )
-
-        for i, todo in enumerate(todos):
-            if str(todo.get("id")) == str(todo_id):
-                todos.pop(i)
-                if current_task_index is not None:
-                    if i < current_task_index:
-                        current_task_index -= 1
-                    elif i == current_task_index:
-                        current_task_index = find_active_or_next_task(todos, max(0, i - 1))
-                return todos, current_task_index, f"Removed todo: {todo_id}", action
-        return todos, current_task_index, f"Todo with id {todo_id} not found", action
-
-    return todos, current_task_index, f"Unknown action: {action}", action
+    request = _read_request(tool_args, todos)
+    changed, index, message = _ACTIONS[request.action](
+        [dict(todo) for todo in todos], current_task_index, request
+    )
+    return changed, index, message, request.action.value

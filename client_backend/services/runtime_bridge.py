@@ -1062,7 +1062,7 @@ class RuntimeBridgeService:
         try:
             return read_skill_resource(skill.bundle_root, resource_path)
         except SkillResourceError as exc:
-            raise ValueError(exc.message) from exc
+            raise InvalidToolArgumentsError(f"resource_path: {exc.message}") from exc
 
     async def _build_tool_catalog(self) -> dict[str, Any]:
         mcp_catalog = self._get_mcp_manager().get_tool_catalog()

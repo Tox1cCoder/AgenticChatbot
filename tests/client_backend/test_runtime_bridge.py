@@ -716,13 +716,15 @@ async def test_an_unknown_skill_exposes_no_files(monkeypatch, resource_skill):
 async def test_a_path_escape_is_refused_at_the_bridge(monkeypatch, resource_skill):
     bridge = _bridge_with_skill(monkeypatch, resource_skill)
 
-    with pytest.raises(ValueError, match="outside"):
+    with pytest.raises(ValueError, match="resource_path.*outside") as refused:
         await bridge._execute_client_skill_resource_request(
             arguments={
                 "skill_name": "systematic-debugging",
                 "resource_path": "../../secrets.json",
             }
         )
+
+    assert bridge._build_runtime_error_context(refused.value).code == "INVALID_ARGUMENTS"
 
 
 def test_the_reserved_resource_request_is_accepted_by_validation():

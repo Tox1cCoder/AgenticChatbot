@@ -16,6 +16,7 @@ from app.ai.custom_agent_runtime import (
 )
 from app.ai.skill_resolver import ResolvedSkill, filter_skills_by_refs
 from app.ai.skills_tool import create_activate_skill_tool
+from tests.tool_call_support import acall_tool
 
 CLIENT_TOOL_REF = {
     "type": "client",
@@ -237,7 +238,8 @@ async def test_custom_agent_cannot_activate_unselected_skill(monkeypatch):
     )
 
     # "browser" is real but not in the agent's allowlist -> rejected as unavailable.
-    result = await tool.ainvoke({"skill_name": "browser"})
+    result, artifact = await acall_tool(tool, {"skill_name": "browser"})
+    assert artifact["status"] == "error"
     assert "not found" in result.lower()
     assert "data-analysis" in result  # only the allowed skill is listed as available
 

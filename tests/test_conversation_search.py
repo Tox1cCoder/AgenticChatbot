@@ -23,7 +23,12 @@ from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.project import Project
 from app.models.user import User
-from app.repositories.conversation_search import ConversationSearchRepository, build_tsquery
+from app.repositories.conversation_search import (
+    AmbiguousConversationIdError,
+    ConversationSearchRepository,
+    build_tsquery,
+)
+from tests.tool_call_support import ShownTool
 
 NOW = datetime.now(UTC)
 
@@ -266,6 +271,42 @@ class TestRead:
         assert repo.read(ids.owner, "_" * 8, project_id=ids.project_b) is None
         assert repo.read(ids.owner, ids.b[:8], project_id=ids.project_b) is not None
 
+    def test_a_prefix_of_two_conversations_is_ambiguous_not_missing(self, env):
+        repo, sf, ids = env
+        twin = ids.pref[:-1] + ("0" if ids.pref[-1] != "0" else "1")
+        with sf() as s:
+            s.add(
+                Conversation(
+                    id=twin, owner_id=ids.owner, project_id=ids.project_a, title="Twin"
+                )
+            )
+            s.commit()
+        try:
+            with pytest.raises(AmbiguousConversationIdError):
+                repo.read(ids.owner, ids.pref[:8], project_id=ids.project_a)
+            assert repo.read(ids.owner, ids.pref, project_id=ids.project_a)[0] == "Preferences"
+        finally:
+            with sf() as s:
+                s.execute(delete(Conversation).where(Conversation.id == twin))
+                s.commit()
+
+    def test_another_projects_match_does_not_make_a_prefix_ambiguous(self, env):
+        repo, sf, ids = env
+        twin = ids.pref[:-1] + ("0" if ids.pref[-1] != "0" else "1")
+        with sf() as s:
+            s.add(
+                Conversation(
+                    id=twin, owner_id=ids.owner, project_id=ids.project_b, title="Twin"
+                )
+            )
+            s.commit()
+        try:
+            assert repo.read(ids.owner, ids.pref[:8], project_id=ids.project_a) is not None
+        finally:
+            with sf() as s:
+                s.execute(delete(Conversation).where(Conversation.id == twin))
+                s.commit()
+
 
 class TestProjectResolution:
     def test_resolves_the_conversations_project(self, env):
@@ -319,7 +360,7 @@ def _hit(title="Preferences", snippet="tôi thích màu đỏ"):
 
 def _tools(repo, user_id="u1", conversation_id="c1"):
     return {
-        tool.name: tool
+        tool.name: ShownTool(tool)
         for tool in create_conversation_search_tools(
             repository=repo, user_id=user_id, conversation_id=conversation_id
         )
@@ -351,7 +392,7 @@ class TestToolSurface:
     def test_an_empty_query_is_rejected(self):
         repo = _StubRepository()
         result = _tools(repo)["search_past_conversations"].invoke({"query": "  "})
-        assert "required" in result
+        assert "query" in result
         assert repo.search_calls == []
 
     def test_no_matches_says_so_plainly(self):
@@ -395,7 +436,7 @@ class TestToolSurface:
 
     def test_an_empty_id_is_rejected(self):
         repo = _StubRepository()
-        assert "required" in _tools(repo)["read_past_conversation"].invoke(
+        assert "conversation_id_prefix" in _tools(repo)["read_past_conversation"].invoke(
             {"conversation_id_prefix": " "}
         )
         assert repo.read_calls == []
@@ -415,3 +456,71 @@ class TestToolSurface:
         repo = Exploding(hits=[_hit()])
         _tools(repo)["search_past_conversations"].invoke({"query": "x"})
         assert repo.search_calls[0][2] is None
+
+    @pytest.mark.parametrize(
+        ("repository", "name", "args", "status"),
+        [
+            (
+                _StubRepository(hits=[_hit()]),
+                "search_past_conversations",
+                {"query": "x"},
+                "success",
+            ),
+            (_StubRepository(), "search_past_conversations", {"query": "x"}, "no_results"),
+            (_StubRepository(), "search_past_conversations", {"query": " "}, "error"),
+            (_StubRepository(raises=True), "search_past_conversations", {"query": "x"}, "error"),
+            (_StubRepository(), "read_past_conversation", {"conversation_id_prefix": "a"}, "error"),
+            (
+                _StubRepository(read_result=("Empty", [], 0)),
+                "read_past_conversation",
+                {"conversation_id_prefix": "a"},
+                "no_results",
+            ),
+            (
+                _StubRepository(raises=True),
+                "read_past_conversation",
+                {"conversation_id_prefix": "a"},
+                "error",
+            ),
+        ],
+    )
+    def test_each_result_says_what_it_achieved(self, repository, name, args, status):
+        tool = _tools(repository)[name]
+        tool.invoke(args)
+        assert tool.artifact["result_status"] == status
+
+    def test_a_hit_carries_the_exact_id_to_read(self):
+        hit = _hit()
+        shown = _tools(_StubRepository(hits=[hit]))["search_past_conversations"].invoke(
+            {"query": "x"}
+        )
+        assert f"[{hit.conversation_id}]" in shown
+
+    def test_an_ambiguous_id_asks_for_the_full_one(self):
+        class Ambiguous(_StubRepository):
+            def read(self, *args, **kwargs):
+                raise AmbiguousConversationIdError
+
+        tool = _tools(Ambiguous())["read_past_conversation"]
+        shown = tool.invoke({"conversation_id_prefix": "abc12345"})
+
+        assert "more than one conversation" in shown
+        assert "abc12345" not in shown
+        assert tool.artifact["status"] == "error"
+
+    def test_a_search_outside_the_unreadable_project_says_so(self):
+        class Unresolvable(_StubRepository):
+            def resolve_project_id(self, user_id, conversation_id):
+                raise RuntimeError("db down")
+
+        for hits, status in (([_hit()], "partial"), ([], "error")):
+            tool = _tools(Unresolvable(hits=hits))["search_past_conversations"]
+            assert "project could not be read" in tool.invoke({"query": "x"})
+            assert tool.artifact["result_status"] == status
+
+    def test_a_long_query_is_refused(self):
+        repo = _StubRepository()
+        tool = _tools(repo)["search_past_conversations"]
+        tool.invoke({"query": "word " * 500})
+        assert tool.artifact["status"] == "error"
+        assert repo.search_calls == []

@@ -14,6 +14,7 @@ from jsonschema import Draft4Validator, Draft7Validator, Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 from jsonschema.validators import validator_for
 from pydantic import BaseModel as PydanticBaseModel
+from pydantic import ValidationError as InputValidationError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import DRAFT202012
@@ -27,6 +28,11 @@ class FailedToolContent(list[Any]):
     The adapter turns such a result into plain content blocks, which read like any
     other answer. The type is what still says that the tool failed.
     """
+
+
+def failed_text(message: str) -> FailedToolContent:
+    """What a tool returns to say in plain words that it did not do what was asked."""
+    return FailedToolContent([{"type": "text", "text": message}])
 
 
 def keep_failure_status(tool: Any) -> Any:
@@ -54,6 +60,16 @@ _MAX_REPORTED_PROBLEMS = 5
 _MAX_PROBLEM_CHARS = 500
 #: Keywords whose value is data, where ``$ref`` is not a reference.
 _DATA_KEYWORDS = frozenset({"const", "default", "enum", "example", "examples"})
+
+
+def invalid_input(refused: InputValidationError) -> InvalidToolArgumentsError:
+    """The same refusal, for a tool whose input is a Pydantic model."""
+    problems = []
+    for error in refused.errors(include_input=False, include_url=False, include_context=False):
+        field = ".".join(str(part) for part in error["loc"])
+        rule = error["msg"].removeprefix("Value error, ")
+        problems.append((f"{field}: {rule}" if field else rule)[:_MAX_PROBLEM_CHARS])
+    return InvalidToolArgumentsError("; ".join(problems[:_MAX_REPORTED_PROBLEMS]))
 
 
 def mcp_schema_problem(schema: dict[str, Any]) -> str | None:

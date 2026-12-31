@@ -1,7 +1,6 @@
 import asyncio
 import base64
 import logging
-import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -274,6 +273,7 @@ class RAGAgent(BaseAgent):
         top_k: int = None,
         conversation_id: str | None = None,
         user_id: str | None = None,
+        document_id: str | None = None,
         include_evidence_metadata: bool = False,
     ) -> list[dict[str, Any]]:
         if not user_id or not conversation_id:
@@ -292,6 +292,7 @@ class RAGAgent(BaseAgent):
         scope = RetrievalScope(
             user_id=user_id,
             conversation_id=typed_conversation_id,
+            document_id=UUID(document_id) if document_id else None,
         )
         retriever = getattr(self, "retriever", None)
         if retriever is None:
@@ -620,54 +621,46 @@ class RAGAgent(BaseAgent):
         if not user_id or not conversation_id:
             return None
 
-        try:
-            bounded_start = max(0, int(start_chunk))
-            bounded_limit = min(20, max(1, int(max_chunks)))
-            chunk_repo = DocumentChunkRepository(SessionLocal)
-            chunks = chunk_repo.get_window_for_scope(
-                UUID(document_id),
-                user_id,
-                conversation_id,
-                bounded_start,
-                bounded_limit,
-            )
-            if not chunks:
-                return None
-
-            selected = [
-                {
-                    "chunk_id": str(chunk.id),
-                    "filename": chunk.document.filename,
-                    "chunk_index": int(chunk.chunk_index),
-                    "content": chunk.content,
-                    "page_start": chunk.page_start,
-                    "page_end": chunk.page_end,
-                    "section_path": list(chunk.section_path or []),
-                }
-                for chunk in chunks
-            ]
-            candidate_next = bounded_start + len(selected)
-            has_more = len(selected) == bounded_limit and chunk_repo.has_chunk_after_for_scope(
-                UUID(document_id),
-                user_id,
-                conversation_id,
-                candidate_next,
-            )
-            next_start_chunk = candidate_next if has_more else None
-            return {
-                "document_id": str(document_id),
-                "start_chunk": bounded_start,
-                "max_chunks": bounded_limit,
-                "chunks": selected,
-                "next_start_chunk": next_start_chunk,
-            }
-        except Exception:
-            logger.error(
-                "Error fetching chunk window for document %s",
-                document_id,
-                exc_info=True,
-            )
+        bounded_start = max(0, int(start_chunk))
+        bounded_limit = min(20, max(1, int(max_chunks)))
+        chunk_repo = DocumentChunkRepository(SessionLocal)
+        chunks = chunk_repo.get_window_for_scope(
+            UUID(document_id),
+            user_id,
+            conversation_id,
+            bounded_start,
+            bounded_limit,
+        )
+        if not chunks:
             return None
+
+        selected = [
+            {
+                "chunk_id": str(chunk.id),
+                "filename": chunk.document.filename,
+                "chunk_index": int(chunk.chunk_index),
+                "content": chunk.content,
+                "page_start": chunk.page_start,
+                "page_end": chunk.page_end,
+                "section_path": list(chunk.section_path or []),
+            }
+            for chunk in chunks
+        ]
+        candidate_next = bounded_start + len(selected)
+        has_more = len(selected) == bounded_limit and chunk_repo.has_chunk_after_for_scope(
+            UUID(document_id),
+            user_id,
+            conversation_id,
+            candidate_next,
+        )
+        next_start_chunk = candidate_next if has_more else None
+        return {
+            "document_id": str(document_id),
+            "start_chunk": bounded_start,
+            "max_chunks": bounded_limit,
+            "chunks": selected,
+            "next_start_chunk": next_start_chunk,
+        }
 
     async def list_conversation_documents(
         self,
@@ -687,59 +680,45 @@ class RAGAgent(BaseAgent):
                 "page_size": bounded_page_size,
             }
 
-        try:
-            conversation_uuid = UUID(conversation_id)
-            with SessionLocal() as db:
-                query = (
-                    db.query(
-                        Document.id,
-                        Document.filename,
-                        func.count(DocumentChunk.id).label("chunk_count"),
-                    )
-                    .outerjoin(DocumentChunk, DocumentChunk.document_id == Document.id)
-                    .filter(Document.conversation_id == conversation_uuid)
+        conversation_uuid = UUID(conversation_id)
+        with SessionLocal() as db:
+            query = (
+                db.query(
+                    Document.id,
+                    Document.filename,
+                    func.count(DocumentChunk.id).label("chunk_count"),
                 )
-                if user_id is not None:
-                    from ...models.conversation import Conversation
-
-                    query = query.join(
-                        Conversation, Document.conversation_id == Conversation.id
-                    ).filter(Conversation.owner_id == user_id)
-                query = query.group_by(Document.id, Document.filename, Document.upload_time)
-                total = int(query.count())
-                rows = (
-                    query.order_by(Document.upload_time.desc(), Document.id.asc())
-                    .offset((bounded_page - 1) * bounded_page_size)
-                    .limit(bounded_page_size)
-                    .all()
-                )
-
-            return {
-                "documents": [
-                    {
-                        "document_id": str(row.id),
-                        "filename": row.filename,
-                        "chunk_count": int(row.chunk_count or 0),
-                    }
-                    for row in rows
-                ],
-                "total": total,
-                "page": bounded_page,
-                "page_size": bounded_page_size,
-            }
-
-        except Exception:
-            logger.error(
-                "Error listing documents for conversation %s",
-                conversation_id,
-                exc_info=True,
+                .outerjoin(DocumentChunk, DocumentChunk.document_id == Document.id)
+                .filter(Document.conversation_id == conversation_uuid)
             )
-            return {
-                "documents": [],
-                "total": 0,
-                "page": max(1, int(page)),
-                "page_size": min(25, max(1, int(page_size))),
-            }
+            if user_id is not None:
+                from ...models.conversation import Conversation
+
+                query = query.join(
+                    Conversation, Document.conversation_id == Conversation.id
+                ).filter(Conversation.owner_id == user_id)
+            query = query.group_by(Document.id, Document.filename, Document.upload_time)
+            total = int(query.count())
+            rows = (
+                query.order_by(Document.upload_time.desc(), Document.id.asc())
+                .offset((bounded_page - 1) * bounded_page_size)
+                .limit(bounded_page_size)
+                .all()
+            )
+
+        return {
+            "documents": [
+                {
+                    "document_id": str(row.id),
+                    "filename": row.filename,
+                    "chunk_count": int(row.chunk_count or 0),
+                }
+                for row in rows
+            ],
+            "total": total,
+            "page": bounded_page,
+            "page_size": bounded_page_size,
+        }
 
     async def resolve_document_filename(
         self,
@@ -752,74 +731,19 @@ class RAGAgent(BaseAgent):
         if not user_id or not conversation_id:
             return None
 
-        try:
-            with SessionLocal() as db:
-                query = (
-                    db.query(Document.id)
-                    .join(Conversation, Document.conversation_id == Conversation.id)
-                    .filter(Document.conversation_id == UUID(conversation_id))
-                    .filter(func.lower(Document.filename) == filename.casefold())
-                )
-                if user_id is not None:
-                    query = query.filter(Conversation.owner_id == user_id)
-                rows = query.limit(2).all()
-            if len(rows) != 1:
-                return None
-            return str(rows[0].id)
-        except Exception:
-            logger.error(
-                "Error resolving a document filename for conversation %s",
-                conversation_id,
-                exc_info=True,
+        with SessionLocal() as db:
+            query = (
+                db.query(Document.id)
+                .join(Conversation, Document.conversation_id == Conversation.id)
+                .filter(Document.conversation_id == UUID(conversation_id))
+                .filter(func.lower(Document.filename) == filename.casefold())
             )
+            if user_id is not None:
+                query = query.filter(Conversation.owner_id == user_id)
+            rows = query.limit(2).all()
+        if len(rows) != 1:
             return None
-
-    async def grep_document(
-        self,
-        document_id: str,
-        pattern: str,
-        *,
-        user_id: str | None = None,
-        conversation_id: str | None = None,
-        start_chunk: int = 0,
-        max_chunks: int = 8,
-    ) -> str | None:
-        """
-        Search for a regex pattern in one bounded document chunk window.
-        Used for agentic GREP_DOCUMENT action.
-        """
-        window = await self.get_document_chunk_window(
-            document_id,
-            user_id=user_id,
-            conversation_id=conversation_id,
-            start_chunk=start_chunk,
-            max_chunks=max_chunks,
-        )
-        if not window:
-            return f"Error: Document {document_id} not found"
-
-        try:
-            regex = re.compile(pattern, re.MULTILINE | re.IGNORECASE)
-            content = "\n\n".join(chunk["content"] for chunk in window["chunks"])
-            matches = regex.findall(content)
-
-            if matches:
-                result = f"MATCHES for '{pattern}' in document:\n\n"
-                for i, match in enumerate(matches[:50], 1):  # Limit to 50 matches
-                    result += f"{i}. {match}\n"
-                if len(matches) > 50:
-                    result += f"\n... and {len(matches) - 50} more matches"
-                if window["next_start_chunk"] is not None:
-                    result += f"\n[next_start_chunk={window['next_start_chunk']}]"
-                return result
-            else:
-                result = f"No matches found for pattern '{pattern}'"
-                if window["next_start_chunk"] is not None:
-                    result += f"\n[next_start_chunk={window['next_start_chunk']}]"
-                return result
-
-        except re.error as e:
-            return f"Error: Invalid regex pattern - {e}"
+        return str(rows[0].id)
 
     async def scan_all_documents(
         self,
@@ -828,10 +752,10 @@ class RAGAgent(BaseAgent):
         user_id: str | None = None,
         page: int = 1,
         page_size: int = 10,
-    ) -> str:
+    ) -> tuple[str, int]:
         """
-        Scan one page of documents in a conversation and return bounded previews.
-        Used for agentic SCAN_ALL action.
+        Scan one page of documents in a conversation: bounded previews, and how many
+        documents they cover. Used for agentic SCAN_ALL action.
         """
         listing = await self.list_conversation_documents(
             conversation_id,
@@ -845,7 +769,7 @@ class RAGAgent(BaseAgent):
             return (
                 f"DOCUMENT SCAN: Page {listing['page']} with 0 of "
                 f"{listing['total']} documents\nNo documents found on this page"
-            )
+            ), 0
 
         output = []
         output.append(
@@ -887,7 +811,7 @@ class RAGAgent(BaseAgent):
         if listing["page"] * listing["page_size"] < listing["total"]:
             output.append(f"  4. Continue enumeration with page={listing['page'] + 1}")
 
-        return "\n".join(output)
+        return "\n".join(output), len(documents)
 
     async def get_document_images(
         self,

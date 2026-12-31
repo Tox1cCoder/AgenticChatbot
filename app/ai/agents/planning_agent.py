@@ -10,6 +10,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool
 
 from ...core.config import settings
+from ...core.mcp_adapter_utils import InvalidToolArgumentsError
 from ...interfaces.runtime_model_resolver_interface import IRuntimeModelResolver
 from ..model_factory import ModelFactory
 from ..planning_rubric import (
@@ -631,7 +632,6 @@ class PlanningAgent(BaseAgent):
     def _apply_write_todos_calls(
         self, *, base_todos: list[dict[str, Any]], tool_calls: Iterable[Any]
     ) -> list[dict[str, Any]]:
-        max_todos = getattr(settings, "max_todos_per_plan", 50)
         todos = list(base_todos)
 
         for raw_tool_call in tool_calls:
@@ -644,13 +644,9 @@ class PlanningAgent(BaseAgent):
                     todos=todos,
                     current_task_index=None,
                     tool_args=tool_call.get("args"),
-                    max_todos=max_todos,
                 )
-            except Exception:
-                continue
-
-        if len(todos) > max_todos:
-            todos = todos[:max_todos]
+            except InvalidToolArgumentsError as exc:
+                logger.info("Skipped a write_todos call: %s", exc)
 
         return todos
 

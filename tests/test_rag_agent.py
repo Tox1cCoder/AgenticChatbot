@@ -183,13 +183,6 @@ def _build_minimal_agent() -> RAGAgent:
     return agent
 
 
-def test_grep_document_helper_accepts_server_context_filters():
-    sig = inspect.signature(RAGAgent.grep_document)
-    params = sig.parameters
-    assert "user_id" in params, "grep_document must accept user_id"
-    assert "conversation_id" in params, "grep_document must accept conversation_id"
-
-
 def test_list_conversation_documents_helper_accepts_user_id_filter():
     sig = inspect.signature(RAGAgent.list_conversation_documents)
     params = sig.parameters
@@ -378,8 +371,10 @@ def test_scan_all_empty_page_still_reports_page_and_total():
         )
     )
 
-    assert "Page 4" in result
-    assert "0 of 12 documents" in result
+    text, shown = result
+    assert "Page 4" in text
+    assert "0 of 12 documents" in text
+    assert shown == 0
     agent.get_document_preview.assert_not_awaited()
 
 
@@ -587,8 +582,11 @@ def test_resolve_document_filename_enforces_scope_in_sql():
 
 
 def test_grep_document_searches_only_the_requested_chunk_window():
-    agent = _build_minimal_agent()
-    agent.get_document_chunk_window = AsyncMock(
+    import app.ai.rag_tool_actions as actions_module
+
+    document_id = str(uuid4())
+    rag_agent = MagicMock()
+    rag_agent.get_document_chunk_window = AsyncMock(
         return_value={
             "chunks": [
                 {"chunk_index": 5, "content": "alpha needle"},
@@ -597,31 +595,56 @@ def test_grep_document_searches_only_the_requested_chunk_window():
             "next_start_chunk": 7,
         }
     )
-    agent.get_document_full_content = AsyncMock(
+    rag_agent.get_document_full_content = AsyncMock(
         side_effect=AssertionError("grep must not hydrate full documents")
     )
 
-    result = asyncio.run(
-        agent.grep_document(
-            "doc-1",
-            "needle",
-            user_id="user-1",
+    result, _, _, _ = asyncio.run(
+        actions_module.execute_search_documents_action(
+            rag_agent=rag_agent,
             conversation_id="conv-1",
-            start_chunk=5,
-            max_chunks=2,
+            tool_args={
+                "action": "grep_document",
+                "document_id": document_id,
+                "pattern": "needle",
+                "start_chunk": 5,
+                "max_chunks": 2,
+            },
+            context={},
+            max_agentic_images=6,
+            user_id="user-1",
         )
     )
 
     assert "needle" in result
     assert "next_start_chunk=7" in result
-    agent.get_document_chunk_window.assert_awaited_once_with(
-        "doc-1",
+    rag_agent.get_document_chunk_window.assert_awaited_once_with(
+        document_id,
         user_id="user-1",
         conversation_id="conv-1",
         start_chunk=5,
         max_chunks=2,
     )
-    agent.get_document_full_content.assert_not_awaited()
+    rag_agent.get_document_full_content.assert_not_awaited()
+
+
+def test_a_database_failure_is_not_reported_as_a_missing_document():
+    agent = _build_minimal_agent()
+    scope = {"user_id": str(uuid4()), "conversation_id": str(uuid4())}
+
+    with (
+        patch("app.ai.agents.rag_agent.DocumentChunkRepository", side_effect=OSError("down")),
+        patch("app.ai.agents.rag_agent.SessionLocal", side_effect=OSError("down")),
+    ):
+        for read in (
+            lambda: agent.get_document_chunk_window(str(uuid4()), **scope),
+            lambda: agent.list_conversation_documents(
+                scope["conversation_id"], user_id=scope["user_id"]
+            ),
+            lambda: agent.resolve_document_filename("report.pdf", **scope),
+        ):
+            with pytest.raises(OSError):
+                asyncio.run(read())
 
 
 def test_get_document_images_uses_scoped_repository_when_scope_present(tmp_path):
@@ -722,7 +745,7 @@ def test_search_documents_action_scan_all_passes_server_scope():
     import app.ai.rag_tool_actions as actions_module
 
     rag_agent = MagicMock()
-    rag_agent.scan_all_documents = AsyncMock(return_value="DOCUMENT SCAN: ...")
+    rag_agent.scan_all_documents = AsyncMock(return_value=("DOCUMENT SCAN: ...", 1))
 
     asyncio.run(
         actions_module.execute_search_documents_action(
@@ -766,7 +789,7 @@ def test_search_documents_action_read_document_resolves_filename_reference():
         side_effect=AssertionError("default tool execution must not read full documents")
     )
 
-    result, _, evidence = asyncio.run(
+    result, _, evidence, _ = asyncio.run(
         actions_module.execute_search_documents_action(
             rag_agent=rag_agent,
             conversation_id="conv-1",
@@ -810,7 +833,7 @@ def test_read_document_action_rejects_missing_server_scope():
     rag_agent = MagicMock()
     rag_agent.get_document_chunk_window = AsyncMock()
 
-    result, _, evidence = asyncio.run(
+    result, _, evidence, _ = asyncio.run(
         actions_module.execute_search_documents_action(
             rag_agent=rag_agent,
             conversation_id=None,
@@ -833,6 +856,7 @@ def test_search_documents_action_view_images_passes_server_scope():
 
     import app.ai.rag_tool_actions as actions_module
 
+    document_id = str(uuid4())
     rag_agent = MagicMock()
     rag_agent.get_document_images = AsyncMock(return_value=[])
 
@@ -840,7 +864,7 @@ def test_search_documents_action_view_images_passes_server_scope():
         actions_module.execute_search_documents_action(
             rag_agent=rag_agent,
             conversation_id="conv-1",
-            tool_args={"action": "view_images", "document_id": "doc-1"},
+            tool_args={"action": "view_images", "document_id": document_id},
             context={},
             max_agentic_images=6,
             user_id="user-1",
@@ -848,7 +872,7 @@ def test_search_documents_action_view_images_passes_server_scope():
     )
 
     rag_agent.get_document_images.assert_awaited_once_with(
-        "doc-1",
+        document_id,
         user_id="user-1",
         conversation_id="conv-1",
     )

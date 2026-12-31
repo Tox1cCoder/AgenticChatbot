@@ -35,6 +35,7 @@ from app.ai.tool_execution_policy import (
     tool_policy_context,
 )
 from app.core.config import settings
+from app.core.mcp_adapter_utils import FailedToolContent
 from app.services import client_runtime_store as runtime_store_module
 from app.services.client_device_service import ClientDeviceService
 from app.services.client_runtime_store import (
@@ -415,9 +416,10 @@ async def _bound_tool_for_device(store, *, user_id, device_id, session_id):
 def _assert_graceful_tool_error(result) -> None:
     """FR-4 + FR-2: a plain error string the model can read, mentioning only
     this chat session's client — never another device."""
-    assert isinstance(result, str)
-    assert "not connected" in result or "reconnected" in result
-    assert "chat session" in result
+    assert isinstance(result, FailedToolContent)
+    text = result[0]["text"]
+    assert "not connected" in text or "reconnected" in text
+    assert "chat session" in text
 
 
 @pytest.mark.asyncio

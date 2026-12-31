@@ -18,9 +18,10 @@ import logging
 from typing import Any
 
 from langchain_core.tools import tool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.config import settings
+from app.core.mcp_adapter_utils import FailedToolContent, failed_text
 from app.services.client_device_service import ClientDeviceService
 
 from .client_runtime_errors import client_runtime_error_from_response, not_sent
@@ -53,6 +54,8 @@ class ActivateSkillInput(BaseModel):
     """Input schema for the activate_skill tool."""
 
     skill_name: str = Field(
+        min_length=1,
+        max_length=200,
         description=(
             "The exact name of the skill to load (as shown in the "
             "Available Skills list in your system prompt)."
@@ -63,10 +66,16 @@ class ActivateSkillInput(BaseModel):
 class ReadSkillResourceInput(BaseModel):
     """Input schema for the read_skill_resource tool."""
 
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     skill_name: str = Field(
+        min_length=1,
+        max_length=200,
         description="The exact name of the skill that owns the file.",
     )
     resource_path: str = Field(
+        min_length=1,
+        max_length=500,
         description=(
             "Path of the file to read, exactly as listed in that skill's "
             "activation output, relative to the skill's own folder "
@@ -123,7 +132,7 @@ def create_activate_skill_tool(
     bound_session_id = session.session_id if session is not None else None
 
     @tool(args_schema=ActivateSkillInput)
-    async def activate_skill(skill_name: str) -> str:
+    async def activate_skill(skill_name: str) -> str | FailedToolContent:
         """Load the full instructions for a skill by name.
 
         Use this when you determine that a skill's guidelines are relevant
@@ -141,7 +150,7 @@ def create_activate_skill_tool(
                 "session than the active run."
             ),
         )
-        if isinstance(binding, str):
+        if isinstance(binding, FailedToolContent):
             return binding
         resolved_skill, session, expected_session_id = binding
 
@@ -277,7 +286,9 @@ def create_read_skill_resource_tool(
     bound_session_id = session.session_id if session is not None else None
 
     @tool(args_schema=ReadSkillResourceInput)
-    async def read_skill_resource(skill_name: str, resource_path: str) -> str:
+    async def read_skill_resource(
+        skill_name: str, resource_path: str
+    ) -> str | FailedToolContent:
         """Read one file bundled with a skill, by its exact listed path.
 
         Use this when a skill you have activated tells you to consult one of its
@@ -295,7 +306,7 @@ def create_read_skill_resource_tool(
                 "than the active run."
             ),
         )
-        if isinstance(binding, str):
+        if isinstance(binding, FailedToolContent):
             return binding
         resolved_skill, _session, expected_session_id = binding
 
@@ -328,7 +339,7 @@ def _bind_skill_call(
     bound_session_id: str | None,
     allowed_skill_refs: list[dict[str, Any]] | None,
     wrong_device_error: str,
-) -> tuple[Any, Any, str | None] | str:
+) -> tuple[Any, Any, str | None] | FailedToolContent:
     """Resolve a skill and re-check its device binding at call time.
 
     Returns ``(skill, session, expected_session_id)`` or the model-facing error.
@@ -342,14 +353,14 @@ def _bind_skill_call(
         allowed_skill_refs=allowed_skill_refs,
     )
     if resolution_error:
-        return resolution_error
+        return failed_text(resolution_error)
     if resolved_skill is None:
-        return "Error: skill resolution failed."
+        return failed_text("Error: skill resolution failed.")
 
     ctx = get_tool_context()
     context_device_id = str(ctx.device_id or bound_device_id or "")
     if bound_device_id and context_device_id and context_device_id != bound_device_id:
-        return wrong_device_error
+        return failed_text(wrong_device_error)
 
     session = get_bound_device_session(user_id=bound_user_id, device_id=bound_device_id)
     if session is None:

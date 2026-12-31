@@ -1,4 +1,4 @@
-from langchain_core.tools import tool
+from langchain_core.tools import ToolException, tool
 
 from .schemas import DocumentAction, SearchDocumentsInput
 
@@ -19,10 +19,8 @@ def create_search_documents_tool():
         reason: str | None = None,
     ) -> str:
         """Explore documents with scan, read, search, grep, list, or image actions."""
-        # A schema, not an implementation: the RAG subgraph's own ``rag_tools``
-        # node executes the call against retrieval. This body exists only so the
-        # model has something to bind to, and returning the action keeps a
-        # misrouted call legible instead of silently empty.
-        return f"Tool call recorded: {action}"
+        # A schema, not an implementation: the document graph's own ``rag_tools``
+        # node runs the call within the user's conversation.
+        raise ToolException("search_documents runs only inside the document agent.")
 
     return search_documents
